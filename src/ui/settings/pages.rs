@@ -17,6 +17,7 @@ use crate::ui::theme::{self, Style};
 use crate::ui::updates::State as UpdateState;
 use crate::ui::widgets::{self, Kind, Size};
 use crate::ui::{Dialog, Prefs, Zoom, palette};
+use crate::update::Manager;
 
 /// Записи страницы раздела.
 pub fn entries<'a>(category: Category, ctx: &Ctx<'a>) -> Vec<Entry<'a>> {
@@ -822,13 +823,7 @@ fn about<'a>(prefs: Prefs, update: &'a UpdateState) -> Vec<Entry<'a>> {
             "версия лицензии лицензия",
             product.into(),
         ),
-        item(
-            "Проверять обновления автоматически",
-            "При запуске и раз в 6 часов. Скачивается только с GitHub проекта, файл сверяется по SHA-256"
-                .to_owned(),
-            "обновление обновить версия автообновление github",
-            switch(prefs.auto_update, |_| App::ToggleAutoUpdate),
-        ),
+        auto_update_entry(prefs, crate::update::managed()),
         item(
             "Обновления",
             update.status(),
@@ -842,6 +837,38 @@ fn about<'a>(prefs: Prefs, update: &'a UpdateState) -> Vec<Entry<'a>> {
             notice.into(),
         ),
     ]
+}
+
+/// Строка автообновления. В установке через менеджер пакетов переключателя
+/// нет: вместо него подсказка, как обновляться.
+fn auto_update_entry<'a>(prefs: Prefs, managed: Option<Manager>) -> Entry<'a> {
+    const KEYWORDS: &str = "обновление обновить версия автообновление github";
+    let hint = match managed {
+        None => {
+            return item(
+                "Проверять обновления автоматически",
+                "При запуске и раз в 6 часов. Скачивается только с GitHub проекта, файл сверяется по SHA-256"
+                    .to_owned(),
+                KEYWORDS,
+                switch(prefs.auto_update, |_| App::ToggleAutoUpdate),
+            );
+        }
+        Some(Manager::Winget) => {
+            "Plastinka установлена через winget. Обновление: winget upgrade welcomeforalone.Plastinka"
+        }
+        Some(Manager::Scoop) => {
+            "Plastinka установлена через Scoop. Обновление: scoop update plastinka"
+        }
+        Some(Manager::System) => {
+            "Plastinka установлена пакетом системы. Обновляйте её менеджером пакетов"
+        }
+    };
+    item(
+        "Обновление через менеджер пакетов",
+        hint.to_owned(),
+        "обновление обновить версия автообновление winget scoop пакет aur менеджер",
+        Space::new().into(),
+    )
 }
 
 /// Кнопки строки «Обновления»: что доступно в текущем состоянии.

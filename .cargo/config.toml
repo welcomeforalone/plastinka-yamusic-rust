@@ -3,3 +3,8 @@
 # его в систему, берём готовые объектные файлы из самого крейта. На других
 # платформах переменная ни на что не влияет.
 AWS_LC_SYS_PREBUILT_NASM = "1"
+
+[target.x86_64-pc-windows-msvc]
+# Статический CRT: exe не зависит от VCRUNTIME140.dll и api-ms-win-crt-*, и
+# программа запускается на чистой Windows без Visual C++ Redistributable.
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -444,10 +444,105 @@ fn target(platform: Platform) -> Option<Target> {
         );
     }
     match platform {
+        // Установку winget и Scoop обновляет их менеджер: замена exe на месте
+        // сбила бы их учёт версий.
+        Platform::Windows if managed().is_some() => None,
         Platform::Windows => std::env::current_exe().ok().map(Target::Replace),
         Platform::LinuxX64 => linux_target().map(Target::Replace),
         Platform::Other => None,
     }
+}
+
+// ------------------------------------------------- установка менеджером пакетов
+
+/// Кто поставил Plastinka и обновляет её сам.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Manager {
+    Winget,
+    Scoop,
+    /// Пакет системы Linux (например, AUR): файл лежит в `/usr`.
+    System,
+}
+
+/// Разбирает путь на компоненты в нижнем регистре; разделители `\` и `/`.
+fn components(path: &str) -> Vec<String> {
+    path.split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Есть ли в списке два соседних компонента: `first`, а за ним один из `next`.
+fn has_pair(parts: &[String], first: &str, next: &[&str]) -> bool {
+    parts.windows(2).any(|pair| match pair {
+        [a, b] => a == first && next.contains(&b.as_str()),
+        _ => false,
+    })
+}
+
+/// Путь внутри `<корень>\apps\`.
+fn under_apps(parts: &[String], root: &[String]) -> bool {
+    if root.is_empty() {
+        return false;
+    }
+    let Some(rest) = parts.strip_prefix(root) else {
+        return false;
+    };
+    rest.first().is_some_and(|part| part == "apps")
+}
+
+/// По пути к exe определяет установку менеджером пакетов. Файловой системы не
+/// касается. `scoop_roots` — корни Scoop из `SCOOP` и `SCOOP_GLOBAL`.
+pub fn managed_by_with(exe_path: &str, scoop_roots: &[&str]) -> Option<Manager> {
+    let parts = components(exe_path);
+    if has_pair(&parts, "scoop", &["apps"])
+        || scoop_roots
+            .iter()
+            .any(|root| under_apps(&parts, &components(root)))
+    {
+        return Some(Manager::Scoop);
+    }
+    if has_pair(&parts, "winget", &["packages", "links"]) {
+        return Some(Manager::Winget);
+    }
+    // `/usr/local` — место для ручной установки, а не для пакетов системы.
+    if exe_path.starts_with("/usr/") && !exe_path.starts_with("/usr/local/") {
+        return Some(Manager::System);
+    }
+    None
+}
+
+/// То же без дополнительных корней Scoop.
+pub fn managed_by(exe_path: &str) -> Option<Manager> {
+    managed_by_with(exe_path, &[])
+}
+
+/// Определение для текущего процесса. Winget запускает exe через ссылку в
+/// `Links`, поэтому сначала раскрываем путь; не вышло — берём исходный.
+fn detect_managed() -> Option<Manager> {
+    if let Some(value) = hook_env("PLASTINKA_TEST_MANAGED") {
+        match value.to_lowercase().as_str() {
+            "winget" => return Some(Manager::Winget),
+            "scoop" => return Some(Manager::Scoop),
+            "system" => return Some(Manager::System),
+            _ => {}
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let exe = exe.to_string_lossy();
+    let roots: Vec<String> = ["SCOOP", "SCOOP_GLOBAL"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .collect();
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    managed_by_with(&exe, &roots)
+}
+
+/// Установка менеджером пакетов; определяется один раз за запуск.
+pub fn managed() -> Option<Manager> {
+    static MANAGED: std::sync::OnceLock<Option<Manager>> = std::sync::OnceLock::new();
+    *MANAGED.get_or_init(detect_managed)
 }
 
 /// Каталог `${XDG_BIN_HOME:-$HOME/.local/bin}`, куда ставит `install.sh`.
@@ -927,6 +1022,60 @@ mod tests {
         let target = dir.0.join("нет").join("Plastinka");
         let err = replace_in_place(&target, b"new").expect_err("каталога нет");
         assert!(matches!(err, UpdateError::Replace(_)));
+    }
+
+    #[test]
+    fn scoop_paths_are_managed() {
+        for path in [
+            r"C:\Users\u\scoop\apps\plastinka\current\Plastinka.exe",
+            r"C:\ProgramData\scoop\apps\plastinka\current\Plastinka.exe",
+            r"c:\users\u\SCOOP\Apps\plastinka\1.0.1\Plastinka.exe",
+            "C:/Users/u/scoop/apps/plastinka/current/Plastinka.exe",
+        ] {
+            assert_eq!(managed_by(path), Some(Manager::Scoop), "{path}");
+        }
+        // Свой корень Scoop из переменной SCOOP.
+        let path = r"D:\Tools\Apps\plastinka\current\Plastinka.exe";
+        assert_eq!(managed_by(path), None);
+        assert_eq!(managed_by_with(path, &[r"d:\tools"]), Some(Manager::Scoop));
+        assert_eq!(managed_by_with(path, &[r"E:\tools"]), None);
+        assert_eq!(managed_by_with(path, &[""]), None);
+    }
+
+    #[test]
+    fn winget_paths_are_managed() {
+        for path in [
+            r"C:\Users\u\AppData\Local\Microsoft\WinGet\Packages\welcomeforalone.Plastinka_x\Plastinka.exe",
+            r"C:\Users\u\AppData\Local\Microsoft\WinGet\Links\plastinka.exe",
+            r"C:\Program Files\WinGet\Packages\welcomeforalone.Plastinka\Plastinka.exe",
+            r"c:\users\u\appdata\local\microsoft\winget\links\plastinka.exe",
+            r"\\?\C:\Program Files\WinGet\Packages\x\Plastinka.exe",
+        ] {
+            assert_eq!(managed_by(path), Some(Manager::Winget), "{path}");
+        }
+    }
+
+    #[test]
+    fn linux_system_path_is_managed() {
+        assert_eq!(managed_by("/usr/bin/Plastinka"), Some(Manager::System));
+        assert_eq!(managed_by("/usr/local/bin/Plastinka"), None);
+    }
+
+    #[test]
+    fn ordinary_paths_are_not_managed() {
+        for path in [
+            r"C:\Users\u\Downloads\Plastinka.exe",
+            r"C:\Program Files\Plastinka\Plastinka.exe",
+            "~/.local/bin/Plastinka",
+            "/home/u/.local/bin/Plastinka",
+            "/home/u/scoopy/apps/x",
+            "/home/u/scoop/bin/x",
+            r"C:\Users\u\winget\Plastinka.exe",
+            "/opt/usr/bin/Plastinka",
+            "",
+        ] {
+            assert_eq!(managed_by(path), None, "{path}");
+        }
     }
 
     #[test]

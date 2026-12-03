@@ -2053,10 +2053,16 @@ impl App {
         Task::none()
     }
 
+    /// Автопроверка идёт, если она включена и установку не ведёт менеджер
+    /// пакетов (winget, Scoop, пакет системы). Конфиг при этом не меняется.
+    fn auto_update_on(&self) -> bool {
+        self.prefs.auto_update && update::managed().is_none()
+    }
+
     /// Автоматическая проверка обновлений: только если она включена и ничего
     /// другого не идёт. Состояние не трогает, пока не пришёл ответ.
     fn auto_update_check(&self) -> Task<Message> {
-        if !self.prefs.auto_update || self.settings.update.busy() {
+        if !self.auto_update_on() || self.settings.update.busy() {
             return Task::none();
         }
         Task::perform(check_update(), |result| {
@@ -2468,7 +2474,7 @@ impl App {
             }),
         ];
         // Автопроверка обновлений раз в 6 часов (первая — при запуске).
-        if self.prefs.auto_update {
+        if self.auto_update_on() {
             subscriptions.push(iced::time::every(UPDATE_EVERY).map(|_| Message::UpdateAuto));
         }
         // Положение мини-плеера запоминаем, только пока оно открыто.
