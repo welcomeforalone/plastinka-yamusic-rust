@@ -50,13 +50,28 @@
 | Система | Файл | Как запустить |
 |---|---|---|
 | **Windows 10, 11** (x64) | [Plastinka.exe](https://github.com/welcomeforalone/plastinka-yamusic-rust/releases/latest/download/Plastinka.exe) | Скачайте и запустите. Установка не нужна |
+| **Arch, CachyOS, Manjaro** | пакет pacman | Команды под таблицей |
 | **Linux** (x86_64, любой дистрибутив) | [plastinka-linux-x86_64.tar.gz](https://github.com/welcomeforalone/plastinka-yamusic-rust/releases/latest/download/plastinka-linux-x86_64.tar.gz) | Распакуйте и выполните `sh install.sh` |
 | **macOS** (Apple Silicon и Intel) | [plastinka-macos.zip](https://github.com/welcomeforalone/plastinka-yamusic-rust/releases/latest/download/plastinka-macos.zip) | Распакуйте и перенесите `Plastinka.app` в «Программы» |
 | **Android 8.0+** | [plastinka-android.apk](https://github.com/welcomeforalone/plastinka-yamusic-rust/releases/latest/download/plastinka-android.apk) | Откройте файл на телефоне и установите |
 
-**Linux — любой современный дистрибутив.** Одна сборка без deb и rpm работает
-на Arch, CachyOS, Manjaro, Fedora 36+, openSUSE, Ubuntu 22.04+ и Debian 12+,
-под Wayland и X11.
+**Arch, CachyOS, Manjaro — пакетом pacman.** Программа ставится и удаляется
+как обычный пакет, зависимости pacman подтянет сам:
+
+```sh
+sudo pacman -S --needed base-devel git
+git clone --depth 1 https://github.com/welcomeforalone/plastinka-yamusic-rust.git
+cd plastinka-yamusic-rust/packaging/aur/plastinka-bin
+makepkg -si
+```
+
+Обновление — в той же папке: `git pull && makepkg -si`. Удаление —
+`sudo pacman -R plastinka-bin`. Если раньше ставили через `install.sh`,
+сначала уберите ту копию: `sh install.sh --uninstall` в распакованной папке.
+
+**Linux — любой современный дистрибутив.** Архив `.tar.gz` работает на Arch,
+CachyOS, Manjaro, Fedora 36+, openSUSE, Ubuntu 22.04+ и Debian 12+, под
+Wayland и X11.
 
 Все версии и что в них нового — на странице [релизов](https://github.com/welcomeforalone/plastinka-yamusic-rust/releases).
 Рядом с каждым файлом лежит `.sha256`, общий список — `SHA256SUMS.txt`.
@@ -97,27 +112,15 @@ tar -xzf plastinka-linux-x86_64.tar.gz && cd plastinka-linux-x86_64 && sh instal
 </details>
 
 <details>
-<summary><b>Через менеджер пакетов: Scoop и Arch / CachyOS</b></summary>
-
-Windows, [Scoop](https://scoop.sh):
+<summary><b>Windows: установка через Scoop</b></summary>
 
 ```powershell
 scoop bucket add plastinka https://github.com/welcomeforalone/scoop-plastinka
 scoop install plastinka/plastinka
 ```
 
-Arch, CachyOS, Manjaro — пакет pacman из PKGBUILD этого репозитория (в AUR
-пакета пока нет):
-
-```sh
-sudo pacman -S --needed base-devel git
-git clone --depth 1 https://github.com/welcomeforalone/plastinka-yamusic-rust.git
-cd plastinka-yamusic-rust/packaging/aur/plastinka-bin && makepkg -si
-```
-
-Такие установки обновляет менеджер пакетов: `scoop update plastinka`, в Arch —
-`git pull` в той же папке и снова `makepkg -si`. Встроенное автообновление в
-них не включается.
+Обновление — `scoop update plastinka`. Встроенное автообновление в такой
+установке не включается: версии ведёт Scoop.
 </details>
 
 **Первый запуск.** Plastinka покажет код. Откройте страницу Яндекса, введите
@@ -425,5 +428,7 @@ A Yandex Plus subscription is required. The interface is in Russian.
 or visit the [website](https://welcomeforalone.github.io/plastinka-yamusic-rust/en/).
 On Windows you can also install it with Scoop:
 `scoop bucket add plastinka https://github.com/welcomeforalone/scoop-plastinka`,
-then `scoop install plastinka/plastinka`.
+then `scoop install plastinka/plastinka`. On Arch and CachyOS, build the pacman
+package: clone the repository and run `makepkg -si` in
+`packaging/aur/plastinka-bin`.
 Not affiliated with Yandex LLC. Licensed under GPL-3.0-or-later.
