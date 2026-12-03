@@ -6,8 +6,8 @@
 
 - `welcomeforalone.Plastinka.yaml` — версия;
 - `….installer.yaml` — `portable`, файл `Plastinka.exe` из релиза и его SHA256,
-  команда `plastinka`, зависимость `Microsoft.VCRedist.2015+.x64`
-  (exe собран с динамическим CRT и без неё на чистой Windows не запустится);
+  команда `plastinka`. Зависимостей нет: с 1.0.1 exe собран со статическим
+  CRT и не требует Visual C++ Redistributable;
 - `….locale.en-US.yaml` и `….locale.ru-RU.yaml` — описания на двух языках.
 
 Пользователь ставит так:
@@ -21,7 +21,7 @@ winget install welcomeforalone.Plastinka
 ## Проверка
 
 ```powershell
-winget validate --manifest packaging\winget\manifests\w\welcomeforalone\Plastinka\1.0.0
+winget validate --manifest packaging\winget\manifests\w\welcomeforalone\Plastinka\1.0.1
 ```
 
 Хэш берётся из `Plastinka.exe.sha256` релиза, в манифесте — заглавными буквами.
@@ -33,8 +33,8 @@ winget validate --manifest packaging\winget\manifests\w\welcomeforalone\Plastink
 2. Лёгкий клон форка без всей истории:
    `git clone --filter=blob:none --sparse --depth 1 <форк>` и
    `git sparse-checkout set manifests/w/welcomeforalone`.
-3. Ветка `welcomeforalone.Plastinka-1.0.0`, скопировать папку версии, коммит
-   «New package: welcomeforalone.Plastinka version 1.0.0», push.
+3. Ветка `welcomeforalone.Plastinka-1.0.1`, скопировать папку версии, коммит
+   «New package: welcomeforalone.Plastinka version 1.0.1», push.
 4. PR в `microsoft/winget-pkgs` по их шаблону.
 5. **Пользователь сам** подписывает Microsoft CLA: бот попросит в PR ответить
    `@microsoft-github-policy-service agree`.

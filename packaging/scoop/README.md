@@ -16,7 +16,6 @@ scoop install plastinka/plastinka
 
 - `Plastinka.exe` из версионного адреса релиза и SHA256 из `Plastinka.exe.sha256`;
 - `bin` — команда `plastinka`, `shortcuts` — ярлык в меню «Пуск» (Scoop Apps);
-- `suggest` — `extras/vcredist2022`: exe собран с динамическим CRT;
 - `checkver: github` и `autoupdate`: новая версия и хэш берутся из релиза сами.
 - `persist` не нужен: настройки лежат в `%APPDATA%\Plastinka`, токен — в
   диспетчере учётных данных Windows.
