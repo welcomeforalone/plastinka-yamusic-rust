@@ -259,6 +259,9 @@ jobs:
     runs-on: ubuntu-latest
     container: ubuntu:22.04
     timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: System packages
         run: |
@@ -359,6 +362,9 @@ jobs:
       matrix:
         image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
     container: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/download-artifact@v4
         with:
