@@ -72,6 +72,24 @@ cargo test
 в `tests/` начинаются с `#![cfg(test)]`.
 
 
+## Пакеты Linux в CI
+
+`.github/workflows/build-linux.yml` после сборки бинарника собирает из него
+три пакета и проверяет каждый установкой в чистом контейнере. Версия берётся
+из `Cargo.toml`. Локально это не запускается (нужны контейнеры), смотреть
+результат — в логах workflow или запустить его вручную (`workflow_dispatch`).
+
+| Файл | Где собирается | Чем | Проверка |
+|---|---|---|---|
+| `plastinka-linux-x86_64.pkg.tar.zst` | `archlinux`, job `arch-package` | `makepkg` по `packaging/aur/plastinka-bin/PKGBUILD` (в копии подменены `pkgver`, `source` и `sha256sums` на локальный архив) | `namcap` (только вывод), `pacman -U`, `Plastinka --version`, `pacman -R`; `makepkg --printsrcinfo` совпадает с закоммиченными `.SRCINFO` у `plastinka-bin` и `plastinka` |
+| `plastinka-linux-x86_64.deb` | `ubuntu:22.04`, job `deb-package` | `dpkg-deb`, `DEBIAN/control` пишется в workflow | `apt-get install` в `ubuntu:22.04`, `ubuntu:24.04`, `debian:12` (job `deb-check`), запуск, `dpkg -r` |
+| `plastinka-linux-x86_64.rpm` | `fedora:latest`, job `rpm-package` | `rpmbuild`, `packaging/rpm/plastinka.spec` (перепаковка готового бинарника, без strip) | `dnf install` в чистом `fedora` (job `rpm-check`), запуск, `rpm -e` |
+
+Рядом с каждым файлом лежит `.sha256`. Имена постоянные, без версии: на них
+ссылается документация (`releases/latest/download/…`). openSUSE не целимся:
+там другие имена пакетов с библиотеками.
+
+
 ## Тестовые сценарии
 
 Хуки работают только в отладочной сборке (`cargo build`, `cargo run`). В

@@ -5,6 +5,10 @@ name: build-linux
 # CachyOS, Fedora, Ubuntu 22.04+, Debian 12+, openSUSE и т. д.
 # Вызывается из release.yml (workflow_call), по push в main и вручную.
 # В релиз файлы кладёт только release.yml.
+#
+# Кроме архива job'ы ниже из того же бинарника собирают и проверяют пакеты:
+# pacman (.pkg.tar.zst), .deb и .rpm. Имена файлов постоянные, чтобы работали
+# ссылки releases/latest/download/…: версии в имени нет.
 
 on:
   push:
@@ -15,6 +19,8 @@ on:
       - "Cargo.lock"
       - "assets/**"
       - "packaging/linux/**"
+      - "packaging/aur/**"
+      - "packaging/rpm/**"
       - ".github/workflows/build-linux.yml"
   workflow_dispatch:
   workflow_call:
@@ -124,3 +130,341 @@ jobs:
           ./install.sh --uninstall
           test ! -e "$desktop"
           test ! -e "$HOME/.local/bin/Plastinka"
+
+  # Пакет pacman из packaging/aur/plastinka-bin/PKGBUILD, но из локального
+  # архива этой сборки: подменяем pkgver, source и sha256sums. Заодно
+  # проверяем, что закоммиченные .SRCINFO соответствуют PKGBUILD.
+  arch-package:
+    needs: build
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 30
+    steps:
+      - name: System packages
+        run: |
+          set -euxo pipefail
+          pacman -Syu --noconfirm --needed base-devel git namcap
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plastinka-linux-x86_64
+          path: artifact
+
+      # makepkg не работает от root, поэтому сборка идёт от отдельного
+      # пользователя в его домашней папке.
+      - name: Build package
+        run: |
+          set -euxo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Не удалось прочитать версию из Cargo.toml (получено «$version»)"
+            exit 1
+          fi
+          (cd artifact && sha256sum -c plastinka-linux-x86_64.tar.gz.sha256)
+          hash="$(sha256sum artifact/plastinka-linux-x86_64.tar.gz | cut -d' ' -f1)"
+
+          # Зависимости берём из самого PKGBUILD.
+          deps="$(bash -c 'source packaging/aur/plastinka-bin/PKGBUILD; printf "%s\n" "${depends[@]}"')"
+          # shellcheck disable=SC2086
+          pacman -S --needed --noconfirm $deps
+
+          useradd -m builder
+          work=/home/builder/pkg
+          mkdir -p "$work"
+          cp packaging/aur/plastinka-bin/PKGBUILD "$work/PKGBUILD"
+          cp artifact/plastinka-linux-x86_64.tar.gz "$work/"
+          sed -i \
+            -e "s|^pkgver=.*|pkgver=$version|" \
+            -e 's|^source=.*|source=("plastinka-linux-x86_64.tar.gz")|' \
+            -e "s|^sha256sums=.*|sha256sums=('$hash')|" \
+            "$work/PKGBUILD"
+          grep -qx "pkgver=$version" "$work/PKGBUILD"
+          grep -qx 'source=("plastinka-linux-x86_64.tar.gz")' "$work/PKGBUILD"
+          grep -qx "sha256sums=('$hash')" "$work/PKGBUILD"
+          chown -R builder:builder "$work"
+          runuser -u builder -- bash -c "cd '$work' && makepkg --noprogressbar --force"
+
+          mkdir -p out
+          set -- "$work"/plastinka-bin-*.pkg.tar.zst
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo "::error::Ожидался ровно один пакет plastinka-bin-*.pkg.tar.zst, получено: $*"
+            exit 1
+          fi
+          cp "$1" out/plastinka-linux-x86_64.pkg.tar.zst
+          cp "$work/PKGBUILD" PKGBUILD.used
+          echo "$version" > version.txt
+
+      # namcap только сообщает: замечания не роняют сборку.
+      - name: namcap
+        run: |
+          set -euxo pipefail
+          namcap PKGBUILD.used || true
+          namcap out/plastinka-linux-x86_64.pkg.tar.zst || true
+
+      - name: Install, run, remove
+        run: |
+          set -euxo pipefail
+          version="$(cat version.txt)"
+          pacman -U --noconfirm out/plastinka-linux-x86_64.pkg.tar.zst
+          out="$(Plastinka --version)"
+          echo "$out"
+          printf '%s' "$out" | grep -qF "$version"
+          test -x /usr/bin/Plastinka
+          test -f /usr/share/applications/plastinka.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/plastinka.png
+          test -f /usr/share/icons/hicolor/scalable/apps/plastinka.svg
+          pacman -R --noconfirm plastinka-bin
+          test ! -e /usr/bin/Plastinka
+          test ! -e /usr/share/applications/plastinka.desktop
+
+      # makepkg --printsrcinfo должен давать ровно то, что лежит в
+      # репозитории: иначе после правки PKGBUILD забыли обновить .SRCINFO.
+      - name: Check .SRCINFO
+        run: |
+          set -euxo pipefail
+          cp -r packaging/aur /home/builder/aur
+          chown -R builder:builder /home/builder/aur
+          status=0
+          for pkg in plastinka-bin plastinka; do
+            runuser -u builder -- bash -c "cd /home/builder/aur/$pkg && makepkg --printsrcinfo" > "/tmp/$pkg.SRCINFO"
+            if ! diff -u -B "packaging/aur/$pkg/.SRCINFO" "/tmp/$pkg.SRCINFO"; then
+              echo "::error::packaging/aur/$pkg/.SRCINFO не соответствует PKGBUILD. Обновите: cd packaging/aur/$pkg && makepkg --printsrcinfo > .SRCINFO"
+              status=1
+            fi
+          done
+          exit "$status"
+
+      - name: Checksum
+        run: |
+          set -euxo pipefail
+          cd out
+          sha256sum plastinka-linux-x86_64.pkg.tar.zst > plastinka-linux-x86_64.pkg.tar.zst.sha256
+          cat plastinka-linux-x86_64.pkg.tar.zst.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plastinka-linux-x86_64-pacman
+          path: |
+            out/plastinka-linux-x86_64.pkg.tar.zst
+            out/plastinka-linux-x86_64.pkg.tar.zst.sha256
+          retention-days: 30
+
+  # Пакет .deb собирается dpkg-deb из бинарника той же сборки (Ubuntu 22.04).
+  deb-package:
+    needs: build
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    timeout-minutes: 15
+    steps:
+      - name: System packages
+        run: |
+          set -euxo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plastinka-linux-x86_64
+          path: artifact
+
+      - name: Build deb
+        run: |
+          set -euxo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Не удалось прочитать версию из Cargo.toml (получено «$version»)"
+            exit 1
+          fi
+          (cd artifact && sha256sum -c plastinka-linux-x86_64.tar.gz.sha256)
+          tar -xzf artifact/plastinka-linux-x86_64.tar.gz -C artifact
+          src=artifact/plastinka-linux-x86_64
+
+          root=deb/plastinka
+          install -d -m 755 "$root/DEBIAN" "$root/usr/bin" \
+            "$root/usr/share/applications" \
+            "$root/usr/share/icons/hicolor/256x256/apps" \
+            "$root/usr/share/icons/hicolor/scalable/apps" \
+            "$root/usr/share/doc/plastinka"
+          install -m 755 "$src/Plastinka" "$root/usr/bin/Plastinka"
+          install -m 644 "$src/plastinka.desktop" "$root/usr/share/applications/plastinka.desktop"
+          install -m 644 "$src/plastinka.png" "$root/usr/share/icons/hicolor/256x256/apps/plastinka.png"
+          install -m 644 "$src/plastinka.svg" "$root/usr/share/icons/hicolor/scalable/apps/plastinka.svg"
+
+          cat > "$root/usr/share/doc/plastinka/copyright" <<'COPYRIGHT'
+          Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+          Upstream-Name: plastinka
+          Source: https://github.com/welcomeforalone/plastinka-yamusic-rust
+
+          Files: *
+          Copyright: the Plastinka authors
+          License: GPL-3.0-or-later
+           On Debian systems the full text of the GNU General Public License
+           version 3 is in /usr/share/common-licenses/GPL-3.
+          COPYRIGHT
+          chmod 644 "$root/usr/share/doc/plastinka/copyright"
+
+          size="$(du -sk "$root/usr" | cut -f1)"
+          cat > "$root/DEBIAN/control" <<CONTROL
+          Package: plastinka
+          Version: $version-1
+          Architecture: amd64
+          Maintainer: welcomeforalone <170097101+welcomeforalone@users.noreply.github.com>
+          Installed-Size: $size
+          Depends: libasound2 | libasound2t64, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libxcursor1, libxi6, libxrandr2, dbus, hicolor-icon-theme
+          Recommends: libvulkan1, gnome-keyring | kwalletmanager | keepassxc
+          Section: sound
+          Priority: optional
+          Homepage: https://github.com/welcomeforalone/plastinka-yamusic-rust
+          Description: Native Yandex Music player
+           Fast native desktop client for Yandex Music, written in Rust.
+           Listening requires your own Yandex Plus subscription.
+           .
+           Unofficial client, not affiliated with Yandex LLC.
+          CONTROL
+          chmod 644 "$root/DEBIAN/control"
+          cat "$root/DEBIAN/control"
+
+          mkdir -p out
+          dpkg-deb --root-owner-group -Zxz --build "$root" out/plastinka-linux-x86_64.deb
+          dpkg-deb --info out/plastinka-linux-x86_64.deb
+          dpkg-deb --contents out/plastinka-linux-x86_64.deb
+          (cd out && sha256sum plastinka-linux-x86_64.deb > plastinka-linux-x86_64.deb.sha256 && cat plastinka-linux-x86_64.deb.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plastinka-linux-x86_64-deb
+          path: |
+            out/plastinka-linux-x86_64.deb
+            out/plastinka-linux-x86_64.deb.sha256
+          retention-days: 30
+
+  # Установка .deb в чистых контейнерах: Ubuntu 22.04 и 24.04 (там ALSA
+  # называется libasound2t64) и Debian 12. Рекомендуемые пакеты не ставим:
+  # проверяем, что хватает обязательных зависимостей.
+  deb-check:
+    needs: deb-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["ubuntu:22.04", "ubuntu:24.04", "debian:12"]
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plastinka-linux-x86_64-deb
+          path: artifact
+
+      - name: Install, run, remove
+        run: |
+          set -euxo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          cd artifact
+          sha256sum -c plastinka-linux-x86_64.deb.sha256
+          # Версия программы из метаданных пакета (без ревизии «-1»).
+          version="$(dpkg-deb -f plastinka-linux-x86_64.deb Version | sed 's/-[^-]*$//')"
+          # Копия в /tmp с правами для пользователя _apt: без этого apt ругается.
+          cp plastinka-linux-x86_64.deb /tmp/plastinka.deb
+          chmod 644 /tmp/plastinka.deb
+          apt-get update
+          apt-get install -y --no-install-recommends /tmp/plastinka.deb
+          out="$(Plastinka --version)"
+          echo "$out"
+          printf '%s' "$out" | grep -qF "$version"
+          test -f /usr/share/applications/plastinka.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/plastinka.png
+          test -f /usr/share/icons/hicolor/scalable/apps/plastinka.svg
+          dpkg -r plastinka
+          test ! -e /usr/bin/Plastinka
+
+  # Пакет .rpm: rpmbuild перепаковывает готовый бинарник (packaging/rpm/plastinka.spec).
+  rpm-package:
+    needs: build
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    timeout-minutes: 15
+    steps:
+      - name: System packages
+        run: |
+          set -euxo pipefail
+          dnf install -y rpm-build tar gzip git
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plastinka-linux-x86_64
+          path: artifact
+
+      - name: Build rpm
+        run: |
+          set -euxo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Не удалось прочитать версию из Cargo.toml (получено «$version»)"
+            exit 1
+          fi
+          (cd artifact && sha256sum -c plastinka-linux-x86_64.tar.gz.sha256)
+          top="$PWD/rpmbuild"
+          mkdir -p "$top/SOURCES"
+          cp artifact/plastinka-linux-x86_64.tar.gz "$top/SOURCES/"
+          rpmbuild -bb --define "_topdir $top" --define "pkgver $version" packaging/rpm/plastinka.spec
+
+          mkdir -p out
+          set -- "$top"/RPMS/x86_64/plastinka-*.rpm
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo "::error::Ожидался ровно один rpm-пакет, получено: $*"
+            exit 1
+          fi
+          cp "$1" out/plastinka-linux-x86_64.rpm
+          rpm -qpi out/plastinka-linux-x86_64.rpm
+          rpm -qpl out/plastinka-linux-x86_64.rpm
+          rpm -qp --requires out/plastinka-linux-x86_64.rpm
+          (cd out && sha256sum plastinka-linux-x86_64.rpm > plastinka-linux-x86_64.rpm.sha256 && cat plastinka-linux-x86_64.rpm.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plastinka-linux-x86_64-rpm
+          path: |
+            out/plastinka-linux-x86_64.rpm
+            out/plastinka-linux-x86_64.rpm.sha256
+          retention-days: 30
+
+  rpm-check:
+    needs: rpm-package
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plastinka-linux-x86_64-rpm
+          path: artifact
+
+      - name: Install, run, remove
+        run: |
+          set -euxo pipefail
+          cd artifact
+          sha256sum -c plastinka-linux-x86_64.rpm.sha256
+          version="$(rpm -qp --qf '%{VERSION}' plastinka-linux-x86_64.rpm)"
+          dnf install -y ./plastinka-linux-x86_64.rpm
+          out="$(Plastinka --version)"
+          echo "$out"
+          printf '%s' "$out" | grep -qF "$version"
+          test -f /usr/share/applications/plastinka.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/plastinka.png
+          test -f /usr/share/icons/hicolor/scalable/apps/plastinka.svg
+          rpm -e plastinka
+          test ! -e /usr/bin/Plastinka

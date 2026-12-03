@@ -7,14 +7,29 @@
 | Файл | Платформа |
 |---|---|
 | `Plastinka.exe` | Windows, без архива |
-| `plastinka-linux-x86_64.tar.gz` | Linux x86_64 |
+| `plastinka-linux-x86_64.tar.gz` | Linux x86_64, любой дистрибутив |
+| `plastinka-linux-x86_64.pkg.tar.zst` | Arch, CachyOS, Manjaro (pacman) |
+| `plastinka-linux-x86_64.deb` | Ubuntu, Debian и производные |
+| `plastinka-linux-x86_64.rpm` | Fedora |
 | `plastinka-macos.zip` | macOS (Apple Silicon и Intel), внутри `Plastinka.app` |
 | `plastinka-android.apk` | Android |
-| `<файл>.sha256` у каждого из четырёх | контрольная сумма файла |
-| `SHA256SUMS.txt` | контрольные суммы всех четырёх файлов |
+| `<файл>.sha256` у каждого файла | контрольная сумма файла |
+| `SHA256SUMS.txt` | контрольные суммы всех файлов |
 
-Имена файлов неизменны: по ним ищет встроенное автообновление. Менять их
-можно только вместе с кодом автообновления.
+Имена файлов неизменны: по ним ищет встроенное автообновление и ссылки
+`releases/latest/download/…` из документации. Менять их можно только вместе с
+кодом автообновления и документацией.
+
+Пакеты pacman, deb и rpm собирает `build-linux.yml` из готового бинарника
+(см. `docs/BUILDING.md`): версию берёт из `Cargo.toml`, PKGBUILD — из
+`packaging/aur/plastinka-bin`. Job `arch-package` падает, если закоммиченный
+`.SRCINFO` не соответствует своему PKGBUILD.
+
+После публикации релиза обновить манифесты, которые ссылаются на файлы
+конкретной версии: `pkgver` и `sha256sums` в `packaging/aur/*/PKGBUILD` и
+`.SRCINFO` (по ним ставят через `makepkg`), папку версии в
+`packaging/winget` и PR в `microsoft/winget-pkgs`. Bucket Scoop
+(`welcomeforalone/scoop-plastinka`) обновляется сам через Excavator.
 
 ## Подготовка версии
 

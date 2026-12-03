@@ -159,7 +159,7 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          main="Plastinka.exe plastinka-linux-x86_64.tar.gz plastinka-macos.zip plastinka-android.apk"
+          main="Plastinka.exe plastinka-linux-x86_64.tar.gz plastinka-linux-x86_64.pkg.tar.zst plastinka-linux-x86_64.deb plastinka-linux-x86_64.rpm plastinka-macos.zip plastinka-android.apk"
           expected=""
           for f in $main; do
             expected="$expected$f"$'\n'"$f.sha256"$'\n'
@@ -203,7 +203,10 @@ jobs:
           | Файл | Платформа |
           |---|---|
           | `Plastinka.exe` | Windows |
-          | `plastinka-linux-x86_64.tar.gz` | Linux x86_64 |
+          | `plastinka-linux-x86_64.tar.gz` | Linux x86_64, любой дистрибутив |
+          | `plastinka-linux-x86_64.pkg.tar.zst` | Arch, CachyOS, Manjaro (pacman) |
+          | `plastinka-linux-x86_64.deb` | Ubuntu, Debian и производные |
+          | `plastinka-linux-x86_64.rpm` | Fedora |
           | `plastinka-macos.zip` | macOS (Apple Silicon и Intel) |
           | `plastinka-android.apk` | Android |
 
@@ -213,6 +216,9 @@ jobs:
           files=(
             dist/Plastinka.exe dist/Plastinka.exe.sha256
             dist/plastinka-linux-x86_64.tar.gz dist/plastinka-linux-x86_64.tar.gz.sha256
+            dist/plastinka-linux-x86_64.pkg.tar.zst dist/plastinka-linux-x86_64.pkg.tar.zst.sha256
+            dist/plastinka-linux-x86_64.deb dist/plastinka-linux-x86_64.deb.sha256
+            dist/plastinka-linux-x86_64.rpm dist/plastinka-linux-x86_64.rpm.sha256
             dist/plastinka-macos.zip dist/plastinka-macos.zip.sha256
             dist/plastinka-android.apk dist/plastinka-android.apk.sha256
             dist/SHA256SUMS.txt
