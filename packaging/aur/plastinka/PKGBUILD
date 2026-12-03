@@ -10,7 +10,9 @@ license=('GPL-3.0-or-later')
 depends=(
   'alsa-lib'
   'dbus'
+  'glibc'
   'hicolor-icon-theme'
+  'libgcc'
   'libx11'
   'libxcursor'
   'libxi'
