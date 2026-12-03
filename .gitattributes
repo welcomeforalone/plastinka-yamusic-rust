@@ -7,6 +7,8 @@
 # запускается («bad interpreter»), а ярлык читается с мусором в значениях.
 *.sh        text eol=lf
 *.desktop   text eol=lf
+PKGBUILD    text eol=lf
+.SRCINFO    text eol=lf
 android/gradlew text eol=lf
 
 # Скрипты Windows: всегда CRLF.

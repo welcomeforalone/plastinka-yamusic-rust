@@ -1,0 +1,40 @@
+# Maintainer: welcomeforalone <170097101+welcomeforalone@users.noreply.github.com>
+
+pkgname=plastinka-bin
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Native Yandex Music player; unofficial client, not affiliated with Yandex LLC'
+arch=('x86_64')
+url='https://github.com/welcomeforalone/plastinka-yamusic-rust'
+license=('GPL-3.0-or-later')
+depends=(
+  'alsa-lib'
+  'dbus'
+  'hicolor-icon-theme'
+  'libx11'
+  'libxcursor'
+  'libxi'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'libxrandr'
+)
+optdepends=(
+  'gnome-keyring: store Yandex ID token in Secret Service'
+  'kwallet: store Yandex ID token in KDE Secret Service'
+  'keepassxc: store Yandex ID token in KeePassXC Secret Service'
+  'vulkan-icd-loader: Vulkan GPU rendering backend'
+)
+provides=('plastinka')
+conflicts=('plastinka')
+# Бинарник в релизе уже собран с strip = "symbols"; отключаем повторный strip и пустой -debug.
+options=('!strip' '!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/plastinka-linux-x86_64.tar.gz")
+sha256sums=('1a2871787d486c19abe3683f997790bc324e2bd1119b10279beba820692ae33c')
+
+package() {
+  cd "$srcdir/plastinka-linux-x86_64"
+  install -Dm755 Plastinka "$pkgdir/usr/bin/Plastinka"
+  install -Dm644 plastinka.desktop "$pkgdir/usr/share/applications/plastinka.desktop"
+  install -Dm644 plastinka.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/plastinka.png"
+  install -Dm644 plastinka.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/plastinka.svg"
+}

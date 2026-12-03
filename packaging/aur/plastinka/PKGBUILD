@@ -1,0 +1,52 @@
+# Maintainer: welcomeforalone <170097101+welcomeforalone@users.noreply.github.com>
+
+pkgname=plastinka
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Native Yandex Music player; unofficial client, not affiliated with Yandex LLC'
+arch=('x86_64')
+url='https://github.com/welcomeforalone/plastinka-yamusic-rust'
+license=('GPL-3.0-or-later')
+depends=(
+  'alsa-lib'
+  'dbus'
+  'hicolor-icon-theme'
+  'libx11'
+  'libxcursor'
+  'libxi'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'libxrandr'
+)
+makedepends=('rust' 'pkgconf' 'cmake')
+optdepends=(
+  'gnome-keyring: store Yandex ID token in Secret Service'
+  'kwallet: store Yandex ID token in KDE Secret Service'
+  'keepassxc: store Yandex ID token in KeePassXC Secret Service'
+  'vulkan-icd-loader: Vulkan GPU rendering backend'
+)
+# Cargo сам включает fat LTO в Cargo.toml; системный GCC -flto мешает сборке aws-lc-sys.
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('b5689edd66a26d95c9eb5811b96fbb6c3fb1e7609a3e821a29134c74373f0c79')
+
+prepare() {
+  cd "plastinka-yamusic-rust-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "plastinka-yamusic-rust-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked --offline
+}
+
+package() {
+  cd "plastinka-yamusic-rust-$pkgver"
+  install -Dm755 target/release/Plastinka "$pkgdir/usr/bin/Plastinka"
+  install -Dm644 packaging/linux/plastinka.desktop "$pkgdir/usr/share/applications/plastinka.desktop"
+  install -Dm644 assets/app/plastinka.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/plastinka.png"
+  install -Dm644 assets/app/plastinka.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/plastinka.svg"
+}
