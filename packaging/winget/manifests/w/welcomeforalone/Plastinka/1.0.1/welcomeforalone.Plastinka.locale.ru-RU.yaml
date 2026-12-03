@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.12.0.schema.json
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.28.0.schema.json
 
 PackageIdentifier: welcomeforalone.Plastinka
 PackageVersion: 1.0.1
@@ -29,4 +29,4 @@ Tags:
 - эквалайзер
 ReleaseNotesUrl: https://github.com/welcomeforalone/plastinka-yamusic-rust/releases/tag/v1.0.1
 ManifestType: locale
-ManifestVersion: 1.12.0
+ManifestVersion: 1.28.0
