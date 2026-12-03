@@ -96,6 +96,30 @@ tar -xzf plastinka-linux-x86_64.tar.gz && cd plastinka-linux-x86_64 && sh instal
 решение проблем — [docs/INSTALL-LINUX.md](docs/INSTALL-LINUX.md).
 </details>
 
+<details>
+<summary><b>Через менеджер пакетов: Scoop и Arch / CachyOS</b></summary>
+
+Windows, [Scoop](https://scoop.sh):
+
+```powershell
+scoop bucket add plastinka https://github.com/welcomeforalone/scoop-plastinka
+scoop install plastinka/plastinka
+```
+
+Arch, CachyOS, Manjaro — пакет pacman из PKGBUILD этого репозитория (в AUR
+пакета пока нет):
+
+```sh
+sudo pacman -S --needed base-devel git
+git clone --depth 1 https://github.com/welcomeforalone/plastinka-yamusic-rust.git
+cd plastinka-yamusic-rust/packaging/aur/plastinka-bin && makepkg -si
+```
+
+Такие установки обновляет менеджер пакетов: `scoop update plastinka`, в Arch —
+`git pull` в той же папке и снова `makepkg -si`. Встроенное автообновление в
+них не включается.
+</details>
+
 **Первый запуск.** Plastinka покажет код. Откройте страницу Яндекса, введите
 код и подтвердите вход. Пароль программа не видит, вход идёт через Яндекс ID.
 
@@ -399,4 +423,7 @@ Electron app.
 A Yandex Plus subscription is required. The interface is in Russian.
 [Download the latest release](https://github.com/welcomeforalone/plastinka-yamusic-rust/releases/latest)
 or visit the [website](https://welcomeforalone.github.io/plastinka-yamusic-rust/en/).
+On Windows you can also install it with Scoop:
+`scoop bucket add plastinka https://github.com/welcomeforalone/scoop-plastinka`,
+then `scoop install plastinka/plastinka`.
 Not affiliated with Yandex LLC. Licensed under GPL-3.0-or-later.

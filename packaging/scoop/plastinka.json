@@ -20,7 +20,9 @@
             "Plastinka"
         ]
     ],
-    "checkver": "github",
+    "checkver": {
+        "github": "https://github.com/welcomeforalone/plastinka-yamusic-rust"
+    },
     "autoupdate": {
         "architecture": {
             "64bit": {

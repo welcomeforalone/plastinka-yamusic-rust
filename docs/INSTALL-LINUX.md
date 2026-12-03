@@ -63,3 +63,37 @@ sudo dnf install alsa-lib libxkbcommon vulkan-loader
 Токен хранится в Secret Service: нужен gnome-keyring, KWallet (с включённым
 Secret Service) или KeePassXC. В KDE Plasma (CachyOS по умолчанию) KWallet
 обычно уже работает.
+
+## Arch, CachyOS, Manjaro: пакет pacman
+
+Вместо `install.sh` можно поставить пакет `plastinka-bin`: его PKGBUILD лежит
+в этом репозитории (`packaging/aur/plastinka-bin`), пакета в AUR пока нет.
+Пакет берёт тот же архив из релиза, сверяет его SHA-256 и ставит программу в
+`/usr/bin/Plastinka`, ярлык и значки — в системные каталоги. Зависимости
+(ALSA, libxkbcommon, библиотеки X11) pacman поставит сам.
+
+```sh
+sudo pacman -S --needed base-devel git
+git clone --depth 1 https://github.com/welcomeforalone/plastinka-yamusic-rust.git
+cd plastinka-yamusic-rust/packaging/aur/plastinka-bin
+makepkg -si
+```
+
+Обновление — в той же папке:
+
+```sh
+git pull
+makepkg -si
+```
+
+Удаление — `sudo pacman -R plastinka-bin`. Встроенное автообновление такую
+установку не трогает: в «Настройки → О программе» вместо переключателя
+написано, что обновлять её нужно менеджером пакетов.
+
+Если раньше стояла версия из `install.sh`, сначала уберите её
+(`sh install.sh --uninstall` в распакованной папке). Иначе ярлык в меню будет
+запускать старую копию из `~/.local/bin`: ярлык с тем же именем в
+`~/.local/share/applications` перекрывает системный.
+
+Собрать из исходников вместо готового архива — PKGBUILD `packaging/aur/plastinka`
+(нужен Rust, сборка занимает несколько минут).
