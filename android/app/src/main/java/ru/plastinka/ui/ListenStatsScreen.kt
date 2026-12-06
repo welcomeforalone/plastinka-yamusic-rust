@@ -115,6 +115,10 @@ fun ListenStatsScreen(onBack: () -> Unit, devices: (@Composable ColumnScope.() -
                     )
                 }
                 Spacer(Modifier.height(20.dp))
+                SectionTitle("Карта прослушиваний")
+                Spacer(Modifier.height(12.dp))
+                ListenHeatmapCard(shown.days, todayLocal())
+                Spacer(Modifier.height(20.dp))
                 SectionTitle("Эта неделя")
                 Spacer(Modifier.height(12.dp))
                 WeekCard(data)

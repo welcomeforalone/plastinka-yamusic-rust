@@ -21,6 +21,9 @@ use super::{Effect, Library, Message, PAGE_SIDE, PAGE_TOP};
 use crate::api::{Ymd, days_from_civil};
 use crate::datasync::{DeviceStats, combine};
 use crate::plugins::PluginSettings;
+use crate::plugins::listen_heatmap::{
+    heat_day_info, heat_grid, heat_summary, heat_year_or_current, heat_years,
+};
 use crate::plugins::listen_time::{
     self, ListenStats, Period, Totals, Week, days_text, flame, format_long, format_short,
     share_text, today_local,
@@ -29,6 +32,7 @@ use crate::storage::{self, StorageError};
 use crate::ui::Dialog;
 use crate::ui::Message as App;
 use crate::ui::gate;
+use crate::ui::heatmap;
 use crate::ui::icons::{Icon, icon, spinner};
 use crate::ui::scroll;
 use crate::ui::theme::{self, Style};
@@ -49,6 +53,8 @@ const CARD_MIN: f32 = 200.0;
 const CARD_GAP: f32 = 12.0;
 /// Размер огонька в заголовке.
 const FLAME_SIZE: f32 = 14.0;
+/// Сторона клетки легенды карты.
+const HEAT_LEGEND_CELL: f32 = 11.0;
 /// Высота таблетки серии в заголовке окна.
 const PILL_HEIGHT: f32 = 24.0;
 /// Отступ таймера от краёв окна: не заезжает на название и кнопки окна, а
@@ -75,6 +81,10 @@ pub enum Msg {
     RestorePicked(Result<Option<Box<ListenStats>>, String>),
     RestoreConfirmed,
     ResetConfirmed,
+    /// Год карты прослушиваний.
+    HeatYear(i32),
+    /// День под курсором на карте (`None` — курсор ушёл).
+    HeatHover(Option<Ymd>),
 }
 
 /// Номер последнего снимка и номер записанного: фоновая запись может прийти
@@ -238,6 +248,9 @@ pub(super) struct Listen {
     merged: Option<ListenStats>,
     /// Для какой версии своих данных посчитано `merged`.
     merged_for: Option<u64>,
+    /// Карта прослушиваний: период и день под курсором (не сохраняются).
+    heat_year: i32,
+    heat_hover: Option<Ymd>,
 }
 
 impl Listen {
@@ -259,6 +272,8 @@ impl Listen {
             own_id: String::new(),
             merged: None,
             merged_for: None,
+            heat_year: today_local().0,
+            heat_hover: None,
         }
     }
 
@@ -669,6 +684,15 @@ impl Library {
                 self.listen.visit(today);
                 (Task::none(), None)
             }
+            Msg::HeatYear(year) => {
+                self.listen.heat_year = year;
+                self.listen.heat_hover = None;
+                (Task::none(), None)
+            }
+            Msg::HeatHover(day) => {
+                self.listen.heat_hover = day;
+                (Task::none(), None)
+            }
             Msg::Saved(true) => {
                 self.listen.failed = false;
                 (Task::none(), None)
@@ -833,7 +857,7 @@ fn title_view<'a>(title: &Title, settings: &PluginSettings) -> Element<'a, App> 
         if settings.listen_flame_title {
             // Нажимаема только таблетка: остальной заголовок (таймер, «|»,
             // пустое место) мышь не ловит, и окно тянется за него.
-            items = items.push(streak_pill(count));
+            items = items.push(streak_pill(count, settings.listen_label));
         } else {
             items = items.push(caption(streak_text(count, settings.listen_label)));
         }
@@ -847,32 +871,37 @@ fn title_view<'a>(title: &Title, settings: &PluginSettings) -> Element<'a, App> 
         .into()
 }
 
-/// Таблетка серии в заголовке: огонёк цвета серии и число; нажатие открывает
-/// «Статистику». Курсор-рука у кнопки iced по умолчанию.
-fn streak_pill<'a>(count: u64) -> Element<'a, App> {
-    button(
-        row![
-            icon(Icon::Flame, FLAME_SIZE, flame_color(count)),
-            theme::line(count.to_string(), Style::Caption, theme::text_secondary()),
-        ]
-        .spacing(4)
-        .align_y(Alignment::Center),
-    )
-    .height(PILL_HEIGHT)
-    .padding(Padding::default().left(10).right(12))
-    .style(|_, status| button::Style {
-        background: Some(
-            match status {
-                button::Status::Hovered | button::Status::Pressed => theme::surface_4(),
-                _ => theme::surface_3(),
-            }
-            .into(),
+/// Таблетка серии в заголовке: огонёк цвета серии, затем число или («Подписи»
+/// включены) «Дней подряд: N»; нажатие открывает «Статистику». Курсор-рука у
+/// кнопки iced по умолчанию.
+fn streak_pill<'a>(count: u64, label: bool) -> Element<'a, App> {
+    let content = row![
+        icon(Icon::Flame, FLAME_SIZE, flame_color(count)),
+        theme::line(
+            streak_text(count, label),
+            Style::Caption,
+            theme::text_secondary()
         ),
-        border: Border::default().rounded(widgets::ROUND),
-        ..button::Style::default()
-    })
-    .on_press(App::Library(Message::Nav(super::Section::Stats)))
-    .into()
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    // Кнопка iced кладёт содержимое к верху: центрируем по высоте явно.
+    button(container(content).center_y(Length::Fill))
+        .height(PILL_HEIGHT)
+        .padding(Padding::default().left(10).right(12))
+        .style(|_, status| button::Style {
+            background: Some(
+                match status {
+                    button::Status::Hovered | button::Status::Pressed => theme::surface_4(),
+                    _ => theme::surface_3(),
+                }
+                .into(),
+            ),
+            border: Border::default().rounded(widgets::ROUND),
+            ..button::Style::default()
+        })
+        .on_press(App::Library(Message::Nav(super::Section::Stats)))
+        .into()
 }
 
 /// Сколько карточек влезает в ширину `inner` (не меньше одной).
@@ -996,6 +1025,115 @@ fn stat_card<'a>(label: &'a str, value: String, flame: Option<Color>) -> Element
     .into()
 }
 
+/// Кнопка года: выбранный подсвечен.
+fn heat_pill<'a>(year: i32, selected: bool) -> Element<'a, App> {
+    let color = if selected {
+        theme::text_primary()
+    } else {
+        theme::text_secondary()
+    };
+    button(theme::line(year.to_string(), Style::CaptionStrong, color))
+        .padding([4, 12])
+        .style(move |_, status| button::Style {
+            background: match (selected, status) {
+                (true, _) => Some(theme::surface_4().into()),
+                (false, button::Status::Hovered | button::Status::Pressed) => {
+                    Some(theme::surface_3().into())
+                }
+                _ => None,
+            },
+            border: Border::default().rounded(widgets::ROUND),
+            ..button::Style::default()
+        })
+        .on_press(App::Library(Message::Listen(Msg::HeatYear(year))))
+        .into()
+}
+
+impl Library {
+    /// Карточка «карта прослушиваний»: шапка (итог и годы), сетка года,
+    /// сведения о дне и легенда.
+    fn heat_card<'a>(&'a self, now: Instant, today: Ymd) -> Element<'a, App> {
+        let days = &self.listen.shown().days;
+        let years = heat_years(days, today);
+        // Выбранный год пропал из списка — снова текущий.
+        let year = heat_year_or_current(self.listen.heat_year, &years, today);
+        let live = self.listen.live(now);
+        let secs_of = |day: Ymd| {
+            let base = days.get(&day).copied().unwrap_or(0);
+            if day == today {
+                base.saturating_add(live)
+            } else {
+                base
+            }
+        };
+        let grid = heat_grid(secs_of, year, today);
+        let hovered = self
+            .listen
+            .heat_hover
+            .filter(|day| grid.cell_of(*day).is_some_and(|cell| !cell.future));
+        let info = heat_day_info(
+            hovered,
+            hovered
+                .and_then(|day| grid.cell_of(day))
+                .map_or(0, |cell| cell.secs),
+        );
+        let mut header = row![
+            theme::line(
+                heat_summary(year, grid.total()),
+                Style::BodyStrong,
+                theme::text_primary()
+            ),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        // Кнопки годов — только если лет больше одного.
+        if years.len() > 1 {
+            for choice in years {
+                header = header.push(heat_pill(choice, choice == year));
+            }
+        }
+        let hover = |day: Option<Ymd>| App::Library(Message::Listen(Msg::HeatHover(day)));
+        let legend = row![
+            theme::line("Меньше", Style::Caption, theme::text_tertiary()),
+            row((0..=4_u8).map(|level| {
+                widgets::block(
+                    HEAT_LEGEND_CELL,
+                    HEAT_LEGEND_CELL,
+                    heatmap::legend_color(level),
+                    2.0,
+                )
+            }))
+            .spacing(3),
+            theme::line("Больше", Style::Caption, theme::text_tertiary()),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        container(
+            column![
+                header,
+                heatmap::view(grid.cells, grid.labels, grid.columns, hovered, hover),
+                row![
+                    theme::line(info, Style::Secondary, theme::text_secondary()),
+                    Space::new().width(Length::Fill),
+                    legend,
+                ]
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8),
+        )
+        .padding(Padding {
+            top: 12.0,
+            right: 16.0,
+            bottom: 12.0,
+            left: 16.0,
+        })
+        .width(Length::Fill)
+        .style(card_style)
+        .into()
+    }
+}
+
 /// Сетка карточек по `columns` в ряд; неполный ряд добивается пустым местом.
 fn card_grid<'a>(cards: Vec<Element<'a, App>>, columns: usize) -> Element<'a, App> {
     let mut grid = column![].spacing(CARD_GAP);
@@ -1103,7 +1241,8 @@ impl Library {
             ))
             .into();
         }
-        let data = self.listen.stats_data(Instant::now(), today_local());
+        let (now, today) = (Instant::now(), today_local());
+        let data = self.listen.stats_data(now, today);
         let inner = (self.panel_width - 2.0 * PAGE_SIDE).max(CARD_MIN);
         let columns = card_columns(inner);
         let periods = vec![
@@ -1175,6 +1314,7 @@ impl Library {
             .spacing(4),
             card_grid(periods, columns),
             card_grid(streaks, columns),
+            self.heat_card(now, today),
             theme::line("Эта неделя", Style::Title, theme::text_primary()),
             week,
         ]

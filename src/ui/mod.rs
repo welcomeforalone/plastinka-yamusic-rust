@@ -15,6 +15,7 @@ mod fps;
 mod gate;
 mod gpu;
 mod heartbeat;
+mod heatmap;
 mod history;
 mod history_store;
 mod icons;
