@@ -103,7 +103,10 @@ data class MonthTopUi(
     val error: String? = null,
 )
 
-/** Серверная история. `days == null` — ещё не получена; ошибка хранится, только если показать нечего. */
+/**
+ * Серверная история. `days == null` — ещё не получена. `error` — ошибка последнего запроса,
+ * даже если старые дни есть (успех её сбрасывает); экран решает, как её показать.
+ */
 data class HistoryUi(
     val loading: Boolean = false,
     val days: List<ru.plastinka.data.HistoryDay>? = null,
@@ -652,21 +655,59 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Серверная история: независимый запрос, её сбой не трогает плейлисты, альбомы и исполнителей. */
     fun loadHistory() {
         val token = plastinka.tokenStore.load() ?: return
+        // Журналы других устройств обновляются независимо от серверной истории.
+        if (Prefs.historySync) ru.plastinka.datasync.HistorySyncHolder.requestFull()
         historyJob?.cancel()
         _history.value = _history.value.copy(loading = true)
         historyJob = viewModelScope.launch {
-            val days = attempt { plastinka.api.history(token) }
-            val old = _history.value
-            _history.value = HistoryUi(
-                loading = false,
-                days = days ?: old.days,
-                error = if (days == null && old.days == null) {
-                    "Не удалось загрузить историю. Проверьте соединение."
-                } else {
-                    null
-                },
-            )
+            var error: String? = null
+            val days = try {
+                plastinka.api.history(token)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = historyErrorText(e)
+                null
+            }
+            _history.value = HistoryUi(loading = false, days = days ?: _history.value.days, error = error)
         }
+    }
+
+    private val _sharedTracks = MutableStateFlow<Map<String, Track>>(emptyMap())
+
+    /** Модели треков из журналов других устройств: догружаются пачкой и держатся, пока работает приложение. */
+    val sharedTracks: StateFlow<Map<String, Track>> = _sharedTracks
+    private val requestedShared = HashSet<String>()
+
+    /** Догружает модели треков, которых ещё не запрашивали; запрошенные (в том числе не найденные) повторно не просятся. */
+    fun loadSharedTracks(ids: Collection<String>) {
+        val token = plastinka.tokenStore.load() ?: return
+        val missing = synchronized(requestedShared) {
+            ids.distinct().filter { it !in _sharedTracks.value && requestedShared.add(it) }
+        }
+        if (missing.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val found = plastinka.api.tracks(token, missing, placeholders = false)
+                _sharedTracks.value = _sharedTracks.value + found.associateBy { it.id }
+                android.util.Log.d("HistorySync", "модели: запрошено ${missing.size}, пришло ${found.size}")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                synchronized(requestedShared) { requestedShared.removeAll(missing.toSet()) }
+                throw e
+            } catch (e: Exception) {
+                // Сеть не ответила: в следующий раз спросим снова.
+                synchronized(requestedShared) { requestedShared.removeAll(missing.toSet()) }
+                android.util.Log.d("HistorySync", "модели: ошибка ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /** Причина сбоя истории (одной фразой, без точки): сеть, код ответа или непонятный ответ. */
+    private fun historyErrorText(e: Exception): String = when (e) {
+        is java.io.IOException -> "Проверьте соединение"
+        is YandexApi.UnauthorizedException -> "Вход больше не действует"
+        is YandexApi.HttpStatusException -> "Сервер ответил ошибкой ${e.code}"
+        else -> "Сервер прислал историю в непонятном виде"
     }
 
     /** Результат или `null` при ошибке сети и API (отмена пробрасывается). */
@@ -898,6 +939,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun logout() {
         plastinka.tokenStore.clear()
+        ru.plastinka.datasync.DeviceSyncHolder.onLogout()
+        ru.plastinka.datasync.HistorySyncHolder.onLogout()
         resetSession(clearHistory = true)
         _loginNotice.value = null
     }
@@ -932,7 +975,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         monthTopJob?.cancel()
         _monthTop.value = MonthTopUi()
         _history.value = HistoryUi()
-        if (clearHistory) ru.plastinka.data.PlayLog.clear()
+        if (clearHistory) {
+            ru.plastinka.data.PlayLog.clear()
+            _sharedTracks.value = emptyMap()
+            synchronized(requestedShared) { requestedShared.clear() }
+        }
         playlist.reset()
         album.reset()
         artist.reset()

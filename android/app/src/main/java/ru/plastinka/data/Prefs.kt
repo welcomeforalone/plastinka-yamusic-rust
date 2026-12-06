@@ -80,6 +80,9 @@ object Prefs {
     private const val KEY_SLOP_DISLIKE = "plugin_slopless_dislike"
     private const val KEY_COPY_NAME = "plugin_copy_name"
     private const val KEY_COPY_FORMAT = "plugin_copy_name_format"
+    private const val KEY_LISTEN_TIME = "plugin_listen_time"
+    private const val KEY_LISTEN_SYNC = "plugin_listen_time_sync"
+    private const val KEY_HISTORY_SYNC = "history_sync"
     private const val KEY_WAVE_ACTIVITY = "wave_activity"
     private const val KEY_WAVE_ACTIVITY_NAME = "wave_activity_name"
     private const val KEY_WAVE_DIVERSITY = "wave_diversity"
@@ -126,6 +129,18 @@ object Prefs {
     var slopDislike by mutableStateOf(false)
         private set
     var copyName by mutableStateOf(false)
+        private set
+
+    /** YandexMusicTime: время прослушивания и серия дней (выключен по умолчанию, как на десктопе). */
+    var listenTime by mutableStateOf(false)
+        private set
+
+    /** YandexMusicTime: синхронизировать статистику между устройствами через DataSync (включено по умолчанию, как на десктопе). */
+    var listenSync by mutableStateOf(true)
+        private set
+
+    /** «История с других устройств»: общий журнал прослушиваний через DataSync (включено по умолчанию, не зависит от плагина). */
+    var historySync by mutableStateOf(true)
         private set
 
     /** Сервис воспроизведения подписывается, чтобы сразу перепроверить играющий трек. */
@@ -191,6 +206,9 @@ object Prefs {
         slopAutoskip = bool(KEY_SLOP_AUTOSKIP, true)
         slopDislike = bool(KEY_SLOP_DISLIKE, false)
         copyName = bool(KEY_COPY_NAME, false)
+        listenTime = bool(KEY_LISTEN_TIME, false)
+        listenSync = bool(KEY_LISTEN_SYNC, true)
+        historySync = bool(KEY_HISTORY_SYNC, true)
         copyFormat = CopyName.sanitize(all[KEY_COPY_FORMAT] as? String)
         waveSettings = WaveSettings.fromStored(
             all[KEY_WAVE_ACTIVITY] as? String,
@@ -391,6 +409,10 @@ object Prefs {
         changeSlopDislike(false)
         changeCopyName(false)
         changeCopyFormat(CopyName.DEFAULT_FORMAT)
+        // Выключение сохраняет накопленное; сама статистика остаётся (как на десктопе).
+        if (listenTime) changeListenTime(false)
+        if (!listenSync) changeListenSync(true)
+        if (!historySync) changeHistorySync(true)
         if (syncEnabled) changeSyncEnabled(false)
         changeSyncDelay(0)
     }
@@ -431,6 +453,28 @@ object Prefs {
     fun changeSlopDislike(on: Boolean) {
         slopDislike = on
         store?.edit()?.putBoolean(KEY_SLOP_DISLIKE, on)?.apply()
+    }
+
+    /** Включение читает файл статистики, выключение переносит накопленное и пишет его. */
+    fun changeListenTime(on: Boolean) {
+        listenTime = on
+        store?.edit()?.putBoolean(KEY_LISTEN_TIME, on)?.apply()
+        ru.plastinka.playback.ListenTimeHolder.setEnabled(on)
+        ru.plastinka.datasync.DeviceSyncHolder.onSettingsChanged()
+    }
+
+    /** Переключатель «Синхронизировать между устройствами». */
+    fun changeListenSync(on: Boolean) {
+        listenSync = on
+        store?.edit()?.putBoolean(KEY_LISTEN_SYNC, on)?.apply()
+        ru.plastinka.datasync.DeviceSyncHolder.onSettingsChanged()
+    }
+
+    /** Выключение останавливает синхронизацию и стирает кэш чужих журналов, включение запускает полный цикл. */
+    fun changeHistorySync(on: Boolean) {
+        historySync = on
+        store?.edit()?.putBoolean(KEY_HISTORY_SYNC, on)?.apply()
+        ru.plastinka.datasync.HistorySyncHolder.onSettingsChanged()
     }
 
     fun changeCopyName(on: Boolean) {

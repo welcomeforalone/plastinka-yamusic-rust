@@ -19,6 +19,7 @@ use iced::{Alignment, Border, Color, Element, Length, Padding, Task};
 
 use super::{Effect, Library, Message, PAGE_SIDE, PAGE_TOP};
 use crate::api::{Ymd, days_from_civil};
+use crate::datasync::{DeviceStats, combine};
 use crate::plugins::PluginSettings;
 use crate::plugins::listen_time::{
     self, ListenStats, Period, Totals, Week, days_text, flame, format_long, format_short,
@@ -54,8 +55,10 @@ const SIDE_GAP: f32 = 170.0;
 
 #[derive(Clone)]
 pub enum Msg {
-    /// Файл прочитан.
-    Loaded(Box<ListenStats>),
+    /// Файл прочитан (или восстановлен из резервной копии).
+    Loaded(Box<listen_time::Loaded>),
+    /// «Открыть папку» с резервными копиями.
+    OpenBackup,
     /// Секундный (или минутный) тик.
     Tick,
     /// Фоновая запись закончилась: удалась ли.
@@ -205,10 +208,10 @@ fn week_rows(week: &Week, today_index: usize) -> Vec<WeekRow> {
 
 /// Состояние учёта.
 pub(super) struct Listen {
-    enabled: bool,
+    pub(super) enabled: bool,
     stats: ListenStats,
     /// Файл прочитан: до этого не пишем и серию не отмечаем.
-    loaded: bool,
+    pub(super) loaded: bool,
     /// Секунды этого запуска.
     session: u64,
     /// С какого момента идут ещё не перенесённые секунды.
@@ -223,6 +226,16 @@ pub(super) struct Listen {
     /// Копия из файла ждёт подтверждения в диалоге и её описание для него.
     pending_restore: Option<Box<ListenStats>>,
     restore_text: String,
+    /// Номер версии своих данных: растёт при каждой правке `stats`.
+    rev: u64,
+    /// Остальные устройства из DataSync и идентификатор этого.
+    others: Vec<DeviceStats>,
+    own_id: String,
+    /// Свои данные плюс остальные устройства — только для показа (в файл не
+    /// пишется); `None`, когда других устройств нет.
+    merged: Option<ListenStats>,
+    /// Для какой версии своих данных посчитано `merged`.
+    merged_for: Option<u64>,
 }
 
 impl Listen {
@@ -239,7 +252,73 @@ impl Listen {
             failed: false,
             pending_restore: None,
             restore_text: String::new(),
+            rev: 0,
+            others: Vec::new(),
+            own_id: String::new(),
+            merged: None,
+            merged_for: None,
         }
+    }
+
+    /// Версия своих данных (для расписания синхронизации).
+    pub(super) fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    /// Только свои данные: то, что пишется в файл, копии и в базу.
+    pub(super) fn local(&self) -> &ListenStats {
+        &self.stats
+    }
+
+    /// Другие устройства из базы синхронизации.
+    pub(super) fn others(&self) -> &[DeviceStats] {
+        &self.others
+    }
+
+    /// Что показывать: сумма устройств, а без других устройств — свои данные.
+    fn shown(&self) -> &ListenStats {
+        self.merged.as_ref().unwrap_or(&self.stats)
+    }
+
+    /// Новый список других устройств (после цикла синхронизации).
+    pub(super) fn set_others(&mut self, own_id: &str, devices: Vec<DeviceStats>) {
+        if self.others != devices || self.own_id != own_id {
+            own_id.clone_into(&mut self.own_id);
+            self.others = devices;
+            self.merged_for = None;
+        }
+    }
+
+    /// Пересчитывает сумму устройств, если свои данные или чужие изменились.
+    /// Зовётся в конце каждого обновления окна, а не при отрисовке.
+    pub(super) fn refresh_merged(&mut self) {
+        if self.others.is_empty() {
+            self.merged = None;
+            self.merged_for = None;
+        } else if self.merged_for != Some(self.rev) || self.merged.is_none() {
+            self.merged = Some(combine(&self.stats, &self.own_id, &self.others));
+            self.merged_for = Some(self.rev);
+        }
+    }
+
+    /// Свои данные изменились.
+    fn touch(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+    }
+
+    /// Свои дни из базы синхронизации (резервная копия) поднимают локальную
+    /// статистику: максимум по дню, пока шёл цикл, секунды могли прибавиться.
+    /// Сохраняется обычным путём (с резервными копиями). `true` — что-то
+    /// изменилось.
+    pub(super) fn apply_restored(&mut self, restored: ListenStats) -> bool {
+        let merged = listen_time::merge(&self.stats, &restored);
+        if merged == self.stats {
+            return false;
+        }
+        self.stats = merged;
+        self.touch();
+        self.dirty = true;
+        true
     }
 
     /// Переносит целые секунды в статистику за `today`, остаток оставляет.
@@ -258,6 +337,7 @@ impl Listen {
             return;
         }
         self.stats.add(today, whole);
+        self.touch();
         self.session = self.session.saturating_add(whole);
         self.dirty = true;
         self.since = since.checked_add(Duration::from_secs(whole)).or(Some(now));
@@ -291,6 +371,7 @@ impl Listen {
     fn visit(&mut self, today: Ymd) {
         if self.enabled && self.loaded && !self.minimized && self.stats.streak.visit(today) {
             self.dirty = true;
+            self.touch();
         }
     }
 
@@ -303,6 +384,7 @@ impl Listen {
             self.dirty = true;
         }
         self.stats = disk;
+        self.touch();
         self.loaded = true;
     }
 
@@ -352,6 +434,7 @@ impl Listen {
     fn reset(&mut self, now: Instant, today: Ymd) {
         self.fold(now, today);
         self.stats.reset_time();
+        self.touch();
         self.session = 0;
         if self.since.is_some() {
             self.since = Some(now);
@@ -367,6 +450,7 @@ impl Listen {
             return false;
         };
         self.stats = *copy;
+        self.touch();
         self.session = 0;
         if self.since.is_some() {
             self.since = Some(now);
@@ -381,15 +465,19 @@ impl Listen {
     fn shown_streak(&self) -> (u64, u64) {
         match streak_hook() {
             Some(days) => (days, days),
-            None => (self.stats.streak.count, self.stats.streak.best),
+            None => {
+                let streak = &self.shown().streak;
+                (streak.count, streak.best)
+            }
         }
     }
 
     /// Данные экрана «Статистика» с живыми секундами.
     fn stats_data(&self, now: Instant, today: Ymd) -> StatsData {
         let live = self.live(now);
-        let mut totals = self.stats.totals(today);
-        let mut week = self.stats.week(today);
+        let shown = self.shown();
+        let mut totals = shown.totals(today);
+        let mut week = shown.week(today);
         for value in [
             &mut totals.day,
             &mut totals.week,
@@ -425,7 +513,7 @@ impl Listen {
 
     /// Время за период вместе с живыми секундами.
     fn period_secs(&self, period: Period, now: Instant, today: Ymd) -> u64 {
-        let totals = self.stats.totals(today);
+        let totals = self.shown().totals(today);
         let base = match period {
             Period::Total => totals.total,
             Period::Year => totals.year,
@@ -475,7 +563,7 @@ impl Library {
                     .await
                     .unwrap_or_default()
             },
-            |stats| Message::Listen(Msg::Loaded(Box::new(stats))),
+            |loaded| Message::Listen(Msg::Loaded(Box::new(loaded))),
         )
     }
 
@@ -509,6 +597,7 @@ impl Library {
         let now = Instant::now();
         let sounding = self.listen_sounding();
         self.listen.sync(sounding, now, today_local());
+        self.listen.refresh_merged();
         if self.listen.take_due(now) {
             let save = self.listen_save_task();
             self.tasks.push(save);
@@ -523,7 +612,11 @@ impl Library {
             let sounding = self.listen_sounding();
             self.listen.sync(sounding, now, today_local());
             self.listen.visit(today_local());
-            return Task::none();
+            // Синхронизация готовится при первом включении; готовая — сразу в цикл.
+            return Task::batch([
+                self.sync_open_if_needed(),
+                self.sync_start(super::device_sync::Reason::Start),
+            ]);
         }
         if self.listen.take_now(now) {
             self.listen_save_task()
@@ -545,10 +638,27 @@ impl Library {
     pub(super) fn listen_msg(&mut self, msg: Msg) -> (Task<Message>, Option<Effect>) {
         let (now, today) = (Instant::now(), today_local());
         match msg {
-            Msg::Loaded(stats) => {
-                self.listen.loaded(*stats);
+            Msg::Loaded(loaded) => {
+                let listen_time::Loaded {
+                    stats,
+                    restored_from,
+                } = *loaded;
+                self.listen.loaded(stats);
                 self.listen.visit(today);
-                (Task::none(), None)
+                let toast = restored_from.map(|(year, month, day)| {
+                    Effect::Toast(format!(
+                        "Статистика восстановлена из резервной копии от {day:02}.{month:02}.{year:04}"
+                    ))
+                });
+                (Task::none(), toast)
+            }
+            Msg::OpenBackup => {
+                let opened =
+                    listen_time::backup_dir().is_some_and(|dir| open::that_detached(dir).is_ok());
+                let toast = (!opened).then(|| {
+                    Effect::Toast("Не удалось открыть папку с резервными копиями".to_owned())
+                });
+                (Task::none(), toast)
             }
             Msg::Tick => {
                 self.listen.visit(today);
@@ -640,7 +750,9 @@ impl Library {
             }
             Msg::ResetConfirmed => {
                 self.listen.reset(now, today);
-                let save = self.listen_save_now(now);
+                // Сброс явный: свои дни в базе удаляются, а не восстанавливаются.
+                let mark = self.sync_note_reset();
+                let save = Task::batch([self.listen_save_now(now), mark]);
                 (
                     save,
                     Some(Effect::DialogDone(Some(
@@ -824,7 +936,7 @@ async fn pick_backup() -> Result<Option<Box<ListenStats>>, String> {
     }
 }
 
-fn card_style(_: &iced::Theme) -> container::Style {
+pub(super) fn card_style(_: &iced::Theme) -> container::Style {
     container::Style {
         background: Some(theme::surface_1().into()),
         border: Border {
@@ -1028,7 +1140,7 @@ impl Library {
             ),
         ]
         .spacing(12);
-        let page = column![
+        let mut page = column![
             column![
                 theme::line("Статистика", Style::Display, theme::text_primary()),
                 theme::line(
@@ -1042,9 +1154,13 @@ impl Library {
             card_grid(streaks, columns),
             theme::line("Эта неделя", Style::Title, theme::text_primary()),
             week,
-            buttons.wrap(),
         ]
         .spacing(20);
+        // Устройства из базы синхронизации, если они есть.
+        if let Some(devices) = self.sync_devices_block() {
+            page = page.push(devices);
+        }
+        let page = page.push(buttons.wrap());
         scroll::smooth(
             scrollable(container(page).width(Length::Fill).padding(Padding {
                 top: PAGE_TOP,
@@ -1437,6 +1553,98 @@ mod tests {
         assert_eq!(parse_streak("-1"), None);
         assert_eq!(parse_streak("много"), None);
         assert_eq!(parse_streak(""), None);
+    }
+
+    fn other_device(day: Ymd, secs: u64) -> DeviceStats {
+        let mut stats = ListenStats::default();
+        stats.add(day, secs);
+        stats.streak.visit(day);
+        DeviceStats {
+            info: crate::datasync::DeviceInfo {
+                id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                name: "Ноутбук".to_owned(),
+                platform: "linux".to_owned(),
+            },
+            updated: 1,
+            stats,
+        }
+    }
+
+    #[test]
+    fn numbers_are_combined_only_with_other_devices() {
+        let base = Instant::now();
+        let mut listen = on();
+        listen.stats.add(DAY, 100);
+        listen.stats.streak.visit(DAY);
+        // Без других устройств — свои данные.
+        listen.refresh_merged();
+        assert_eq!(listen.stats_data(base, DAY).totals.day, 100);
+
+        listen.set_others(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            vec![other_device(DAY, 50)],
+        );
+        listen.refresh_merged();
+        let data = listen.stats_data(base, DAY);
+        assert_eq!((data.totals.day, data.totals.total), (150, 150));
+        assert_eq!(data.week.total, 150);
+        // Таймер в заголовке тоже по объединённым данным.
+        let title = listen.title(&settings(), base, DAY);
+        assert_eq!(title.and_then(|t| t.time).as_deref(), Some("Время: 2м 30с"));
+        // Живые секунды прибавляются сверху.
+        listen.since = Some(base);
+        assert_eq!(listen.stats_data(at(base, 3_000), DAY).totals.day, 153);
+
+        // Свои данные выросли — сумма пересчитывается.
+        listen.since = None;
+        listen.stats.add(DAY, 10);
+        listen.touch();
+        listen.refresh_merged();
+        assert_eq!(listen.stats_data(base, DAY).totals.day, 160);
+
+        // Другие устройства пропали (выключили синхронизацию) — снова свои.
+        listen.set_others("", Vec::new());
+        listen.refresh_merged();
+        assert_eq!(listen.stats_data(base, DAY).totals.day, 110);
+    }
+
+    #[test]
+    fn combined_data_is_never_written_to_the_file() {
+        let mut listen = on();
+        listen.stats.add(DAY, 100);
+        listen.touch();
+        listen.set_others(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            vec![other_device(DAY, 50)],
+        );
+        listen.refresh_merged();
+        // Снимок для файла, копий и экспорта — только свои данные.
+        let snapshot = listen.snapshot();
+        assert_eq!(snapshot.days.get(&DAY), Some(&100));
+        assert_eq!(snapshot.totals(DAY).total, 100);
+        assert_eq!(listen.local().totals(DAY).total, 100);
+        // Сброс и восстановление работают со своими данными.
+        listen.reset(Instant::now(), DAY);
+        assert!(listen.stats.days.is_empty());
+        assert_eq!(listen.others().len(), 1);
+    }
+
+    #[test]
+    fn own_changes_bump_the_revision() {
+        let mut listen = on();
+        let start = listen.rev();
+        listen.stats.streak.visit((2026, 11, 21));
+        listen.visit(DAY);
+        assert_ne!(listen.rev(), start, "серия отмечена");
+        let after_visit = listen.rev();
+        listen.visit(DAY);
+        assert_eq!(
+            listen.rev(),
+            after_visit,
+            "повторная отметка ничего не меняет"
+        );
+        listen.reset(Instant::now(), DAY);
+        assert_ne!(listen.rev(), after_visit);
     }
 
     #[test]

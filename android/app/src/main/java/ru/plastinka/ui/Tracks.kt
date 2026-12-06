@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -116,6 +117,8 @@ fun TrackRow(
     modifier: Modifier = Modifier,
     /** Номер места слева от обложки (топ месяца); `null` — без номера. */
     number: Int? = null,
+    /** Мелкая подпись после исполнителей (имя другого устройства в «Истории»); `null` — без подписи. */
+    caption: String? = null,
 ) {
     // Копия недоступного трека: видимые строки просят поиск (`want` сам отсекает лишнее).
     if (!track.available) LaunchedEffect(track.id) { Relink.current?.want(track) }
@@ -182,6 +185,15 @@ fun TrackRow(
                     maxLines = 1,
                     modifier = Modifier.weight(1f, fill = false).then(links.artists),
                 )
+                if (caption != null) {
+                    PlText(
+                        "· $caption",
+                        PlType.caption,
+                        Pl.text3,
+                        maxLines = 1,
+                        modifier = Modifier.widthIn(max = 120.dp),
+                    )
+                }
             }
         }
         // Зоны нажатия уже, чем в макете по высоте: значки встают с зазором 12 dp

@@ -191,6 +191,8 @@ const COPIED_FOR: Duration = Duration::from_secs(2);
 const TOAST_FOR: Duration = Duration::from_secs(6);
 /// Сколько ждать отзыва несохранённого токена при закрытии окна.
 const REVOKE_ON_CLOSE: Duration = Duration::from_secs(3);
+/// Сколько при выходе ждём выгрузки статистики в DataSync.
+const SYNC_ON_CLOSE: Duration = Duration::from_secs(3);
 /// Ширина окна, ниже которой в плеере остаются только главные кнопки.
 pub const COMPACT_WIDTH: f32 = 1100.0;
 
@@ -318,11 +320,19 @@ pub struct Prefs {
     pub auto_update: bool,
     /// Крестик прячет окно в трей (если трей есть).
     pub close_to_tray: bool,
+    /// Прослушивания с других устройств в «Истории» (общая база DataSync).
+    pub history_sync: bool,
     /// Качество звука и нормализация громкости (раздел «Звук»).
     pub quality: AudioQuality,
     pub normalize: bool,
-    /// Искать текст песни в LRCLib, если у Яндекса его нет.
+    /// Искать текст песни в LRCLib, если у Яндекса его нет или он без меток
+    /// времени.
     pub lyrics_lrclib: bool,
+    /// Genius — последний источник обычного текста (по умолчанию выключен).
+    pub lyrics_genius: bool,
+    /// Токен Genius задан: без него переключатель неактивен. В `config.toml`
+    /// не пишется.
+    pub genius_ready: bool,
     /// Discord Rich Presence (блок «Discord»).
     pub discord: discord::Settings,
     /// Application ID Discord задан: без него блок «Discord» неактивен.
@@ -341,9 +351,12 @@ impl Default for Prefs {
             visualizer: true,
             auto_update: false,
             close_to_tray: true,
+            history_sync: true,
             quality: AudioQuality::default(),
             normalize: false,
             lyrics_lrclib: true,
+            lyrics_genius: false,
+            genius_ready: false,
             discord: discord::Settings::default(),
             discord_ready: false,
         }
@@ -373,6 +386,7 @@ impl Prefs {
             visualizer: config.visualizer.unwrap_or(true),
             auto_update: config.auto_update.unwrap_or(false),
             close_to_tray: config.close_to_tray.unwrap_or(true),
+            history_sync: config.history_sync.unwrap_or(true),
             quality: config
                 .audio_quality
                 .as_deref()
@@ -380,6 +394,8 @@ impl Prefs {
                 .unwrap_or_default(),
             normalize: config.normalize.unwrap_or(false),
             lyrics_lrclib: config.lyrics_lrclib.unwrap_or(true),
+            lyrics_genius: config.lyrics_genius.unwrap_or(false),
+            genius_ready: !crate::lyrics::genius::token(config.genius_token.as_deref()).is_empty(),
             discord: discord::Settings {
                 enabled: config.discord_enabled.unwrap_or(true),
                 status: config
@@ -417,9 +433,11 @@ impl Prefs {
         config.visualizer = Some(self.visualizer);
         config.auto_update = Some(self.auto_update);
         config.close_to_tray = Some(self.close_to_tray);
+        config.history_sync = Some(self.history_sync);
         config.audio_quality = Some(self.quality.key().to_owned());
         config.normalize = Some(self.normalize);
         config.lyrics_lrclib = Some(self.lyrics_lrclib);
+        config.lyrics_genius = Some(self.lyrics_genius);
         config.discord_enabled = Some(self.discord.enabled);
         config.discord_status = Some(self.discord.status.key().to_owned());
         config.discord_on_pause = Some(self.discord.on_pause);
@@ -529,10 +547,13 @@ pub enum Message {
     Recheck,
     Logout,
     LoggedOut(Arc<StoredToken>, Result<(), Failure>),
+    /// Переключатель «История с других устройств».
+    ToggleHistorySync,
 
     ConfigLoaded(
         Prefs,
         PluginSettings,
+        Option<String>,
         Option<String>,
         api::WaveSettings,
         mini::MiniPrefs,
@@ -571,6 +592,7 @@ pub enum Message {
     SetAudioQuality(AudioQuality),
     SetNormalize(bool),
     SetLyricsLrclib(bool),
+    SetLyricsGenius(bool),
     /// Настройки Discord Rich Presence.
     SetDiscord(discord::Settings),
     /// «Слушать вместе»: включить или выключить, имя устройства, задержка.
@@ -640,10 +662,15 @@ pub struct App {
     discord_app_id: String,
     /// `discord_app_id` из `config.toml` (своё приложение вместо встроенных).
     discord_override: Option<String>,
+    /// `genius_token` из `config.toml` (свой токен вместо встроенного).
+    genius_override: Option<String>,
     /// «Слушать вместе»: служба связи, пока включена и открыто главное окно.
     sync: Option<Service>,
     /// Настройки `[sync]`: хранит окно, пишет в `config.toml`.
     sync_cfg: SyncConfig,
+    /// `config.toml` уже прочитан: `sync_cfg` настоящий, идентификатор устройства
+    /// можно брать (иначе он перезапишет сохранённый).
+    sync_cfg_ready: bool,
     /// Папка скачанных треков (`download_dir` в `config.toml`); по умолчанию нет.
     download_dir: Option<PathBuf>,
     /// Имя компьютера для имени устройства по умолчанию.
@@ -725,8 +752,10 @@ impl App {
             discord: None,
             discord_app_id: String::new(),
             discord_override: None,
+            genius_override: None,
             sync: None,
             sync_cfg: SyncConfig::default(),
+            sync_cfg_ready: false,
             download_dir: None,
             sync_default_name: default_device_name(),
             sync_failed: false,
@@ -772,6 +801,7 @@ impl App {
                     Prefs::from_config(&config),
                     plugin_settings(&config),
                     config.discord_app_id.clone(),
+                    config.genius_token.clone(),
                     api::WaveSettings::from_config(&config.wave_settings),
                     mini::MiniPrefs::from_config(&config.mini_player),
                     config.equalizer(),
@@ -1221,6 +1251,15 @@ impl App {
                 Ok(()) => self.settings.autostart = enable,
                 Err(text) => self.show_toast(text),
             },
+            Message::ToggleHistorySync => {
+                let prefs = Prefs {
+                    history_sync: !self.prefs.history_sync,
+                    ..self.prefs
+                };
+                let save = self.change_prefs(prefs);
+                let sync = self.history_sync_switched();
+                return Task::batch([save, sync]);
+            }
             Message::ToggleCloseToTray => {
                 let prefs = Prefs {
                     close_to_tray: !self.prefs.close_to_tray,
@@ -1303,7 +1342,13 @@ impl App {
             Message::LoggedOut(token, result) => match result {
                 // Отзываем только после удаления с компьютера, как в CLI.
                 Ok(()) => {
-                    return Task::batch([self.start_login(None), self.revoke_in_background(token)]);
+                    // Кэш чужих прослушиваний принадлежит аккаунту: удаляем.
+                    let forget = Task::perform(library::forget_history_cache(), |()| Message::Noop);
+                    return Task::batch([
+                        self.start_login(None),
+                        self.revoke_in_background(token),
+                        forget,
+                    ]);
                 }
                 Err(failure) => self.show_toast(format!("Выйти не удалось: {}", failure.text)),
             },
@@ -1312,6 +1357,7 @@ impl App {
                 prefs,
                 plugins,
                 discord_override,
+                genius_override,
                 wave_settings,
                 mini_prefs,
                 eq,
@@ -1319,7 +1365,9 @@ impl App {
                 download_dir,
             ) => {
                 self.discord_override = discord_override;
+                self.genius_override = genius_override;
                 self.sync_cfg = sync;
+                self.sync_cfg_ready = true;
                 // С тестовыми хуками папка только из хука: настоящую не трогаем.
                 self.download_dir = if storage::test_hooks_active() {
                     std::env::var_os("PLASTINKA_TEST_DOWNLOAD_DIR")
@@ -1346,11 +1394,12 @@ impl App {
                 self.sidebar = anim::settled(prefs.sidebar_collapsed, anim::PANEL);
                 self.apply_prefs(prefs);
                 let plugins = self.apply_plugins(plugins);
+                let history = self.bind_history_sync();
                 let check = self.auto_update_check();
                 if rescaled {
-                    return Task::batch([plugins, check, self.refresh_size()]);
+                    return Task::batch([plugins, history, check, self.refresh_size()]);
                 }
-                return Task::batch([plugins, check]);
+                return Task::batch([plugins, history, check]);
             }
             Message::SetSyncEnabled(on) => {
                 self.sync_cfg.enabled = Some(on);
@@ -1484,6 +1533,18 @@ impl App {
                 };
                 return Task::batch([save, sync]);
             }
+            Message::SetLyricsGenius(lyrics_genius) => {
+                let prefs = Prefs {
+                    lyrics_genius,
+                    ..self.prefs
+                };
+                let save = self.change_prefs(prefs);
+                let sync = match &mut self.screen {
+                    Screen::Main(library) => library.lyrics_sync().map(Message::Library),
+                    _ => Task::none(),
+                };
+                return Task::batch([save, sync]);
+            }
             Message::SetNormalize(normalize) => {
                 let prefs = Prefs {
                     normalize,
@@ -1525,7 +1586,7 @@ impl App {
                     && self.update_toasted.as_deref() != Some(version.as_str())
                 {
                     self.show_toast(format!(
-                        "Доступна Plastinka {version} — Настройки → О программе"
+                        "Доступна Plastinka {version} — Настройки → Обновления"
                     ));
                     self.update_toasted = Some(version);
                 }
@@ -1637,17 +1698,17 @@ impl App {
     /// Новые настройки плагинов: окну — тоже.
     fn apply_plugins(&mut self, plugins: PluginSettings) -> Task<Message> {
         self.plugins = plugins;
-        match &mut self.screen {
-            Screen::Main(library) => {
-                let task = library.plugins_changed(&self.plugins).map(Message::Library);
-                library.sync_wave_tint(&self.covers, Instant::now());
-                let cover = self
-                    .covers
-                    .want_big(library.wave_cover(), self.http.as_ref().ok());
-                Task::batch([task, cover])
-            }
-            _ => Task::none(),
-        }
+        let Screen::Main(library) = &mut self.screen else {
+            return Task::none();
+        };
+        let task = library.plugins_changed(&self.plugins).map(Message::Library);
+        library.sync_wave_tint(&self.covers, Instant::now());
+        let cover = self
+            .covers
+            .want_big(library.wave_cover(), self.http.as_ref().ok());
+        // Плагину статистики нужны данные устройства для синхронизации.
+        let sync = self.bind_sync();
+        Task::batch([task, cover, sync])
     }
 
     fn apply_prefs(&mut self, prefs: Prefs) {
@@ -1656,6 +1717,11 @@ impl App {
         if let Screen::Main(library) = &mut self.screen {
             library.set_sound(prefs.quality, prefs.normalize);
             library.set_lyrics_lrclib(prefs.lyrics_lrclib);
+            library.set_history_sync(prefs.history_sync);
+            library.set_lyrics_genius(
+                prefs.lyrics_genius,
+                crate::lyrics::genius::token(self.genius_override.as_deref()),
+            );
         }
         self.prefs = prefs;
         self.sync_scheme();
@@ -1681,7 +1747,11 @@ impl App {
             message => return self.settings.update(message),
         }
         self.close_dialog();
-        let prefs = settings::reset_prefs(&self.prefs, self.discord_override.as_deref());
+        let prefs = settings::reset_prefs(
+            &self.prefs,
+            self.discord_override.as_deref(),
+            self.genius_override.as_deref(),
+        );
         let rescaled = prefs.scale != self.prefs.scale;
         self.palette.sync(prefs.accent);
         let plugins = self.apply_plugins(PluginSettings::default());
@@ -1698,7 +1768,8 @@ impl App {
         } else {
             Task::none()
         };
-        Task::batch([plugins, lyrics, save, size])
+        let history = self.history_sync_switched();
+        Task::batch([plugins, lyrics, save, size, history])
     }
 
     /// Страница эквалайзера. Параметры сразу уходят плееру, а в
@@ -1885,19 +1956,49 @@ impl App {
         self.tray = None;
         // Статус в Discord очищается до закрытия окна и больше не появляется.
         self.discord = None;
-        // Время прослушивания: файл небольшой, пишем до выхода синхронно.
-        if let Screen::Main(library) = &mut self.screen {
+        // Время прослушивания: файл небольшой, пишем до выхода синхронно. Если
+        // свои данные изменились, их выгрузка в DataSync идёт не дольше
+        // [`SYNC_ON_CLOSE`]: без сети окно всё равно закроется.
+        let sync_exit = if let Screen::Main(library) = &mut self.screen {
             library.listen_shutdown();
-        }
+            // Статистика и история выгружаются вместе, под одним сроком.
+            match (library.sync_exit(), library.history_sync_exit()) {
+                (None, None) => None,
+                (Some(job), None) | (None, Some(job)) => Some(job),
+                (Some(stats), Some(history)) => {
+                    let both: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                        Box::pin(async move {
+                            tokio::join!(stats, history);
+                        });
+                    Some(both)
+                }
+            }
+        } else {
+            None
+        };
+        let uploading = sync_exit.is_some();
+        let after = match sync_exit {
+            Some(job) => Task::perform(
+                async move {
+                    let _ = tokio::time::timeout(SYNC_ON_CLOSE, job).await;
+                },
+                |()| Message::Exit,
+            ),
+            None => Task::done(Message::Exit),
+        };
         // Собеседник узнаёт о выходе (`bye shutdown`), служба останавливается.
         self.sync = None;
         // Мини-плеер закрывается вместе с главным окном: положение
         // запоминается до выхода.
         if self.mini.take().is_some() {
             // Выходим только после записи: иначе выход оборвёт её.
-            return self.save_prefs().chain(Task::done(Message::Exit));
+            return self.save_prefs().chain(after);
         }
         self.closing = true;
+        if uploading {
+            // Выход придёт сообщением `Exit` и закончит остальное (отзыв токена).
+            return after;
+        }
         let (Some(token), Ok(http)) = (self.unsaved.take(), self.http()) else {
             return iced::exit();
         };
@@ -2410,6 +2511,11 @@ impl App {
         library.set_dpi(self.dpi);
         library.set_sound(self.prefs.quality, self.prefs.normalize);
         library.set_lyrics_lrclib(self.prefs.lyrics_lrclib);
+        library.set_history_sync(self.prefs.history_sync);
+        library.set_lyrics_genius(
+            self.prefs.lyrics_genius,
+            crate::lyrics::genius::token(self.genius_override.as_deref()),
+        );
         // Параметры эквалайзера уходят плееру вместе с громкостью и качеством.
         library.set_equalizer(self.eq.settings);
         library.set_wave_settings(self.wave_settings.clone());
@@ -2417,7 +2523,85 @@ impl App {
         // Окно могло остаться в трее: серия дней его не засчитывает.
         library.listen_minimized(self.paused());
         self.screen = Screen::Main(Box::new(library));
-        task.map(Message::Library)
+        let sync = self.bind_sync();
+        let history = self.bind_history_sync();
+        Task::batch([task.map(Message::Library), sync, history])
+    }
+
+    /// Общая история прослушиваний: окну нужны данные этого устройства (те
+    /// же, что у статистики). От плагина не зависит, нужен лишь включённый
+    /// переключатель и прочитанные настройки.
+    fn bind_history_sync(&mut self) -> Task<Message> {
+        if !self.sync_cfg_ready
+            || !self.prefs.history_sync
+            || !matches!(self.screen, Screen::Main(_))
+        {
+            return Task::none();
+        }
+        let mut config = Config {
+            sync: self.sync_cfg.clone(),
+            ..Config::default()
+        };
+        let (device, created) = crate::datasync::own_device(&mut config);
+        self.sync_cfg = config.sync;
+        let save = if created {
+            self.save_prefs()
+        } else {
+            Task::none()
+        };
+        let Screen::Main(library) = &mut self.screen else {
+            return save;
+        };
+        let open = library
+            .history_sync_set_device(device)
+            .map(Message::Library);
+        Task::batch([save, open])
+    }
+
+    /// Переключатель истории изменился (или сброшены настройки).
+    fn history_sync_switched(&mut self) -> Task<Message> {
+        let on = self.prefs.history_sync;
+        let bind = if on {
+            self.bind_history_sync()
+        } else {
+            Task::none()
+        };
+        let Screen::Main(library) = &mut self.screen else {
+            return bind;
+        };
+        let switched = library.history_sync_switched().map(Message::Library);
+        Task::batch([bind, switched])
+    }
+
+    /// Синхронизация статистики: окно получает данные этого устройства
+    /// (идентификатор тот же, что у «Слушать вместе») и готовит DataSync. Только
+    /// когда плагин и переключатель включены (иначе идентификатор зря
+    /// создавался бы) и настройки прочитаны (иначе новый идентификатор затёр
+    /// бы сохранённый).
+    fn bind_sync(&mut self) -> Task<Message> {
+        if !self.sync_cfg_ready
+            || !self.plugins.listen_time
+            || !self.plugins.listen_sync
+            || !matches!(self.screen, Screen::Main(_))
+        {
+            return Task::none();
+        }
+        let mut config = Config {
+            sync: self.sync_cfg.clone(),
+            ..Config::default()
+        };
+        let (device, created) = crate::datasync::own_device(&mut config);
+        self.sync_cfg = config.sync;
+        let save = if created {
+            self.save_prefs()
+        } else {
+            Task::none()
+        };
+        let Screen::Main(library) = &mut self.screen else {
+            return save;
+        };
+        let open = library.sync_set_device(device).map(Message::Library);
+        Task::batch([save, open])
     }
 
     fn logout(&mut self) -> Task<Message> {
@@ -2968,6 +3152,7 @@ mod tests {
                 quality,
                 normalize: true,
                 discord_ready: Prefs::from_config(&Config::default()).discord_ready,
+                genius_ready: Prefs::from_config(&Config::default()).genius_ready,
                 ..Prefs::default()
             };
             let mut config = Config::default();

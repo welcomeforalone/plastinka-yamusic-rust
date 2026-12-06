@@ -75,10 +75,23 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         (application as? PlastinkaApp)?.sync?.setForeground(true)
+        // Серия дней и время: приложение открыто.
+        ru.plastinka.playback.ListenTimeHolder.onVisible(true)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        ru.plastinka.playback.ListenTimeHolder.onResume()
     }
 
     override fun onStop() {
         (application as? PlastinkaApp)?.sync?.setForeground(false)
+        // Уход с экрана: файл статистики пишется.
+        ru.plastinka.playback.ListenTimeHolder.onVisible(false)
+        // Выгрузка статистики, если есть изменения (не дольше ~3 с, в фоне).
+        ru.plastinka.datasync.DeviceSyncHolder.onBackground()
+        // Выгрузка журнала истории, если он изменился (не дольше ~3 с).
+        ru.plastinka.datasync.HistorySyncHolder.onBackground()
         super.onStop()
     }
 

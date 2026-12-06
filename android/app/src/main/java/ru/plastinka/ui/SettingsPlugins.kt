@@ -43,18 +43,61 @@ import ru.plastinka.data.Prefs
 import ru.plastinka.data.SlopStatus
 import ru.plastinka.data.Slopless
 import ru.plastinka.data.Track
+import ru.plastinka.datasync.DeviceSyncHolder
+import ru.plastinka.datasync.SyncReason
+import ru.plastinka.datasync.localText
+import ru.plastinka.datasync.rowText
 import ru.plastinka.playback.QueueHolder
 import ru.plastinka.playback.currentTrack
 
-/** «Плагины»: FckCensor, Slopless, CopyTrackName. Все выключены по умолчанию. */
+/** «Плагины»: FckCensor, Slopless, CopyTrackName, YandexMusicTime. Все выключены по умолчанию. */
 @Composable
-fun PluginsScreen(onBack: () -> Unit) {
+fun PluginsScreen(onBack: () -> Unit, onOpenStats: () -> Unit = {}) {
     SettingsPageScaffold("Плагины", onBack) {
         FckCensorCard()
         Spacer(Modifier.height(12.dp))
         SloplessCard()
         Spacer(Modifier.height(12.dp))
         CopyNameCard()
+        Spacer(Modifier.height(12.dp))
+        ListenTimeCard(onOpenStats)
+    }
+}
+
+// ----------------------------------------------------------------- YandexMusicTime
+
+@Composable
+private fun ListenTimeCard(onOpenStats: () -> Unit) {
+    GroupCard {
+        ToggleRow(
+            title = "YandexMusicTime",
+            subtitle = "Время прослушивания по дням и серия дней подряд",
+            checked = Prefs.listenTime,
+            onChange = Prefs::changeListenTime,
+        )
+        if (Prefs.listenTime) {
+            StatusRow(
+                "Статистика",
+                "Сегодня, неделя, месяц, год, серия и рекорд",
+                "Открыть",
+                onOpenStats,
+            )
+            ToggleRow(
+                title = "Синхронизировать между устройствами",
+                subtitle = "Через ваш аккаунт Яндекса, тем же входом",
+                checked = Prefs.listenSync,
+                onChange = Prefs::changeListenSync,
+            )
+            if (Prefs.listenSync) {
+                val sync by DeviceSyncHolder.ui.collectAsStateWithLifecycle()
+                val synced = sync.syncedAt?.let { localText(it, "HH:mm") }
+                StatusRow(
+                    "Состояние синхронизации",
+                    rowText(sync.busy, synced, sync.others.size, sync.error),
+                    if (sync.busy) null else "Синхронизировать",
+                ) { DeviceSyncHolder.request(SyncReason.Button) }
+            }
+        }
     }
 }
 

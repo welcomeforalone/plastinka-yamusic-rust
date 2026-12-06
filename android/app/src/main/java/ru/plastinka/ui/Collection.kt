@@ -43,6 +43,7 @@ import ru.plastinka.data.RecentItem
 import ru.plastinka.data.mergeHistory
 import ru.plastinka.data.recentItems
 import ru.plastinka.data.PlaylistCard
+import ru.plastinka.data.Prefs
 
 /**
  * Маршруты внутри вкладки «Коллекция». Хаб — корень стека. Данные, нужные для
@@ -56,6 +57,9 @@ sealed interface CollectionRoute {
     data object Artists : CollectionRoute
     data object History : CollectionRoute
     data object TopMonth : CollectionRoute
+
+    /** Статистика плагина YandexMusicTime. */
+    data object ListenStats : CollectionRoute
     data class Playlist(val uid: Long, val kind: Long, val title: String, val cover: String?) : CollectionRoute
     data class Album(val id: String, val title: String, val cover: String?) : CollectionRoute
     data class Artist(val id: String, val name: String, val cover: String?) : CollectionRoute
@@ -74,6 +78,7 @@ private fun CollectionRoute.encode(): String = when (this) {
     CollectionRoute.Artists -> "R"
     CollectionRoute.History -> "S"
     CollectionRoute.TopMonth -> "T"
+    CollectionRoute.ListenStats -> "W"
     is CollectionRoute.Playlist -> listOf("p", uid, kind, title, cover.orEmpty()).joinToString(SEP)
     is CollectionRoute.Album -> listOf("a", id, title, cover.orEmpty()).joinToString(SEP)
     is CollectionRoute.Artist -> listOf("r", id, name, cover.orEmpty()).joinToString(SEP)
@@ -90,6 +95,7 @@ private fun decodeRoute(text: String): CollectionRoute? {
         "R" -> CollectionRoute.Artists
         "S" -> CollectionRoute.History
         "T" -> CollectionRoute.TopMonth
+        "W" -> CollectionRoute.ListenStats
         "p" -> CollectionRoute.Playlist(
             p.getOrNull(1)?.toLongOrNull() ?: return null,
             p.getOrNull(2)?.toLongOrNull() ?: return null,
@@ -185,6 +191,7 @@ fun CollectionTab(
                     onOpen = { card -> push(CollectionRoute.Album(card.id, card.displayTitle, card.coverUri)) },
                 )
                 CollectionRoute.History -> HistoryScreen(model, player, onBack = pop)
+                CollectionRoute.ListenStats -> ListenStatsScreen(onBack = pop)
                 CollectionRoute.TopMonth -> TopMonthScreen(
                     model = model,
                     player = player,
@@ -280,6 +287,7 @@ private fun CollectionHub(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             PlText("Коллекция", PlType.display, modifier = Modifier.weight(1f))
+            HeaderStreak { onOpen(CollectionRoute.ListenStats) }
             Avatar(36.dp, Modifier.clickable(onClick = onOpenSettings))
         }
         Spacer(Modifier.height(16.dp))
@@ -297,6 +305,9 @@ private fun CollectionHub(
             onOpen(CollectionRoute.Artists)
         }
         HubRow(R.drawable.ic_history, "История", null) { onOpen(CollectionRoute.History) }
+        if (Prefs.listenTime) {
+            HubRow(R.drawable.ic_chart, "Статистика", null) { onOpen(CollectionRoute.ListenStats) }
+        }
         val topArtists = collection.top.orEmpty()
         if (topArtists.isNotEmpty()) {
             Spacer(Modifier.height(12.dp))

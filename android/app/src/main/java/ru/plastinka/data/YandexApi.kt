@@ -944,17 +944,43 @@ class YandexApi(private val http: OkHttpClient) {
     }
 
     /** Трек из ответа истории: полная модель или только идентификатор. */
-    private class RawSlot(val track: Track?, val id: String?)
-    private class RawGroup(val context: HistoryContext, val slots: List<RawSlot>)
-    private class RawDay(val date: java.time.LocalDate?, val groups: List<RawGroup>)
+    internal class RawSlot(val track: Track?, val id: String?)
+    internal class RawGroup(val context: HistoryContext, val slots: List<RawSlot>)
+    internal class RawDay(val date: java.time.LocalDate?, val groups: List<RawGroup>)
 
     /**
      * История с сервера: `GET /music-history`. Дни свежие первыми; полные модели
      * есть у первых треков, остальные догружаются пачкой. Не больше 30 дней и 300
-     * треков. Формат пересказан по справке, вживую не проверен.
+     * треков. Форма ответа проверена вживую 2026-12-05 (десктопный `history-check`);
+     * прослушиваний Plastinka сервер здесь не показывает — их переносит
+     * `datasync/HistorySync.kt`.
      */
     suspend fun history(token: String): List<HistoryDay> = withContext(Dispatchers.IO) {
-        val result = get(token, "$API_BASE/music-history?fullModelsCount=$HISTORY_FULL_MODELS")["result"] as? JsonObject
+        val rawDays = parseHistory(get(token, "$API_BASE/music-history?fullModelsCount=$HISTORY_FULL_MODELS"))
+        val missing = rawDays.flatMap { d -> d.groups.flatMap { g -> g.slots } }
+            .mapNotNull { it.id }.distinct()
+        val loaded = if (missing.isEmpty()) emptyMap() else tracks(token, missing).associateBy { it.id }
+        buildHistory(rawDays, loaded)
+    }
+
+    /** Сборка дней: недоступные и не найденные (без названия) отбрасываются, пустые группы и дни — тоже. */
+    internal fun buildHistory(rawDays: List<RawDay>, loaded: Map<String, Track>): List<HistoryDay> =
+        rawDays.mapNotNull { day ->
+            val groups = day.groups.mapNotNull { g ->
+                val tracks = g.slots.mapNotNull { it.track ?: it.id?.let(loaded::get) }
+                    .filter { it.title.isNotBlank() }
+                tracks.takeIf { it.isNotEmpty() }?.let { HistoryGroup(g.context, it) }
+            }
+            groups.takeIf { it.isNotEmpty() }?.let { HistoryDay(day.date, it) }
+        }
+
+    /**
+     * Разбор ответа `/music-history` без сети. Нет `result` или `historyTabs` —
+     * исключение («непонятный ответ»). Группа с неразобранным контекстом не
+     * выбрасывается: её треки идут с подписью «Прослушивания».
+     */
+    internal fun parseHistory(root: JsonObject): List<RawDay> {
+        val result = root["result"] as? JsonObject
             ?: throw IllegalStateException("нет result у истории")
         val tabs = result["historyTabs"] as? JsonArray
             ?: throw IllegalStateException("нет historyTabs у истории")
@@ -966,8 +992,9 @@ class YandexApi(private val http: OkHttpClient) {
             val date = tabObj.str("date")?.take(10)?.let { runCatching { java.time.LocalDate.parse(it) }.getOrNull() }
             val groups = mutableListOf<RawGroup>()
             for (item in (tabObj["items"] as? JsonArray).orEmpty()) {
+                if (budget <= 0) break
                 val itemObj = item as? JsonObject ?: continue
-                val context = parseHistoryContext(itemObj["context"]) ?: continue
+                val context = parseHistoryContext(itemObj["context"]) ?: HistoryContext.Other(HISTORY_OTHER_TITLE)
                 val slots = (itemObj["tracks"] as? JsonArray).orEmpty()
                     .mapNotNull(::parseHistorySlot).take(budget)
                 budget -= slots.size
@@ -975,18 +1002,7 @@ class YandexApi(private val http: OkHttpClient) {
             }
             if (groups.isNotEmpty()) rawDays += RawDay(date, groups)
         }
-        val missing = rawDays.flatMap { d -> d.groups.flatMap { g -> g.slots } }
-            .mapNotNull { it.id }.distinct()
-        val loaded = if (missing.isEmpty()) emptyMap() else tracks(token, missing).associateBy { it.id }
-        // Недоступные и не найденные (без названия) отбрасываются, пустые группы и дни — тоже.
-        rawDays.mapNotNull { day ->
-            val groups = day.groups.mapNotNull { g ->
-                val tracks = g.slots.mapNotNull { it.track ?: it.id?.let(loaded::get) }
-                    .filter { it.title.isNotBlank() }
-                tracks.takeIf { it.isNotEmpty() }?.let { HistoryGroup(g.context, it) }
-            }
-            groups.takeIf { it.isNotEmpty() }?.let { HistoryDay(day.date, it) }
-        }
+        return rawDays
     }
 
     /** `{type, data:{itemId, fullModel}}` у трека. */
@@ -997,25 +1013,42 @@ class YandexApi(private val http: OkHttpClient) {
         return RawSlot(null, id)
     }
 
-    /** `{type, data:{itemId, fullModel}}` у контекста. */
+    /**
+     * `{type, data:{itemId, fullModel}}` у контекста. `fullModel` — обёртка
+     * (`{album}`, `{artist}`, `{playlist}`), запасной путь — поля на её верхнем
+     * уровне. Не разобралось — `null`.
+     */
     private fun parseHistoryContext(element: kotlinx.serialization.json.JsonElement?): HistoryContext? {
         val o = element as? JsonObject ?: return null
         val kind = o.str("type") ?: return null
         val data = o["data"] as? JsonObject
         val itemId = data?.get("itemId")
         val full = data?.get("fullModel") as? JsonObject
+        val idObj = itemId as? JsonObject
         // Идентификатор — в itemId (строкой или объектом {id}) или в самой модели.
-        val single = ((itemId as? JsonObject)?.str("id")
-            ?: (itemId as? JsonPrimitive)?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.content
-            ?: full?.str("id"))?.takeIf(::isNumericId)
+        fun single(modelKey: String): String? = (
+            idObj?.str("id")
+                ?: (itemId as? JsonPrimitive)?.takeIf { it !is kotlinx.serialization.json.JsonNull }?.content
+                ?: full?.str(modelKey, "id")
+                ?: full?.str("id")
+            )?.takeIf(::isNumericId)
         return when (kind) {
-            "album" -> HistoryContext.Album(single ?: return null, full?.str("title") ?: "Альбом")
-            "artist" -> HistoryContext.Artist(single ?: return null, full?.str("name") ?: "Исполнитель")
+            "album" -> HistoryContext.Album(
+                single("album") ?: return null,
+                full?.str("album", "title") ?: full?.str("title") ?: "Альбом",
+            )
+            "artist" -> HistoryContext.Artist(
+                single("artist") ?: return null,
+                full?.str("artist", "name") ?: full?.str("name") ?: "Исполнитель",
+            )
             "playlist" -> {
-                val idObj = itemId as? JsonObject
-                val uid = (idObj?.str("uid") ?: full?.str("owner", "uid"))?.takeIf(::isNumericId) ?: return null
-                val plKind = (idObj?.str("kind") ?: full?.str("kind"))?.takeIf(::isNumericId) ?: return null
-                HistoryContext.Playlist(uid, plKind, full?.str("title") ?: "Плейлист")
+                val uid = (
+                    idObj?.str("uid") ?: full?.str("playlist", "owner", "uid") ?: full?.str("playlist", "uid")
+                        ?: full?.str("owner", "uid") ?: full?.str("uid")
+                    )?.takeIf(::isNumericId) ?: return null
+                val plKind = (idObj?.str("kind") ?: full?.str("playlist", "kind") ?: full?.str("kind"))
+                    ?.takeIf(::isNumericId) ?: return null
+                HistoryContext.Playlist(uid, plKind, full?.str("playlist", "title") ?: full?.str("title") ?: "Плейлист")
             }
             "wave" -> HistoryContext.Wave
             else -> HistoryContext.Other(full?.str("title") ?: full?.str("name") ?: "Подборка")
@@ -1224,6 +1257,7 @@ class YandexApi(private val http: OkHttpClient) {
         private const val HISTORY_FULL_MODELS = 50
         private const val HISTORY_MAX_DAYS = 30
         private const val HISTORY_MAX_TRACKS = 300
+        private const val HISTORY_OTHER_TITLE = "Прослушивания"
 
         /** Идентификатор для адреса запроса: только цифры. */
         fun isNumericId(id: String): Boolean = id.length in 1..20 && id.all { it in '0'..'9' }

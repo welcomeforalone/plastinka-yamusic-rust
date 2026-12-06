@@ -25,13 +25,24 @@ sealed interface HistoryContext {
 }
 
 /** Группа: контекст и треки, которые из него играли. */
-data class HistoryGroup(val context: HistoryContext, val tracks: List<Track>)
+data class HistoryGroup(
+    val context: HistoryContext,
+    val tracks: List<Track>,
+    /** Номер трека → имя другого устройства, где он играл (только у треков с других устройств). */
+    val devices: Map<String, String> = emptyMap(),
+)
 
 /** День истории; `date == null` — сервер дату не прислал. */
 data class HistoryDay(val date: LocalDate?, val groups: List<HistoryGroup>)
 
-/** Прослушивание из локального журнала. */
-data class LocalPlay(val track: Track, val context: HistoryContext, val date: LocalDate, val atMs: Long)
+/** Прослушивание из локального журнала; [device] — имя другого устройства, если это его запись. */
+data class LocalPlay(
+    val track: Track,
+    val context: HistoryContext,
+    val date: LocalDate,
+    val atMs: Long,
+    val device: String? = null,
+)
 
 /** Сегодняшний день по часовому поясу устройства. */
 fun todayLocal(): LocalDate = LocalDate.now(ZoneId.systemDefault())
@@ -90,10 +101,11 @@ private fun localGroups(local: List<LocalPlay>, date: LocalDate): List<HistoryGr
     for (play in local.asReversed()) {
         if (play.date != date || !seen.add(play.track.id)) continue
         val last = groups.lastOrNull()
+        val named = play.device?.let { mapOf(play.track.id to it) }.orEmpty()
         if (last != null && last.context == play.context) {
-            groups[groups.lastIndex] = last.copy(tracks = last.tracks + play.track)
+            groups[groups.lastIndex] = last.copy(tracks = last.tracks + play.track, devices = last.devices + named)
         } else {
-            groups += HistoryGroup(play.context, listOf(play.track))
+            groups += HistoryGroup(play.context, listOf(play.track), named)
         }
     }
     return groups
@@ -104,7 +116,7 @@ private fun join(first: List<HistoryGroup>, rest: List<HistoryGroup>): List<Hist
     val head = rest.firstOrNull() ?: return first
     val last = first.lastOrNull()
     return if (last != null && last.context == head.context) {
-        first.dropLast(1) + last.copy(tracks = last.tracks + head.tracks) + rest.drop(1)
+        first.dropLast(1) + last.copy(tracks = last.tracks + head.tracks, devices = last.devices + head.devices) + rest.drop(1)
     } else {
         first + rest
     }

@@ -41,6 +41,9 @@ struct File {
     synced: Vec<(u64, String)>,
     #[serde(default)]
     plain: Option<String>,
+    /// Страница песни у источника.
+    #[serde(default)]
+    url: Option<String>,
 }
 
 impl Cache {
@@ -103,10 +106,13 @@ impl Cache {
                 if synced.is_none() && plain.is_none() {
                     return None;
                 }
+                // Ссылку из файла показываем, только если она ведёт на Genius.
+                let url = file.url.filter(|url| super::genius::is_page_url(url));
                 Some(Outcome::Found(Lyrics {
                     source,
                     synced,
                     plain,
+                    url,
                 }))
             }
         }
@@ -123,6 +129,7 @@ impl Cache {
             kind: String::new(),
             synced: Vec::new(),
             plain: None,
+            url: None,
         };
         match outcome {
             Outcome::Missing => "missing".clone_into(&mut file.kind),
@@ -136,6 +143,7 @@ impl Cache {
                     .map(|line| (line.time_ms, line.text.clone()))
                     .collect();
                 file.plain.clone_from(&lyrics.plain);
+                file.url.clone_from(&lyrics.url);
             }
         }
         if let Ok(data) = serde_json::to_vec(&file) {
@@ -200,6 +208,7 @@ mod tests {
                 },
             ]),
             plain: Some("текст".to_owned()),
+            url: None,
         })
     }
 

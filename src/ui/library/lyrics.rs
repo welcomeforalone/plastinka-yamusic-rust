@@ -35,6 +35,8 @@ pub struct Key {
     /// (по ним ищет LRCLib).
     shown: String,
     lrclib: bool,
+    /// Genius включён и токен задан.
+    genius: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,8 +95,14 @@ pub struct State {
     /// Что в панели: текст песни или очередь.
     pub side: Side,
     load: Load,
-    /// Искать в LRCLib, если у Яндекса текста нет (настройка).
+    /// Искать в LRCLib, если у Яндекса текста нет или он без меток времени
+    /// (настройка).
     lrclib: bool,
+    /// Genius — последний источник (настройка).
+    genius: bool,
+    /// Токен Genius (из настроек или встроенный). Не выводится: у `State` нет
+    /// `Debug`, в `Key` его нет.
+    genius_token: String,
     /// Панель «Очередь» открыли в этот момент: когда она появится на экране,
     /// её надо прокрутить к «Сейчас играет».
     queue_scroll: Option<Instant>,
@@ -108,6 +116,8 @@ impl State {
             queue_scroll: None,
             load: Load::Idle,
             lrclib: true,
+            genius: false,
+            genius_token: String::new(),
         }
     }
 
@@ -141,6 +151,13 @@ impl Library {
     /// Настройка «искать в LRCLib» из `config.toml`.
     pub fn set_lyrics_lrclib(&mut self, on: bool) {
         self.lyrics.lrclib = on;
+    }
+
+    /// Настройка «искать в Genius» и токен приложения. Без токена Genius не
+    /// вызывается, как бы ни стоял переключатель.
+    pub fn set_lyrics_genius(&mut self, on: bool, token: String) {
+        self.lyrics.genius = on && !token.trim().is_empty();
+        self.lyrics.genius_token = token;
     }
 
     /// Панель текста открыта (или открывается).
@@ -188,6 +205,7 @@ impl Library {
             track,
             shown: shown.id.clone(),
             lrclib: self.lyrics.lrclib,
+            genius: self.lyrics.genius,
         })
     }
 
@@ -250,8 +268,18 @@ impl Library {
         self.lyrics.load = Load::Loading(key.clone());
         let token = self.token.clone();
         let lrclib = key.lrclib;
+        let genius = key.genius.then(|| self.lyrics.genius_token.clone());
         Task::perform(
-            async move { lyrics::load(&http, &token.access_token, &request, lrclib).await },
+            async move {
+                lyrics::load(
+                    &http,
+                    &token.access_token,
+                    &request,
+                    lrclib,
+                    genius.as_deref(),
+                )
+                .await
+            },
             move |result| Message::Lyrics(Msg::Loaded(key.clone(), result)),
         )
     }
@@ -341,8 +369,8 @@ impl Library {
         .height(Length::Fill);
         inner = inner.push(
             container(match footer {
-                Some(text) => theme::line(text, Style::Caption, theme::text_tertiary()),
-                None => theme::line("", Style::Caption, theme::text_tertiary()),
+                Some(footer) => footer.view(),
+                None => theme::line("", Style::Caption, theme::text_tertiary()).into(),
             })
             .padding([12.0, PAD]),
         );
@@ -363,11 +391,8 @@ impl Library {
     pub(super) fn lyrics_fullscreen(&self, turn: f32) -> Element<'_, App> {
         let (body, footer) = self.lyrics_content(Style::Display, turn);
         let mut column = column![body].height(Length::Fill);
-        if let Some(text) = footer {
-            column = column.push(
-                container(theme::line(text, Style::Caption, theme::text_tertiary()))
-                    .padding([8.0, 0.0]),
-            );
+        if let Some(footer) = footer {
+            column = column.push(container(footer.view()).padding([8.0, 0.0]));
         }
         container(column)
             .width(Length::Fill)
@@ -377,7 +402,7 @@ impl Library {
 
     /// Содержимое по состоянию и подпись источника внизу. `style` — размер
     /// строк текста.
-    fn lyrics_content(&self, style: Style, turn: f32) -> (Element<'_, App>, Option<String>) {
+    fn lyrics_content(&self, style: Style, turn: f32) -> (Element<'_, App>, Option<Footer>) {
         let Some(key) = self.lyrics_key() else {
             return (
                 note(Icon::Lyrics, "Ничего не играет", "Включите трек", None),
@@ -456,14 +481,42 @@ impl Library {
     }
 }
 
-/// Подпись источника внизу.
-fn footer(found: &Lyrics) -> String {
+/// Подпись источника внизу и, если есть, ссылка на страницу песни.
+struct Footer {
+    text: String,
+    url: Option<String>,
+}
+
+impl Footer {
+    fn view<'a>(self) -> Element<'a, App> {
+        let text = theme::line(self.text, Style::Caption, theme::text_tertiary());
+        match self.url {
+            Some(url) => row![
+                text,
+                widgets::link("Открыть".to_owned(), Style::Caption, App::OpenUrl(url)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            None => text.into(),
+        }
+    }
+}
+
+fn footer(found: &Lyrics) -> Footer {
     let kind = if found.synced.is_some() {
         "Синхронный текст"
     } else {
         "Текст"
     };
-    format!("{kind} · {}", found.source.title())
+    Footer {
+        text: format!("{kind} · {}", found.source.title()),
+        // Ссылка только на страницу genius.com: адрес мог прийти из кэша.
+        url: found
+            .url
+            .clone()
+            .filter(|url| lyrics::genius::is_page_url(url)),
+    }
 }
 
 /// Значок, заголовок, пояснение и, если нужно, кнопка — по центру.
@@ -497,6 +550,7 @@ mod tests {
             track: track.to_owned(),
             shown: track.to_owned(),
             lrclib,
+            genius: false,
         }
     }
 
@@ -598,13 +652,34 @@ mod tests {
                 text: "a".to_owned(),
             }]),
             plain: None,
+            url: None,
         };
-        assert_eq!(footer(&found), "Синхронный текст · LRCLib");
+        assert_eq!(footer(&found).text, "Синхронный текст · LRCLib");
         let plain = Lyrics {
             source: lyrics::Source::Yandex,
             synced: None,
             plain: Some("a".to_owned()),
+            url: None,
         };
-        assert_eq!(footer(&plain), "Текст · Яндекс");
+        assert_eq!(footer(&plain).text, "Текст · Яндекс");
+        assert_eq!(footer(&plain).url, None);
+        let genius = Lyrics {
+            source: lyrics::Source::Genius,
+            synced: None,
+            plain: Some("a".to_owned()),
+            url: Some("https://genius.com/a-lyrics".to_owned()),
+        };
+        let genius_footer = footer(&genius);
+        assert_eq!(genius_footer.text, "Текст · Genius");
+        assert_eq!(
+            genius_footer.url.as_deref(),
+            Some("https://genius.com/a-lyrics")
+        );
+        // Чужой адрес ссылкой не становится.
+        let foreign = Lyrics {
+            url: Some("https://evil.example/".to_owned()),
+            ..genius
+        };
+        assert_eq!(footer(&foreign).url, None);
     }
 }

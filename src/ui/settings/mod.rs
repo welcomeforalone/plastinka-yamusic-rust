@@ -77,12 +77,13 @@ pub enum Category {
     Together,
     Startup,
     Account,
+    Updates,
     About,
 }
 
 impl Category {
     /// Разделы в порядке навигации.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Appearance,
         Self::Sound,
         Self::Equalizer,
@@ -93,6 +94,7 @@ impl Category {
         Self::Together,
         Self::Startup,
         Self::Account,
+        Self::Updates,
         Self::About,
     ];
 
@@ -108,6 +110,7 @@ impl Category {
             Self::Together => "Слушать вместе",
             Self::Startup => "Запуск и трей",
             Self::Account => "Аккаунт",
+            Self::Updates => "Обновления",
             Self::About => "О программе",
         }
     }
@@ -125,6 +128,7 @@ impl Category {
             Self::Together => "Один трек на двух ваших устройствах в одной сети",
             Self::Startup => "Сворачивание в трей и автозапуск",
             Self::Account => "Профиль и подписка",
+            Self::Updates => "Версия, проверка и автообновление",
             Self::About => "Версия, лицензии, авторство",
         }
     }
@@ -141,6 +145,7 @@ impl Category {
             Self::Together => Icon::Devices,
             Self::Startup => Icon::MiniPlayer,
             Self::Account => Icon::Artist,
+            Self::Updates => Icon::Retry,
             Self::About => Icon::About,
         }
     }
@@ -151,7 +156,7 @@ impl Category {
             Self::Sound | Self::Equalizer | Self::Lyrics | Self::Downloads => Group::Player,
             Self::Plugins => Group::Extensions,
             Self::Discord | Self::Together => Group::Network,
-            Self::Startup | Self::Account | Self::About => Group::System,
+            Self::Startup | Self::Account | Self::Updates | Self::About => Group::System,
         }
     }
 }
@@ -163,7 +168,7 @@ pub struct State {
     pub query: String,
     /// Поле имени своего пресета эквалайзера.
     pub eq_name: eq_page::NameField,
-    /// Обновление программы («О программе»).
+    /// Обновление программы («Обновления»).
     pub update: super::updates::State,
     /// Значок в трее создан (иначе строки «в трей» неактивны).
     pub tray: bool,
@@ -337,11 +342,17 @@ pub fn reset_eq(current: &EqState) -> EqState {
 }
 
 /// Настройки после «Сбросить всё»: всё по умолчанию, кроме вида меню.
-/// `discord_ready` пересчитывается по `discord_app_id` из `config.toml`.
-pub fn reset_prefs(current: &Prefs, discord_override: Option<&str>) -> Prefs {
+/// `discord_ready` пересчитывается по `discord_app_id` из `config.toml`,
+/// `genius_ready` — по `genius_token`.
+pub fn reset_prefs(
+    current: &Prefs,
+    discord_override: Option<&str>,
+    genius_override: Option<&str>,
+) -> Prefs {
     Prefs {
         sidebar_collapsed: current.sidebar_collapsed,
         discord_ready: !discord::app_id(discord_override, discord::AppName::default()).is_empty(),
+        genius_ready: !crate::lyrics::genius::token(genius_override).is_empty(),
         ..Prefs::default()
     }
 }
@@ -744,19 +755,23 @@ mod tests {
             visualizer: false,
             auto_update: true,
             close_to_tray: false,
+            history_sync: false,
             quality: AudioQuality::Low,
             normalize: true,
             lyrics_lrclib: false,
+            lyrics_genius: true,
+            genius_ready: false,
             discord: discord::Settings {
                 enabled: false,
                 ..discord::Settings::default()
             },
             discord_ready: false,
         };
-        let reset = reset_prefs(&current, None);
+        let reset = reset_prefs(&current, None, None);
         let expected = Prefs {
             sidebar_collapsed: true,
             discord_ready: !discord::app_id(None, discord::AppName::default()).is_empty(),
+            genius_ready: !crate::lyrics::genius::token(None).is_empty(),
             ..Prefs::default()
         };
         assert_eq!(reset, expected);
@@ -765,18 +780,30 @@ mod tests {
             sidebar_collapsed: false,
             ..current
         };
-        assert!(!reset_prefs(&open, None).sidebar_collapsed);
+        assert!(!reset_prefs(&open, None, None).sidebar_collapsed);
     }
 
     #[test]
     fn reset_recomputes_discord_ready_from_config() {
         // Свой Application ID из конфига не теряется при сбросе.
         let current = Prefs::default();
-        let with_id = reset_prefs(&current, Some("1234567890"));
+        let with_id = reset_prefs(&current, Some("1234567890"), None);
         assert_eq!(
             with_id.discord_ready,
             !discord::app_id(Some("1234567890"), discord::AppName::default()).is_empty()
         );
+    }
+
+    #[test]
+    fn reset_recomputes_genius_ready_from_config() {
+        let current = Prefs {
+            lyrics_genius: true,
+            ..Prefs::default()
+        };
+        let reset = reset_prefs(&current, None, Some("свой-токен"));
+        assert!(reset.genius_ready);
+        // Переключатель после сброса выключен.
+        assert!(!reset.lyrics_genius);
     }
 
     #[test]

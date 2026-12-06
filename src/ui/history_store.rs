@@ -200,6 +200,7 @@ impl Stored {
             context: self.ctx.into(),
             date: self.date,
             at: self.at,
+            device: None,
         })
     }
 }
@@ -368,6 +369,7 @@ mod tests {
             context,
             date: (2027, 1, 15),
             at,
+            device: None,
         }
     }
 

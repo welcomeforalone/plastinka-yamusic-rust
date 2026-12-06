@@ -6,6 +6,7 @@
 pub mod api;
 pub mod auth;
 pub mod autostart;
+pub mod datasync;
 pub mod discord;
 pub mod download;
 pub mod instance;

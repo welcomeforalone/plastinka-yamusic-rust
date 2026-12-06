@@ -45,6 +45,8 @@ pub struct PluginSettings {
     pub listen_time: bool,
     /// Время (и серия) в заголовке окна.
     pub listen_timer: bool,
+    /// Синхронизировать статистику между устройствами (DataSync).
+    pub listen_sync: bool,
     pub listen_period: listen_time::Period,
     pub listen_seconds: bool,
     /// Подписи «За день:» и «Дней подряд:».
@@ -71,6 +73,7 @@ impl Default for PluginSettings {
             vibe: false,
             listen_time: false,
             listen_timer: true,
+            listen_sync: true,
             listen_period: listen_time::Period::Total,
             listen_seconds: true,
             listen_label: true,
@@ -102,6 +105,7 @@ impl PluginSettings {
             vibe: config.vibe_colorizer.unwrap_or(defaults.vibe),
             listen_time: config.listen_time.unwrap_or(defaults.listen_time),
             listen_timer: config.listen_timer.unwrap_or(defaults.listen_timer),
+            listen_sync: config.listen_sync.unwrap_or(defaults.listen_sync),
             listen_period: config
                 .listen_period
                 .as_deref()
@@ -126,6 +130,7 @@ impl PluginSettings {
         config.vibe_colorizer = Some(self.vibe);
         config.listen_time = Some(self.listen_time);
         config.listen_timer = Some(self.listen_timer);
+        config.listen_sync = Some(self.listen_sync);
         config.listen_period = Some(self.listen_period.key().to_owned());
         config.listen_seconds = Some(self.listen_seconds);
         config.listen_label = Some(self.listen_label);
@@ -230,12 +235,15 @@ mod tests {
         // YandexMusicTime: по умолчанию выключен, остальное включено, кроме огонька.
         assert!(!defaults.listen_time && defaults.listen_timer && defaults.listen_menu);
         assert!(!defaults.listen_flame && defaults.listen_label && defaults.listen_streak);
+        // Синхронизация между устройствами включена по умолчанию.
+        assert!(defaults.listen_sync);
         assert_eq!(defaults.listen_period, listen_time::Period::Total);
         changed = PluginSettings {
             listen_time: true,
             listen_period: listen_time::Period::Week,
             listen_seconds: false,
             listen_flame: true,
+            listen_sync: false,
             ..changed
         };
         changed.write(&mut config);

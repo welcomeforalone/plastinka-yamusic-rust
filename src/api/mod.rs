@@ -33,6 +33,8 @@ pub use catalog::{
     fetch_month_top, fetch_my_albums, fetch_my_artists, fetch_my_playlists, fetch_playlist, search,
     set_artist_liked, total_duration,
 };
+#[cfg(debug_assertions)]
+pub use history::history_check;
 pub use history::{
     HistoryContext, HistoryDay, HistoryItem, Ymd, day_label, fetch_history, today_utc,
 };

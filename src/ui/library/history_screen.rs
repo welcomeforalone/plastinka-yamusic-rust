@@ -36,6 +36,8 @@ const COVER: f32 = 40.0;
 const HISTORY_ROW: f32 = 58.0;
 /// Высота заголовка «История» над строками (с отступом сверху).
 const HISTORY_TOP: f32 = PAGE_TOP - LIST_TOP + 48.0;
+/// Высота тихой подписи про сервер под заголовком (когда она есть).
+const NOTICE_HEIGHT: f32 = 40.0;
 /// Зазор под заголовком дня.
 const DAY_GAP: f32 = 6.0;
 /// Наибольшая ширина строк.
@@ -115,16 +117,43 @@ pub(super) enum HistoryLoad {
     Idle,
     Loading,
     Ready(Arc<Vec<HistoryDay>>),
+    /// Готовая история осталась, но последнее обновление не удалось.
+    Stale(Arc<Vec<HistoryDay>>, Failure),
+    /// Сервер ни разу не ответил.
     Failed(Failure),
 }
 
 impl HistoryLoad {
     /// Что делать с состоянием при новой загрузке: готовое остаётся на экране
-    /// (оно обновится), остальное — «загрузка».
+    /// (оно обновится, прежняя ошибка снимается), остальное — «загрузка».
     fn reloading(self) -> Self {
         match self {
-            Self::Ready(days) => Self::Ready(days),
+            Self::Ready(days) | Self::Stale(days, _) => Self::Ready(days),
             _ => Self::Loading,
+        }
+    }
+
+    /// Дни, которые прислал сервер (в том числе при сбое обновления).
+    fn days(&self) -> Option<&Arc<Vec<HistoryDay>>> {
+        match self {
+            Self::Ready(days) | Self::Stale(days, _) => Some(days),
+            _ => None,
+        }
+    }
+
+    /// Ошибка последнего запроса к серверу.
+    fn failure(&self) -> Option<&Failure> {
+        match self {
+            Self::Stale(_, failure) | Self::Failed(failure) => Some(failure),
+            _ => None,
+        }
+    }
+
+    /// Новый сбой: готовые дни остаются, ошибка запоминается.
+    fn failed(self, failure: Failure) -> Self {
+        match self {
+            Self::Ready(days) | Self::Stale(days, _) => Self::Stale(days, failure),
+            _ => Self::Failed(failure),
         }
     }
 }
@@ -149,7 +178,8 @@ impl Library {
     }
 
     /// Ответ сервера. Ответ на прежний запрос (вкладку открыли заново)
-    /// игнорируется; ошибка при обновлении готовой истории её не стирает.
+    /// игнорируется; ошибка при обновлении готовой истории её не стирает, а
+    /// запоминается для тихой подписи.
     pub(super) fn history_loaded(
         &mut self,
         serial: u64,
@@ -168,9 +198,8 @@ impl Library {
                 return Some(Effect::Relogin);
             }
             Err(failure) => {
-                if !matches!(self.server_history, HistoryLoad::Ready(_)) {
-                    self.server_history = HistoryLoad::Failed(failure);
-                }
+                let state = std::mem::replace(&mut self.server_history, HistoryLoad::Idle);
+                self.server_history = state.failed(failure);
             }
         }
         None
@@ -184,9 +213,6 @@ impl Library {
         item: usize,
         index: usize,
     ) -> Option<Effect> {
-        if !matches!(self.server_history, HistoryLoad::Ready(_)) {
-            return None;
-        }
         let group = self.history_shown.get(day)?.items.get(item)?;
         let (tracks, context) = (group.tracks.clone(), group.context.clone());
         let id = tracks.get(index)?.id.clone();
@@ -262,9 +288,13 @@ impl Library {
             context,
             date: api::today_utc(),
             at: history_store::unix_now(),
+            device: None,
         });
         self.refresh_history_shown();
         self.save_local_plays();
+        // Через минуту журнал уйдёт на другие устройства одной выгрузкой.
+        let upload = self.hsync_note_play();
+        self.tasks.push(upload);
     }
 
     /// Прослушивания прошлых запусков прочитаны: встают перед нынешними.
@@ -277,6 +307,8 @@ impl Library {
         self.local_plays.restore(plays);
         self.plays_restored = true;
         self.refresh_history_shown();
+        // Журнал прочитан целиком: теперь его можно выгружать.
+        self.hsync_journal_ready();
         if played_meanwhile {
             self.save_local_plays();
         }
@@ -295,18 +327,23 @@ impl Library {
     }
 
     /// Пересобирает вкладку «История»: сервер плюс сеанс.
-    fn refresh_history_shown(&mut self) {
-        let server = match &self.server_history {
-            HistoryLoad::Ready(days) => mark_liked(days, self.status.account().uid),
-            _ => Vec::new(),
+    pub(super) fn refresh_history_shown(&mut self) {
+        let server = match self.server_history.days() {
+            Some(days) => mark_liked(days, self.status.account().uid),
+            None => Vec::new(),
         };
-        self.history_shown = Arc::new(history::merge_days(&server, self.local_plays.plays()));
+        // Свои прослушивания плюс чужие (с других устройств), если они есть.
+        self.history_shown = Arc::new(match self.hsync_merged() {
+            Some(merged) => history::merge_days(&server, merged.iter()),
+            None => history::merge_days(&server, self.local_plays.plays()),
+        });
+        self.hsync_trace_shown();
     }
 
     /// Треки серверной истории подряд, свежие первыми (как пришли). Пока она
     /// не загрузилась или не загрузилась вовсе — пусто.
     pub(super) fn server_recent(&self) -> Vec<&Track> {
-        let HistoryLoad::Ready(days) = &self.server_history else {
+        let Some(days) = self.server_history.days() else {
             return Vec::new();
         };
         days.iter()
@@ -315,21 +352,31 @@ impl Library {
             .collect()
     }
 
-    /// Крутится спиннер загрузки истории.
+    /// Крутится спиннер загрузки истории: только если показывать нечего (при
+    /// непустом журнале список виден сразу, загрузка — тихая подпись).
     pub fn history_loading(&self) -> bool {
         self.section == Section::History
             && self.stack.is_empty()
+            && self.history_shown.is_empty()
             && matches!(
                 self.server_history,
                 HistoryLoad::Idle | HistoryLoad::Loading
             )
     }
 
+    /// Нужна ли подпись про сервер под заголовком: идёт загрузка или
+    /// последний запрос упал (при показанном списке).
+    fn history_notice(&self) -> bool {
+        self.server_history.failure().is_some()
+            || matches!(
+                self.server_history,
+                HistoryLoad::Idle | HistoryLoad::Loading
+            )
+            || self.history_sync_error().is_some()
+    }
+
     /// Обложки видимых строк (для загрузки).
     pub fn history_covers(&self) -> Vec<&str> {
-        if !matches!(self.server_history, HistoryLoad::Ready(_)) {
-            return Vec::new();
-        }
         self.history_shown
             .iter()
             .flat_map(|day| &day.items)
@@ -340,6 +387,11 @@ impl Library {
     }
 
     pub(super) fn history_view<'a>(&'a self, covers: &'a Covers, turn: f32) -> Element<'a, App> {
+        // Есть что показать (сеанс, журнал, ответ сервера) — показываем список,
+        // а состояние сервера уходит в тихую подпись под заголовком.
+        if !self.history_shown.is_empty() {
+            return self.history_list(covers, &self.history_shown);
+        }
         match &self.server_history {
             HistoryLoad::Idle | HistoryLoad::Loading => container(iced::widget::center(
                 column![
@@ -350,7 +402,7 @@ impl Library {
                 .align_x(Alignment::Center),
             ))
             .into(),
-            HistoryLoad::Failed(failure) => state_block(
+            HistoryLoad::Failed(failure) | HistoryLoad::Stale(_, failure) => state_block(
                 widgets::badge(Icon::Offline, theme::error(), theme::error_soft()),
                 "Не удалось загрузить историю",
                 failure.text.clone(),
@@ -361,26 +413,68 @@ impl Library {
                     Some(Lib(Message::HistoryReload)),
                 ),
             ),
-            HistoryLoad::Ready(_) if self.history_shown.is_empty() => state_block(
+            HistoryLoad::Ready(_) => state_block(
                 widgets::badge(Icon::History, theme::text_secondary(), theme::surface_2()),
                 "История пуста",
                 "Здесь появятся треки, которые вы слушали".to_owned(),
                 Space::new().into(),
             ),
-            HistoryLoad::Ready(_) => self.history_list(covers, &self.history_shown),
         }
     }
 
+    /// Тихая подпись под заголовком: загрузка или сбой последнего запроса.
+    fn history_notice_row(&self) -> Element<'_, App> {
+        // Одна строка: ошибка сервера главнее, затем загрузка, затем сбой
+        // обновления с других устройств.
+        let loading = matches!(
+            self.server_history,
+            HistoryLoad::Idle | HistoryLoad::Loading
+        );
+        let (text, retry) = match (self.server_history.failure(), self.history_sync_error()) {
+            (Some(failure), _) => (
+                format!("Не удалось обновить историю с сервера: {}", failure.text),
+                Some(Message::HistoryReload),
+            ),
+            (None, _) if loading => ("Загружаем историю с сервера…".to_owned(), None),
+            (None, Some(error)) => (
+                format!("Не удалось обновить историю с других устройств: {error}"),
+                Some(Message::HistorySync(super::history_sync::Msg::Retry)),
+            ),
+            (None, None) => ("Загружаем историю с сервера…".to_owned(), None),
+        };
+        let mut line = row![
+            container(theme::line(text, Style::Secondary, theme::text_secondary()))
+                .width(Length::Fill)
+                .clip(true)
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        if let Some(retry) = retry {
+            line = line.push(widgets::action(
+                Kind::Secondary,
+                Some(Icon::Retry),
+                "Повторить",
+                Some(Lib(retry)),
+            ));
+        }
+        container(line)
+            .height(NOTICE_HEIGHT)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
     /// Размеры списка истории для общего прокручиваемого списка: строки
-    /// одной высоты, сверху заголовок «История».
+    /// одной высоты, сверху заголовок «История» (и подпись про сервер, если
+    /// она есть: её высота входит в `top`, чтобы строки не съезжали).
     pub(super) fn history_body(&self) -> Body {
-        let rows = match &self.server_history {
-            HistoryLoad::Ready(_) => history_rows(&self.history_shown).len(),
-            _ => 0,
+        let notice = if self.history_notice() {
+            NOTICE_HEIGHT
+        } else {
+            0.0
         };
         Body {
-            top: HISTORY_TOP,
-            rows,
+            top: HISTORY_TOP + notice,
+            rows: history_rows(&self.history_shown).len(),
             row: HISTORY_ROW,
         }
     }
@@ -396,8 +490,13 @@ impl Library {
             Style::Display,
             theme::text_primary(),
         ))
-        .padding(Padding::default().top(PAGE_TOP - LIST_TOP));
-        self.scroller(self.history_body(), Some(title.into()), move |index| {
+        .padding(Padding::default().top(PAGE_TOP - LIST_TOP))
+        .height(HISTORY_TOP);
+        let mut head = column![title];
+        if self.history_notice() {
+            head = head.push(self.history_notice_row());
+        }
+        self.scroller(self.history_body(), Some(head.into()), move |index| {
             let element: Element<'a, App> = match *rows.get(index)? {
                 HistoryRow::Day(day) => container(theme::line(
                     api::day_label(days.get(day)?.date, today),
@@ -413,10 +512,12 @@ impl Library {
                     self.context_row(covers, &item.context, item.tracks.first())
                 }
                 HistoryRow::Track(day, item, index) => {
+                    let date = days.get(day)?.date;
                     let track = days.get(day)?.items.get(item)?.tracks.get(index)?;
                     self.history_track_row(
                         covers,
                         track,
+                        self.history_device(date, &track.id),
                         Lib(Message::PlayHistoryItem(day, item, index)),
                     )
                 }
@@ -491,6 +592,7 @@ impl Library {
         &'a self,
         covers: &'a Covers,
         original: &'a Track,
+        device: Option<&'a str>,
         play: App,
     ) -> Element<'a, App> {
         let track = self.shown(original);
@@ -519,23 +621,27 @@ impl Library {
         let name = name.push(
             container(theme::line(track.display_title(), Style::Body, title_color)).clip(true),
         );
+        // Исполнители, а у трека с другого устройства — ещё и его имя.
+        let mut artists = row![theme::line(
+            track.artists_text(),
+            Style::Secondary,
+            other_color
+        )];
+        if let Some(device) = device {
+            artists = artists.push(theme::line(
+                format!(" · {device}"),
+                Style::Secondary,
+                theme::text_tertiary(),
+            ));
+        }
+        let artists = container(artists).clip(true);
         let content = row![
             widgets::cover(
                 cover_art(covers, self.art_track(original)),
                 COVER,
                 widgets::RADIUS_S
             ),
-            column![
-                name,
-                container(theme::line(
-                    track.artists_text(),
-                    Style::Secondary,
-                    other_color
-                ))
-                .clip(true),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
+            column![name, artists,].spacing(2).width(Length::Fill),
             heart,
             theme::line(
                 track.duration_text(),
@@ -667,5 +773,110 @@ mod tests {
             ]
         );
         assert_eq!(liked_context().label(), "Мне нравится");
+    }
+
+    fn server_days(ids: &[usize]) -> Arc<Vec<HistoryDay>> {
+        Arc::new(vec![HistoryDay {
+            date: Some(api::today_utc()),
+            items: vec![api::HistoryItem {
+                context: HistoryContext::Wave,
+                tracks: ids.iter().copied().map(track).collect(),
+            }],
+        }])
+    }
+
+    fn failure(text: &str) -> Failure {
+        Failure {
+            kind: FailureKind::Offline,
+            text: text.to_owned(),
+        }
+    }
+
+    fn shown_ids(library: &Library) -> Vec<String> {
+        library
+            .history_shown
+            .iter()
+            .flat_map(|day| &day.items)
+            .flat_map(|item| &item.tracks)
+            .map(|track| track.id.clone())
+            .collect()
+    }
+
+    /// Библиотека с одним прослушиванием за сеанс (трек «5»).
+    fn library_with_local_play() -> Library {
+        let mut library = super::super::tests::test_library();
+        library.local_plays_loaded(vec![LocalPlay {
+            track: track(5),
+            context: HistoryContext::Wave,
+            date: api::today_utc(),
+            at: 0,
+            device: None,
+        }]);
+        library
+    }
+
+    #[test]
+    fn first_load_failure_keeps_the_local_list_and_remembers_the_error() {
+        let mut library = library_with_local_play();
+        library.history_serial = 1;
+        library.server_history = HistoryLoad::Loading;
+        // Пока грузится, список уже виден, спиннера нет, подпись есть.
+        assert_eq!(shown_ids(&library), ["5"]);
+        assert!(!library.history_loading());
+        assert!(library.history_notice());
+        let _ = library.history_loaded(1, Err(failure("нет сети")));
+        assert!(matches!(&library.server_history, HistoryLoad::Failed(f) if f.text == "нет сети"));
+        assert_eq!(shown_ids(&library), ["5"]);
+        assert!(library.history_notice());
+        assert!(library.history_body().top > HISTORY_TOP);
+        assert_eq!(library.history_body().rows, 3);
+        // Играть и грузить обложки можно, пока список показан.
+        assert!(library.history_covers().is_empty());
+        assert!(library.play_history_item(0, 0, 0).is_some());
+        assert!(library.server_recent().is_empty());
+    }
+
+    #[test]
+    fn success_after_failure_clears_the_error() {
+        let mut library = library_with_local_play();
+        library.history_serial = 1;
+        let _ = library.history_loaded(1, Err(failure("нет сети")));
+        library.history_serial = 2;
+        let _ = library.history_loaded(2, Ok(server_days(&[7])));
+        assert!(matches!(library.server_history, HistoryLoad::Ready(_)));
+        assert!(library.server_history.failure().is_none());
+        assert!(!library.history_notice());
+        assert_eq!(library.history_body().top, HISTORY_TOP);
+        assert_eq!(shown_ids(&library), ["5", "7"]);
+    }
+
+    #[test]
+    fn failed_refresh_keeps_server_days() {
+        let mut library = library_with_local_play();
+        library.history_serial = 1;
+        let _ = library.history_loaded(1, Ok(server_days(&[7])));
+        library.history_serial = 2;
+        let _ = library.history_loaded(2, Err(failure("сбой")));
+        assert!(matches!(&library.server_history, HistoryLoad::Stale(_, f) if f.text == "сбой"));
+        assert_eq!(shown_ids(&library), ["5", "7"]);
+        assert_eq!(library.server_recent().len(), 1);
+        assert!(library.history_notice());
+        // Повторный запрос снимает подпись, но дни остаются.
+        let state = std::mem::replace(&mut library.server_history, HistoryLoad::Idle);
+        library.server_history = state.reloading();
+        assert!(matches!(library.server_history, HistoryLoad::Ready(_)));
+        assert!(!library.history_notice());
+    }
+
+    #[test]
+    fn failure_with_nothing_to_show_stays_full_screen() {
+        let mut library = super::super::tests::test_library();
+        library.history_serial = 1;
+        library.server_history = HistoryLoad::Loading;
+        assert!(library.history_shown.is_empty());
+        let _ = library.history_loaded(1, Err(failure("нет сети")));
+        assert!(matches!(library.server_history, HistoryLoad::Failed(_)));
+        assert!(library.history_shown.is_empty());
+        assert_eq!(library.history_body().rows, 0);
     }
 }

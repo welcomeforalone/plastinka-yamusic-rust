@@ -322,6 +322,9 @@ impl Library {
         if before.listen_time != settings.listen_time {
             tasks.push(self.listen_settings(settings.listen_time));
         }
+        if before.listen_sync != settings.listen_sync {
+            tasks.push(self.sync_switched());
+        }
         // Плагин выключили, пока открыта «Статистика»: уходим на раздел по
         // умолчанию (при скрытом пункте меню экран остаётся доступен).
         if !settings.listen_time && self.section == Section::Stats {
@@ -1353,6 +1356,29 @@ impl Library {
                     Some(Lib(Message::Nav(Section::Stats))),
                 ),
             ));
+            rows = rows.push(sub_row(
+                "Резервные копии",
+                "Каждый день, последние 30 копий. Если файл статистики пропадёт или испортится, Plastinka восстановит его сама"
+                    .to_owned(),
+                widgets::action(
+                    Kind::Secondary,
+                    None,
+                    "Открыть папку",
+                    Some(Lib(Message::Listen(super::listen::Msg::OpenBackup))),
+                ),
+            ));
+            rows = rows.push(sub_row(
+                "Синхронизировать между устройствами",
+                "Время по дням и серия, через DataSync в вашем аккаунте Яндекса, тем же входом. История и треки не передаются"
+                    .to_owned(),
+                switch(
+                    settings.listen_sync,
+                    change(settings, |s, on| s.listen_sync = on),
+                ),
+            ));
+            if let Some(row) = self.sync_settings_row() {
+                rows = rows.push(row);
+            }
         }
         Entry::new(
             "YandexMusicTime",
@@ -1500,7 +1526,11 @@ fn change(
 }
 
 /// Вложенная строка настройки: с отступом слева.
-fn sub_row<'a>(title: &'a str, hint: String, control: Element<'a, App>) -> Element<'a, App> {
+pub(super) fn sub_row<'a>(
+    title: &'a str,
+    hint: String,
+    control: Element<'a, App>,
+) -> Element<'a, App> {
     container(setting_row(title, hint, control))
         .padding(Padding {
             left: 20.0,

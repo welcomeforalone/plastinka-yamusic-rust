@@ -20,6 +20,13 @@ const FILE_NAME: &str = "listen_time.json";
 const BROKEN_NAME: &str = "listen_time.broken.json";
 /// Файл больше — не наш.
 const MAX_FILE: u64 = 4 * 1024 * 1024;
+/// Зеркало: последняя записанная статистика.
+const LATEST_NAME: &str = "listen_time-latest.json";
+/// Дневные копии: `listen_time-YYYY-MM-DD.json`.
+const DAILY_PREFIX: &str = "listen_time-";
+const DAILY_SUFFIX: &str = ".json";
+/// Сколько дневных копий хранить.
+const KEEP_DAILY: usize = 30;
 
 /// Одна запись за раз: общий временный файл у параллельных сохранений.
 static WRITE: Mutex<()> = Mutex::new(());
@@ -27,7 +34,7 @@ static WRITE: Mutex<()> = Mutex::new(());
 // ------------------------------------------------------------------ даты
 
 /// День существует в календаре (туда и обратно через номер дня).
-fn valid_day(day: Ymd) -> bool {
+pub(crate) fn valid_day(day: Ymd) -> bool {
     civil_from_days(days_from_civil(day)) == day
 }
 
@@ -395,36 +402,59 @@ pub fn share_text(totals: &Totals, week: &Week, streak: &Streak) -> String {
 
 // ------------------------------------------------------------------- файл
 
-/// Файл в каталоге настроек. В тестах, с тестовыми хуками и без каталога —
-/// `None`.
-fn system_path() -> Option<PathBuf> {
+/// Где лежит основной файл и каталог копий.
+#[derive(Debug, Clone)]
+struct Paths {
+    main: PathBuf,
+    backup: PathBuf,
+}
+
+/// Пути на диске. В тестах, с тестовыми хуками и без каталога — `None`.
+fn system_paths() -> Option<Paths> {
     if cfg!(test) || !super::may_write() {
         return None;
     }
-    AppDirs::discover()
-        .ok()
-        .map(|dirs| dirs.config_dir().join(FILE_NAME))
+    AppDirs::discover().ok().map(|dirs| Paths {
+        main: dirs.config_dir().join(FILE_NAME),
+        backup: dirs.backup_dir(),
+    })
+}
+
+/// Папка резервных копий: создаётся, если её нет. `None` — тестовые хуки или
+/// нет домашнего каталога.
+pub fn backup_dir() -> Option<PathBuf> {
+    let paths = system_paths()?;
+    std::fs::create_dir_all(&paths.backup).ok()?;
+    Some(paths.backup)
+}
+
+/// Результат чтения статистики.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Loaded {
+    pub stats: ListenStats,
+    /// Данные восстановлены из резервной копии от этой даты.
+    pub restored_from: Option<Ymd>,
 }
 
 /// Статистика с диска. Блокирующая: вызывать через `storage::blocking`.
-pub fn load() -> ListenStats {
-    system_path().map_or_else(ListenStats::default, |path| load_from(&path))
+pub fn load() -> Loaded {
+    system_paths().map_or_else(Loaded::default, |paths| load_with(&paths, today_local()))
 }
 
-/// Записывает статистику. Блокирующая.
+/// Записывает статистику и обновляет копии. Блокирующая.
 pub fn save(stats: &ListenStats) -> Result<(), StorageError> {
-    match system_path() {
-        Some(path) => save_to(&path, stats),
+    match system_paths() {
+        Some(paths) => save_with(&paths, stats, today_local()),
         None => Ok(()),
     }
 }
 
-fn date_text((year, month, day): Ymd) -> String {
+pub(crate) fn date_text((year, month, day): Ymd) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Строго `YYYY-MM-DD` и существующий день.
-fn parse_day(text: &str) -> Option<Ymd> {
+pub(crate) fn parse_day(text: &str) -> Option<Ymd> {
     if text.len() != 10 {
         return None;
     }
@@ -507,37 +537,214 @@ fn set_aside(path: &Path) {
     let _ = std::fs::rename(path, path.with_file_name(BROKEN_NAME));
 }
 
-fn load_from(path: &Path) -> ListenStats {
+/// Что нашлось в основном файле.
+enum MainFile {
+    Missing,
+    /// Не наш или не прочитался.
+    Bad,
+    Ok(ListenStats),
+}
+
+fn read_main(path: &Path) -> MainFile {
     let Ok(meta) = std::fs::metadata(path) else {
-        return ListenStats::default();
+        return MainFile::Missing;
     };
     if meta.len() > MAX_FILE {
         set_aside(path);
-        return ListenStats::default();
+        return MainFile::Bad;
     }
     // Не прочиталось (занят, нет прав): файл не трогаем.
     let Ok(bytes) = std::fs::read(path) else {
-        return ListenStats::default();
+        return MainFile::Bad;
     };
-    from_json(&bytes).unwrap_or_else(|| {
-        set_aside(path);
-        ListenStats::default()
-    })
+    match from_json(&bytes) {
+        Some(stats) => MainFile::Ok(stats),
+        None => {
+            set_aside(path);
+            MainFile::Bad
+        }
+    }
 }
 
-fn save_to(path: &Path, stats: &ListenStats) -> Result<(), StorageError> {
+/// Только основной файл, без копий.
+#[cfg(test)]
+fn load_from(path: &Path) -> ListenStats {
+    match read_main(path) {
+        MainFile::Ok(stats) => stats,
+        MainFile::Missing | MainFile::Bad => ListenStats::default(),
+    }
+}
+
+/// Копия: разборчивый файл допустимого размера.
+fn read_copy(path: &Path) -> Option<ListenStats> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_FILE {
+        return None;
+    }
+    from_json(&std::fs::read(path).ok()?)
+}
+
+/// Местная дата изменения файла: «от какой даты» копия. Не вышло — `fallback`.
+fn modified_day(path: &Path, fallback: Ymd) -> Ymd {
+    use chrono::Datelike;
+    let Some(time) = std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+    else {
+        return fallback;
+    };
+    let date = chrono::DateTime::<chrono::Local>::from(time).date_naive();
+    let day = (date.year(), date.month(), date.day());
+    if valid_day(day) { day } else { fallback }
+}
+
+/// Имя дневной копии.
+fn daily_name(day: Ymd) -> String {
+    format!("{DAILY_PREFIX}{}{DAILY_SUFFIX}", date_text(day))
+}
+
+/// Дневные копии каталога по возрастанию даты. Чужие файлы не попадают:
+/// имя должно точно совпасть с шаблоном.
+fn daily_copies(dir: &Path) -> Vec<(Ymd, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut copies: Vec<(Ymd, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let day = name
+                .to_str()?
+                .strip_prefix(DAILY_PREFIX)?
+                .strip_suffix(DAILY_SUFFIX)?;
+            Some((parse_day(day)?, entry.path()))
+        })
+        .collect();
+    copies.sort();
+    copies
+}
+
+/// Слияние основного файла и зеркала: по дню — максимум секунд, серия — у
+/// кого `last` позже (при равенстве — длиннее), рекорд — максимум, прошлая
+/// сессия — из основного.
+pub(crate) fn merge(main: &ListenStats, mirror: &ListenStats) -> ListenStats {
+    let mut merged = main.clone();
+    for (&day, &secs) in &mirror.days {
+        let entry = merged.days.entry(day).or_insert(0);
+        *entry = (*entry).max(secs);
+    }
+    let mirror_wins =
+        (mirror.streak.last, mirror.streak.count) > (main.streak.last, main.streak.count);
+    let source = if mirror_wins {
+        &mirror.streak
+    } else {
+        &main.streak
+    };
+    merged.streak = Streak {
+        count: source.count,
+        best: main.streak.best.max(mirror.streak.best),
+        last: source.last,
+    };
+    merged.streak.normalize();
+    merged
+}
+
+fn load_with(paths: &Paths, today: Ymd) -> Loaded {
+    let latest = paths.backup.join(LATEST_NAME);
+    let mirror = read_copy(&latest);
+    let (stats, from) = match read_main(&paths.main) {
+        MainFile::Ok(main) => {
+            let Some(mirror) = mirror else {
+                return Loaded {
+                    stats: main,
+                    restored_from: None,
+                };
+            };
+            let merged = merge(&main, &mirror);
+            if merged == main {
+                // Зеркало ничего не добавило.
+                return Loaded {
+                    stats: main,
+                    restored_from: None,
+                };
+            }
+            (merged, modified_day(&latest, today))
+        }
+        MainFile::Missing | MainFile::Bad => match mirror {
+            Some(mirror) => (mirror, modified_day(&latest, today)),
+            // Зеркала нет или оно битое: самая свежая целая дневная копия.
+            None => match daily_copies(&paths.backup)
+                .into_iter()
+                .rev()
+                .find_map(|(day, path)| read_copy(&path).map(|stats| (stats, day)))
+            {
+                Some(found) => found,
+                None => return Loaded::default(),
+            },
+        },
+    };
+    // Основной файл — обычной записью: следующий запуск от копии не зависит.
+    let _ = save_with(paths, &stats, today);
+    Loaded {
+        stats,
+        restored_from: Some(from),
+    }
+}
+
+/// Записывает файл через временный: целый или прежний.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Основной файл; вызывать под `WRITE`.
+fn write_main(path: &Path, text: &[u8]) -> Result<(), StorageError> {
     let io_error = |source| StorageError::ConfigIo {
         path: path.to_path_buf(),
         source,
     };
-    let text = serde_json::to_vec(&encode(stats)).map_err(|_| StorageError::Interrupted)?;
-    let _guard = WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io_error)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(io_error)?;
-    std::fs::rename(&tmp, path).map_err(io_error)
+    write_atomic(path, text).map_err(io_error)
+}
+
+/// Зеркало и дневная копия; вызывать под `WRITE`. Ошибки не наружу: основной
+/// файл важнее. Не записавшееся зеркало удаляем, чтобы его старое
+/// содержимое не вернулось при слиянии.
+fn write_backups(dir: &Path, text: &[u8], today: Ymd) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let latest = dir.join(LATEST_NAME);
+    if write_atomic(&latest, text).is_err() {
+        let _ = std::fs::remove_file(&latest);
+    }
+    let daily = dir.join(daily_name(today));
+    if !daily.exists() {
+        let _ = write_atomic(&daily, text);
+    }
+    let copies = daily_copies(dir);
+    let excess = copies.len().saturating_sub(KEEP_DAILY);
+    for (_, path) in copies.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+fn save_to(path: &Path, stats: &ListenStats) -> Result<(), StorageError> {
+    let text = serde_json::to_vec(&encode(stats)).map_err(|_| StorageError::Interrupted)?;
+    let _guard = WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+    write_main(path, &text)
+}
+
+fn save_with(paths: &Paths, stats: &ListenStats, today: Ymd) -> Result<(), StorageError> {
+    let text = serde_json::to_vec(&encode(stats)).map_err(|_| StorageError::Interrupted)?;
+    let _guard = WRITE.lock().unwrap_or_else(PoisonError::into_inner);
+    write_main(&paths.main, &text)?;
+    write_backups(&paths.backup, &text, today);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -899,5 +1106,220 @@ mod tests {
                 last: None
             }
         );
+    }
+
+    // ------------------------------------------------------ резервные копии
+
+    const TODAY: Ymd = (2026, 12, 4);
+
+    fn paths(dir: &TempDir) -> Paths {
+        Paths {
+            main: dir.file(),
+            backup: dir.0.join("backup"),
+        }
+    }
+
+    fn sample(day: Ymd, secs: u64, streak: u64, last: Ymd) -> ListenStats {
+        let mut stats = ListenStats::default();
+        stats.add(day, secs);
+        stats.streak = Streak {
+            count: streak,
+            best: streak,
+            last: Some(last),
+        };
+        stats
+    }
+
+    fn loaded(paths: &Paths) -> Loaded {
+        load_with(paths, TODAY)
+    }
+
+    #[test]
+    fn save_writes_mirror_and_daily_copy_once_per_day() {
+        let dir = TempDir::new("mirror");
+        let paths = paths(&dir);
+        let mut stats = sample((2026, 12, 4), 10, 1, (2026, 12, 4));
+        save_with(&paths, &stats, TODAY).unwrap();
+        let latest = paths.backup.join(LATEST_NAME);
+        let daily = paths.backup.join("listen_time-2026-12-04.json");
+        assert_eq!(read_copy(&latest), Some(stats.clone()));
+        assert_eq!(read_copy(&daily), Some(stats.clone()));
+        // Второе сохранение в тот же день: зеркало новое, дневная — первая.
+        stats.add((2026, 12, 4), 5);
+        save_with(&paths, &stats, TODAY).unwrap();
+        assert_eq!(read_copy(&latest), Some(stats.clone()));
+        assert_eq!(read_copy(&daily).unwrap().days.get(&TODAY), Some(&10));
+        assert_eq!(read_copy(&paths.main), Some(stats));
+        assert!(!latest.with_extension("json.tmp").exists());
+    }
+
+    #[test]
+    fn rotation_keeps_thirty_daily_copies_and_foreign_files() {
+        let dir = TempDir::new("rotate");
+        let paths = paths(&dir);
+        let stats = sample((2026, 1, 1), 1, 1, (2026, 1, 1));
+        std::fs::create_dir_all(&paths.backup).unwrap();
+        std::fs::write(paths.backup.join("notes.txt"), "моё").unwrap();
+        std::fs::write(paths.backup.join("listen_time-abc.json"), "x").unwrap();
+        for n in 0..40_i64 {
+            let day = civil_from_days(days_from_civil((2026, 1, 1)) + n);
+            save_with(&paths, &stats, day).unwrap();
+        }
+        let copies = daily_copies(&paths.backup);
+        assert_eq!(copies.len(), KEEP_DAILY);
+        // Остались последние 30 дней: с 11-го по 40-й.
+        assert_eq!(copies.first().map(|c| c.0), Some((2026, 1, 11)));
+        assert_eq!(copies.last().map(|c| c.0), Some((2026, 2, 9)));
+        assert!(paths.backup.join("notes.txt").exists());
+        assert!(paths.backup.join("listen_time-abc.json").exists());
+        assert!(paths.backup.join(LATEST_NAME).exists());
+    }
+
+    #[test]
+    fn missing_main_is_restored_from_mirror() {
+        let dir = TempDir::new("missing-main");
+        let paths = paths(&dir);
+        let stats = sample((2026, 12, 3), 99, 4, (2026, 12, 3));
+        save_with(&paths, &stats, TODAY).unwrap();
+        std::fs::remove_file(&paths.main).unwrap();
+        let result = loaded(&paths);
+        assert_eq!(result.stats, stats);
+        assert!(result.restored_from.is_some());
+        // Основной файл записан снова.
+        assert_eq!(read_copy(&paths.main), Some(stats));
+    }
+
+    #[test]
+    fn broken_main_is_set_aside_and_restored() {
+        let dir = TempDir::new("broken-main");
+        let paths = paths(&dir);
+        let stats = sample((2026, 12, 3), 99, 4, (2026, 12, 3));
+        save_with(&paths, &stats, TODAY).unwrap();
+        std::fs::write(&paths.main, "мусор").unwrap();
+        let result = loaded(&paths);
+        assert_eq!(result.stats, stats);
+        assert!(result.restored_from.is_some());
+        assert_eq!(std::fs::read_to_string(dir.broken()).unwrap(), "мусор");
+        assert_eq!(read_copy(&paths.main), Some(stats));
+    }
+
+    #[test]
+    fn stale_main_is_merged_with_mirror() {
+        let dir = TempDir::new("stale");
+        let paths = paths(&dir);
+        let mut fresh = sample((2026, 12, 3), 500, 7, (2026, 12, 3));
+        fresh.add((2026, 12, 2), 40);
+        fresh.streak.best = 9;
+        save_with(&paths, &fresh, TODAY).unwrap();
+        // Основной файл подменили старой копией.
+        let mut old = sample((2026, 12, 3), 100, 2, (2026, 12, 1));
+        old.add((2026, 11, 1), 7);
+        old.previous_session = 33;
+        save_to(&paths.main, &old).unwrap();
+        let result = loaded(&paths);
+        let days: Vec<_> = result.stats.days.iter().map(|(&d, &s)| (d, s)).collect();
+        assert_eq!(
+            days,
+            [
+                ((2026, 11, 1), 7),
+                ((2026, 12, 2), 40),
+                ((2026, 12, 3), 500)
+            ]
+        );
+        // Серия — у зеркала (last позже), рекорд — максимум, prev — основной.
+        assert_eq!(
+            result.stats.streak,
+            Streak {
+                count: 7,
+                best: 9,
+                last: Some((2026, 12, 3))
+            }
+        );
+        assert_eq!(result.stats.previous_session, 33);
+        assert!(result.restored_from.is_some());
+        assert_eq!(read_copy(&paths.main), Some(result.stats));
+    }
+
+    #[test]
+    fn streak_tie_takes_longer_count() {
+        let a = sample((2026, 1, 1), 1, 3, (2026, 1, 5));
+        let b = sample((2026, 1, 1), 1, 5, (2026, 1, 5));
+        assert_eq!(merge(&a, &b).streak.count, 5);
+        assert_eq!(merge(&b, &a).streak.count, 5);
+    }
+
+    #[test]
+    fn mirror_without_losses_gives_no_restore_notice() {
+        let dir = TempDir::new("nolosses");
+        let paths = paths(&dir);
+        let stats = sample((2026, 12, 3), 99, 4, (2026, 12, 3));
+        save_with(&paths, &stats, TODAY).unwrap();
+        // Основной новее зеркала: слияние ничего не добавляет.
+        let mut newer = stats.clone();
+        newer.add((2026, 12, 3), 1);
+        save_to(&paths.main, &newer).unwrap();
+        let result = loaded(&paths);
+        assert_eq!(result.stats, newer);
+        assert_eq!(result.restored_from, None);
+        // Нет копий вовсе — тоже тихо.
+        let empty = TempDir::new("nobackups");
+        let paths = self::paths(&empty);
+        assert_eq!(loaded(&paths), Loaded::default());
+        assert!(!paths.backup.exists());
+        save_to(&paths.main, &stats).unwrap();
+        assert_eq!(loaded(&paths).restored_from, None);
+    }
+
+    #[test]
+    fn broken_mirror_falls_back_to_newest_valid_daily_copy() {
+        let dir = TempDir::new("daily-fallback");
+        let paths = paths(&dir);
+        let old = sample((2026, 12, 1), 10, 1, (2026, 12, 1));
+        let newer = sample((2026, 12, 2), 20, 2, (2026, 12, 2));
+        save_with(&paths, &old, (2026, 12, 1)).unwrap();
+        save_with(&paths, &newer, (2026, 12, 2)).unwrap();
+        save_with(&paths, &newer, (2026, 12, 3)).unwrap();
+        // Свежая дневная копия и зеркало испорчены, основной файл потерян.
+        std::fs::write(paths.backup.join(LATEST_NAME), "битое").unwrap();
+        std::fs::write(paths.backup.join("listen_time-2026-12-03.json"), "битое").unwrap();
+        std::fs::remove_file(&paths.main).unwrap();
+        let result = loaded(&paths);
+        assert_eq!(result.stats, newer);
+        assert_eq!(result.restored_from, Some((2026, 12, 2)));
+        assert_eq!(read_copy(&paths.main), Some(newer));
+    }
+
+    #[test]
+    fn user_restore_of_smaller_copy_survives_restart() {
+        let dir = TempDir::new("user-restore");
+        let paths = paths(&dir);
+        let big = sample((2026, 12, 3), 5000, 9, (2026, 12, 3));
+        save_with(&paths, &big, TODAY).unwrap();
+        // Пользователь заменил статистику меньшей копией: обычное сохранение.
+        let small = sample((2026, 12, 3), 60, 2, (2026, 12, 3));
+        save_with(&paths, &small, TODAY).unwrap();
+        let result = loaded(&paths);
+        assert_eq!(result.stats, small);
+        assert_eq!(result.restored_from, None);
+        // Сброс времени тоже не откатывается.
+        let mut reset = small.clone();
+        reset.reset_time();
+        save_with(&paths, &reset, TODAY).unwrap();
+        assert_eq!(loaded(&paths).stats, reset);
+    }
+
+    #[test]
+    fn failed_mirror_write_removes_stale_mirror() {
+        let dir = TempDir::new("mirror-fail");
+        let paths = paths(&dir);
+        let big = sample((2026, 12, 3), 5000, 9, (2026, 12, 3));
+        save_with(&paths, &big, TODAY).unwrap();
+        // Временный файл зеркала занят каталогом: запись не удастся.
+        std::fs::create_dir_all(paths.backup.join("listen_time-latest.json.tmp")).unwrap();
+        let mut reset = big.clone();
+        reset.reset_time();
+        save_with(&paths, &reset, TODAY).unwrap();
+        assert!(!paths.backup.join(LATEST_NAME).exists());
+        assert_eq!(loaded(&paths).stats, reset);
     }
 }

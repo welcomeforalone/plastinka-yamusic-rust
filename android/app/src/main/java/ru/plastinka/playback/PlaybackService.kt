@@ -187,6 +187,8 @@ class PlaybackService : MediaSessionService() {
                 }
                 if (isPlaying && pendingLog) logPlay()
                 if (isPlaying) reportSounded() else reportPaused()
+                // YandexMusicTime: «звук реально идёт» (и слушающий вместе тоже слушает).
+                ListenTimeHolder.onPlayingChanged(isPlaying)
             }
 
             /** Трек, который уже зазвучал: когда сменится другим, он попадёт в «Недавно играли». */
@@ -214,7 +216,11 @@ class PlaybackService : MediaSessionService() {
                 pendingLog = false
                 val state = QueueHolder.state.value
                 soundedTrack = state.currentTrack()
-                state.currentTrack()?.let { ru.plastinka.data.PlayLog.record(it, state.context) }
+                state.currentTrack()?.let {
+                    ru.plastinka.data.PlayLog.record(it, state.context)
+                    // Выгрузка в общую историю через минуту (один таймер на все прослушивания).
+                    ru.plastinka.datasync.HistorySyncHolder.onPlayRecorded()
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -1375,6 +1381,9 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         Diagnostics.event("служба воспроизведения: остановлена")
+        // Учёт времени: остановка звука и запись файла (в фоне, процесс живёт дальше).
+        ListenTimeHolder.onPlayingChanged(false)
+        ListenTimeHolder.flush()
         Prefs.onSlopChanged = null
         Prefs.onQualityChanged = null
         Wave.requestTopUp = null

@@ -55,6 +55,10 @@ pub struct Config {
     /// умолчанию да). Если трея в системе нет, крестик закрывает программу.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub close_to_tray: Option<bool>,
+    /// Общая история прослушиваний с других устройств через DataSync (по
+    /// умолчанию да; `None` — включена).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub history_sync: Option<bool>,
     /// Качество звука: `lossless`, `normal` или `low`. Неизвестное значение
     /// окно заменяет на `normal`.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
@@ -87,6 +91,13 @@ pub struct Config {
     /// (по умолчанию да).
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub lyrics_lrclib: Option<bool>,
+    /// Genius — последний источник обычного текста (по умолчанию нет).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub lyrics_genius: Option<bool>,
+    /// Токен приложения Genius вместо встроенного. Публичное значение
+    /// открытого приложения, не секрет пользователя.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub genius_token: Option<String>,
     /// Папка для скачанных треков. Задаёт пользователь при первом «Скачать»;
     /// по умолчанию нет.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
@@ -260,6 +271,10 @@ pub struct PluginsConfig {
     pub listen_time: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub listen_timer: Option<bool>,
+    /// Синхронизация статистики между устройствами через DataSync; по
+    /// умолчанию включена (`None` — включена).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub listen_sync: Option<bool>,
     /// `total`, `year`, `month`, `week`, `day` или `session`; другое — как
     /// будто не задано.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
@@ -744,6 +759,28 @@ discord_button = \"да\"
     }
 
     #[test]
+    fn lyrics_genius_settings() {
+        let config: Config = toml::from_str(
+            "lyrics_genius = true
+genius_token = \"abc\"
+",
+        )
+        .unwrap();
+        assert_eq!(config.lyrics_genius, Some(true));
+        assert_eq!(config.genius_token.as_deref(), Some("abc"));
+        let config: Config = toml::from_str(
+            "lyrics_genius = \"да\"
+genius_token = 5
+",
+        )
+        .unwrap();
+        assert_eq!(config.lyrics_genius, None);
+        assert_eq!(config.genius_token, None);
+        let text = toml::to_string(&Config::default()).unwrap();
+        assert!(!text.contains("genius"));
+    }
+
+    #[test]
     fn lyrics_lrclib_setting() {
         let config: Config = toml::from_str(
             "lyrics_lrclib = false
@@ -862,6 +899,29 @@ os = \"y\"
         );
         let broken: Config = toml::from_str("sync = 5").unwrap();
         assert!(!broken.sync.enabled());
+    }
+
+    #[test]
+    fn listen_sync_setting_is_lenient_and_skipped_when_unset() {
+        let config: Config = toml::from_str(
+            "[plugins]
+listen_sync = false
+",
+        )
+        .unwrap();
+        assert_eq!(config.plugins.listen_sync, Some(false));
+        let wrong: Config = toml::from_str(
+            "[plugins]
+listen_sync = \"нет\"
+",
+        )
+        .unwrap();
+        assert_eq!(wrong.plugins.listen_sync, None);
+        assert!(
+            !toml::to_string(&Config::default())
+                .unwrap()
+                .contains("listen_sync")
+        );
     }
 
     #[test]

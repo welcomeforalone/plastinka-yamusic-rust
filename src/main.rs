@@ -137,6 +137,19 @@ enum Command {
     /// О программе и где лежат её данные
     #[command(help_template = HELP_TEMPLATE)]
     About,
+    /// Отладка: принимает ли Yandex DataSync токен Музыки. Только чтение
+    #[cfg(debug_assertions)]
+    #[command(name = "datasync-check", hide = true, help_template = HELP_TEMPLATE)]
+    DatasyncCheck,
+    /// Отладка: форма ответа истории прослушиваний. Только чтение
+    #[cfg(debug_assertions)]
+    #[command(name = "history-check", hide = true, help_template = HELP_TEMPLATE)]
+    HistoryCheck,
+    /// Отладка: что лежит в базе общей истории и что видит наш разбор.
+    /// Только чтение
+    #[cfg(debug_assertions)]
+    #[command(name = "history-sync-check", hide = true, help_template = HELP_TEMPLATE)]
+    HistorySyncCheck,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -315,6 +328,12 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Some(Command::Account) => account().await,
         Some(Command::Likes) => likes().await,
         Some(Command::About) => about(),
+        #[cfg(debug_assertions)]
+        Some(Command::DatasyncCheck) => datasync_check().await,
+        #[cfg(debug_assertions)]
+        Some(Command::HistoryCheck) => history_check().await,
+        #[cfg(debug_assertions)]
+        Some(Command::HistorySyncCheck) => history_sync_check().await,
         // Без команды открывается окно, сюда не доходим.
         None => Ok(()),
     }
@@ -504,6 +523,90 @@ async fn account() -> Result<(), CliError> {
     };
     say(format_args!("Вход выполнен: {}", status.account().name()))?;
     say(subscription_text(status.subscription()))
+}
+
+/// Отладка (только отладочная сборка): отвечает ли DataSync на токен Музыки.
+/// Только чтение списков баз в контекстах `app` и `user`, ничего не создаёт.
+/// Токен уходит лишь в заголовке на `cloud-api.yandex.net` и не выводится.
+/// Запускает сам пользователь: агентам свой токен не трогать.
+#[cfg(debug_assertions)]
+async fn datasync_check() -> Result<(), CliError> {
+    let token = storage::blocking(|| TokenStore::open()?.load())
+        .await?
+        .ok_or(CliError::NotLoggedIn)?;
+    let http = net::http_client()?;
+    let mut auth = reqwest::header::HeaderValue::from_str(&format!("OAuth {}", token.access_token))
+        .map_err(|_| CliError::TokenExpired)?;
+    auth.set_sensitive(true);
+    for context in ["app", "user"] {
+        let response = http
+            .get(format!(
+                "https://cloud-api.yandex.net/v1/data/{context}/databases/"
+            ))
+            .header(reqwest::header::AUTHORIZATION, auth.clone())
+            .send()
+            .await
+            .map_err(NetError::from)?;
+        let status = response.status().as_u16();
+        let body = net::read_limited(response, 64 * 1024).await?;
+        let text: String = String::from_utf8_lossy(&body).chars().take(600).collect();
+        say(format_args!("DataSync, контекст {context}: HTTP {status}"))?;
+        say(format_args!("  {text}"))?;
+    }
+    Ok(())
+}
+
+/// Отладка (только отладочная сборка): форма ответа истории прослушиваний и
+/// то, что видит наш разбор. Только чтение; в отчёте нет id, названий и тела.
+/// Запускает сам пользователь: агентам свой токен не трогать.
+#[cfg(debug_assertions)]
+async fn history_check() -> Result<(), CliError> {
+    let token = storage::blocking(|| TokenStore::open()?.load())
+        .await?
+        .ok_or(CliError::NotLoggedIn)?;
+    let http = net::http_client()?;
+    let lines = tokio::select! {
+        result = api::history_check(&http, &token.access_token) => result.map_err(token_error)?,
+        () = ctrl_c() => return Err(CliError::LoadCancelled),
+    };
+    for line in lines {
+        say(line)?;
+    }
+    Ok(())
+}
+
+/// Отладка (только отладочная сборка): база общей истории `plastinka_history`
+/// и локальный кэш. Только чтение; в отчёте нет id треков, названий и токена,
+/// id устройств — последние 4 символа. Ничего не сохраняет (даже новый
+/// идентификатор устройства). Запускает сам пользователь.
+#[cfg(debug_assertions)]
+async fn history_sync_check() -> Result<(), CliError> {
+    let token = storage::blocking(|| TokenStore::open()?.load())
+        .await?
+        .ok_or(CliError::NotLoggedIn)?;
+    let http = net::http_client()?;
+    let mut config = Config {
+        sync: load_config().await?.sync,
+        ..Config::default()
+    };
+    let (device, _) = plastinka::datasync::own_device(&mut config);
+    let transport = plastinka::datasync::RealDataSync::history(http);
+    let cache = plastinka::datasync::history_cache_path();
+    let now = plastinka::plugins::unix_now();
+    let lines = tokio::select! {
+        lines = plastinka::datasync::history_check(
+            &transport,
+            &token.access_token,
+            &device,
+            cache.as_deref(),
+            now,
+        ) => lines,
+        () = ctrl_c() => return Err(CliError::LoadCancelled),
+    };
+    for line in lines {
+        say(line)?;
+    }
+    Ok(())
 }
 
 async fn likes() -> Result<(), CliError> {

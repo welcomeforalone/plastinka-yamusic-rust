@@ -178,6 +178,7 @@ fn outcome(record: Option<Record>) -> Outcome {
         source: super::Source::LrcLib,
         synced,
         plain: record.plain,
+        url: None,
     })
 }
 

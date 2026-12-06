@@ -93,6 +93,8 @@ private fun WaveHeader(onOpenSettings: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         PlText("Моя волна", PlType.display, modifier = Modifier.weight(1f))
+        val openRoute = LocalOpenRoute.current
+        HeaderStreak(openRoute?.let { open -> { open(CollectionRoute.ListenStats) } })
         Avatar(36.dp, Modifier.clickable(onClick = onOpenSettings))
     }
 }

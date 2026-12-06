@@ -71,6 +71,12 @@ class PlastinkaApp : Application() {
         removeLegacyAudio()
         sync = ru.plastinka.sync.SyncRuntime(this).also { it.attach() }
         ru.plastinka.data.PlayLog.init(this)
+        // Учёт времени прослушивания: настройки уже загружены.
+        ru.plastinka.playback.ListenTimeHolder.init(this, ru.plastinka.data.Prefs.listenTime)
+        // Синхронизация статистики между устройствами: токен читается в момент цикла.
+        ru.plastinka.datasync.DeviceSyncHolder.init(this, http) { tokenStore.load() }
+        // Общая история прослушиваний: чужие журналы из кэша видны сразу, сеть — при открытии «Истории».
+        ru.plastinka.datasync.HistorySyncHolder.init(this, http) { tokenStore.load() }
         // Причины прошлых выходов (Android 11+): читаем в фоне, запуск не задерживаем.
         Thread { Diagnostics.collectExits(this) }.apply { isDaemon = true }.start()
     }

@@ -13,10 +13,12 @@ data class RouteRequest(val route: CollectionRoute, val tab: Int, val seq: Int)
 /** Вкладка для перехода: «Поиск» и «Коллекция» остаются как есть, остальные уводят в «Коллекцию». */
 internal fun tabForRouteOpen(current: Int): Int = if (current == 1 || current == 2) current else 2
 
-/** Маршрут уже открыт: тот же альбом или тот же исполнитель по id. */
+/** Маршрут уже открыт: тот же альбом или тот же исполнитель по id, либо уже «Статистика». */
 internal fun sameRouteTarget(a: CollectionRoute?, b: CollectionRoute): Boolean = when {
     a is CollectionRoute.Album && b is CollectionRoute.Album -> a.id == b.id
     a is CollectionRoute.Artist && b is CollectionRoute.Artist -> a.id == b.id
+    // Огонёк на «Моей волне» нажали ещё раз: второй экран статистики в стек не кладём.
+    a == CollectionRoute.ListenStats && b == CollectionRoute.ListenStats -> true
     else -> false
 }
 

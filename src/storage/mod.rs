@@ -64,6 +64,8 @@ fn at_line(line: &Option<usize>) -> String {
 pub struct AppDirs {
     config: PathBuf,
     cache: PathBuf,
+    /// Локальные данные, которые не должны пропадать вместе с настройками.
+    data: PathBuf,
 }
 
 impl AppDirs {
@@ -73,6 +75,7 @@ impl AppDirs {
         Ok(Self {
             config: dirs.config_dir().to_path_buf(),
             cache: dirs.cache_dir().to_path_buf(),
+            data: dirs.data_local_dir().to_path_buf(),
         })
     }
 
@@ -84,6 +87,14 @@ impl AppDirs {
     /// Файл настроек `config.toml`.
     pub fn config_file(&self) -> PathBuf {
         self.config.join("config.toml")
+    }
+
+    /// Каталог резервных копий статистики. Лежит в каталоге данных, а не
+    /// настроек: Windows — `%LOCALAPPDATA%\Plastinka\data\backup`, Linux —
+    /// `~/.local/share/plastinka/backup`. Сброс или чистка настроек его не
+    /// трогает.
+    pub fn backup_dir(&self) -> PathBuf {
+        self.data.join("backup")
     }
 
     /// Каталог кэша метаданных и обложек.
@@ -117,5 +128,10 @@ mod tests {
             assert!(path.contains(&name), "в пути нет имени приложения: {path}");
         }
         assert!(dirs.config_file().starts_with(dirs.config_dir()));
+        let backup = dirs.backup_dir();
+        assert!(backup.to_string_lossy().to_lowercase().contains(&name));
+        assert!(backup.ends_with("backup"));
+        assert!(!backup.starts_with(dirs.config_dir()));
+        assert!(!dirs.config_dir().starts_with(&backup));
     }
 }

@@ -51,8 +51,9 @@ private const val UNOFFICIAL = "Неофициальный клиент, не с
 @Composable
 fun SettingsScreen(library: LibraryUi, model: AppViewModel) {
     var page by rememberSaveable { mutableStateOf(SettingsPage.Main) }
-    BackHandler(enabled = page != SettingsPage.Main && LocalTabActive.current) { page = SettingsPage.Main }
-    val back = { page = SettingsPage.Main }
+    // Со статистики «назад» ведёт в «Плагины», откуда её открыли; с остальных — на главную.
+    val back = { page = if (page == SettingsPage.ListenStats) SettingsPage.Plugins else SettingsPage.Main }
+    BackHandler(enabled = page != SettingsPage.Main && LocalTabActive.current) { back() }
     PageAppear(page) {
         when (page) {
             SettingsPage.Main -> SettingsMain(
@@ -64,7 +65,8 @@ fun SettingsScreen(library: LibraryUi, model: AppViewModel) {
             SettingsPage.Sound -> SoundScreen(onBack = back)
             SettingsPage.Equalizer -> EqualizerScreen(onBack = back)
             SettingsPage.Lyrics -> LyricsSettingsScreen(onBack = back)
-            SettingsPage.Plugins -> PluginsScreen(onBack = back)
+            SettingsPage.Plugins -> PluginsScreen(onBack = back, onOpenStats = { page = SettingsPage.ListenStats })
+            SettingsPage.ListenStats -> ListenStatsScreen(onBack = back)
             SettingsPage.SyncTogether -> SyncSettingsScreen(onBack = back)
             SettingsPage.About -> AboutScreen(onBack = back)
         }
@@ -142,6 +144,14 @@ private fun SettingsMain(
         }
         Spacer(Modifier.height(12.dp))
         GroupCard {
+            ToggleRow(
+                title = "История с других устройств",
+                subtitle = "Прослушивания с других ваших устройств в «Истории». " +
+                    "Хранятся в базе приложения в аккаунте Яндекса.",
+                checked = Prefs.historySync,
+                onChange = Prefs::changeHistorySync,
+                icon = R.drawable.ic_history,
+            )
             SettingsRow(R.drawable.ic_devices, "Слушать вместе", if (Prefs.syncEnabled) "Включено" else "Одна музыка на двух устройствах") {
                 onOpen(SettingsPage.SyncTogether)
             }

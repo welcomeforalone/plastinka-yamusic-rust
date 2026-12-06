@@ -32,7 +32,8 @@ pub fn entries<'a>(category: Category, ctx: &Ctx<'a>) -> Vec<Entry<'a>> {
         Category::Together => ctx.library.together_entries(),
         Category::Startup => startup(ctx),
         Category::Account => account(ctx),
-        Category::About => about(ctx.prefs, ctx.update),
+        Category::Updates => updates(ctx.prefs, ctx.update),
+        Category::About => about(),
     }
 }
 
@@ -516,14 +517,34 @@ fn sound<'a>(prefs: Prefs) -> Vec<Entry<'a>> {
 
 // ----------------------------------------------------------- текст песни
 
-/// «Текст песни»: запасной источник LRCLib.
+/// «Текст песни»: запасные источники LRCLib и Genius.
 fn lyrics<'a>(prefs: Prefs) -> Vec<Entry<'a>> {
-    vec![item(
-        "Искать текст в LRCLib",
-        "Если у Яндекса текста нет. В lrclib.net уходят название и исполнитель трека".to_owned(),
-        "тексты песен lyrics lrclib",
-        switch(prefs.lyrics_lrclib, App::SetLyricsLrclib),
-    )]
+    let genius_hint = if prefs.genius_ready {
+        "Если ни у Яндекса, ни в LRCLib текста нет. Обычный текст без меток времени. В \
+         genius.com уходят название и исполнитель трека"
+    } else {
+        "Токен Genius не задан"
+    };
+    vec![
+        item(
+            "Искать текст в LRCLib",
+            "Если у Яндекса текста нет или он без меток времени. В lrclib.net уходят название и \
+             исполнитель трека"
+                .to_owned(),
+            "тексты песен lyrics lrclib",
+            switch(prefs.lyrics_lrclib, App::SetLyricsLrclib),
+        ),
+        item(
+            "Искать текст в Genius",
+            genius_hint.to_owned(),
+            "тексты песен lyrics genius",
+            switch_if(
+                prefs.lyrics_genius && prefs.genius_ready,
+                prefs.genius_ready,
+                App::SetLyricsGenius,
+            ),
+        ),
+    ]
 }
 
 // --------------------------------------------------------------- discord
@@ -776,19 +797,31 @@ fn account<'a>(ctx: &Ctx<'a>) -> Vec<Entry<'a>> {
     .spacing(14)
     .align_y(Alignment::Center)
     .padding(Padding::from([16, 0]));
-    vec![Entry::new(
-        Cow::Owned(name),
-        plus,
-        "профиль подписка плюс выйти выход",
-        view.into(),
-    )]
+    vec![
+        Entry::new(
+            Cow::Owned(name),
+            plus,
+            "профиль подписка плюс выйти выход",
+            view.into(),
+        ),
+        item(
+            "История с других устройств",
+            "Прослушивания с других ваших устройств в «Истории». Хранятся в базе приложения в \
+             аккаунте Яндекса."
+                .to_owned(),
+            "история прослушивания устройства синхронизация телефон datasync",
+            switch(ctx.prefs.history_sync, |_| App::ToggleHistorySync),
+        ),
+    ]
 }
 
 // ------------------------------------------------------------ о программе
 
+/// Версия программы строкой для «О программе».
+const VERSION: &str = concat!("Версия ", env!("CARGO_PKG_VERSION"));
+
 /// «О программе»: версия, обязательная строка правила 4, лицензии.
-fn about<'a>(prefs: Prefs, update: &'a UpdateState) -> Vec<Entry<'a>> {
-    const VERSION: &str = concat!("Версия ", env!("CARGO_PKG_VERSION"));
+fn about<'a>() -> Vec<Entry<'a>> {
     const STREAMING: &str = "Музыка воспроизводится потоком через API Яндекс Музыки по вашей \
                              подписке. Звук сохраняется на диск только когда вы сами нажимаете \
                              «Скачать», и только в выбранную вами папку.";
@@ -823,18 +856,32 @@ fn about<'a>(prefs: Prefs, update: &'a UpdateState) -> Vec<Entry<'a>> {
             "версия лицензии лицензия",
             product.into(),
         ),
-        auto_update_entry(prefs, crate::update::managed()),
-        item(
-            "Обновления",
-            update.status(),
-            "обновление обновить проверить версия релиз",
-            update_controls(update),
-        ),
         Entry::new(
             "Неофициальный клиент",
             format!("{} {STREAMING}", crate::DISCLAIMER),
             "яндекс авторство поток диск",
             notice.into(),
+        ),
+    ]
+}
+
+// ------------------------------------------------------------- обновления
+
+/// «Обновления»: текущая версия, автообновление, проверка и установка.
+fn updates<'a>(prefs: Prefs, update: &'a UpdateState) -> Vec<Entry<'a>> {
+    vec![
+        item(
+            "Установленная версия",
+            concat!("Установлена версия ", env!("CARGO_PKG_VERSION")).to_owned(),
+            "версия обновление",
+            Space::new().into(),
+        ),
+        auto_update_entry(prefs, crate::update::managed()),
+        item(
+            "Проверка обновлений",
+            update.status(),
+            "обновление обновить проверить версия релиз",
+            update_controls(update),
         ),
     ]
 }

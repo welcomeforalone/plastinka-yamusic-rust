@@ -459,6 +459,8 @@ impl Library {
         // История обновляется при каждом открытии вкладки.
         if section == Section::History {
             tasks.push(self.history_load(http));
+            // И прослушивания с других устройств: полный цикл.
+            tasks.push(self.hsync_start(super::history_sync::Reason::Open));
         }
         if section == Section::Search {
             tasks.push(iced::widget::operation::focus(CATALOG_SEARCH_ID));

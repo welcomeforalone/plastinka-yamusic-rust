@@ -9,8 +9,10 @@
 
 mod browse;
 mod copies;
+mod device_sync;
 mod downloads;
 mod history_screen;
+mod history_sync;
 mod listen;
 mod lyrics;
 mod mini;
@@ -62,6 +64,7 @@ use crate::relink::Relinks;
 use crate::storage::token::StoredToken;
 use crate::sync::service::Repeat as TogetherRepeat;
 use crate::texts::{self, sentence};
+pub use history_sync::forget_history_cache;
 use iced::animation::Animation;
 use iced::time::Instant;
 pub use listen::Msg as ListenMsg;
@@ -400,6 +403,10 @@ pub enum Message {
     LocalPlaysLoaded(Vec<history::LocalPlay>),
     /// YandexMusicTime: файл прочитан, тик, запись закончилась.
     Listen(listen::Msg),
+    /// Синхронизация статистики между устройствами (Yandex DataSync).
+    DeviceSync(device_sync::Msg),
+    /// Общая история прослушиваний между устройствами (Yandex DataSync).
+    HistorySync(history_sync::Msg),
     /// Аватар аккаунта из Яндекс ID (`None` — нет или не загрузился).
     AvatarLoaded(Option<Arc<Avatar>>),
     /// Играть с трека очереди (панель «Очередь»).
@@ -598,6 +605,10 @@ pub struct Library {
     together: together::Together,
     /// YandexMusicTime: время прослушивания и серия дней.
     listen: listen::Listen,
+    /// Общая статистика устройств через DataSync.
+    dsync: device_sync::DeviceSync,
+    /// Общая история прослушиваний с других устройств.
+    hsync: history_sync::HistorySyncState,
 }
 
 /// Анимации плеера.
@@ -847,6 +858,8 @@ impl Library {
             plays: api::PlayTracker::default(),
             together: together::Together::new(),
             listen: listen::Listen::new(),
+            dsync: device_sync::DeviceSync::default(),
+            hsync: history_sync::HistorySyncState::default(),
         };
         let task = library.load_likes(http);
         let plugins = library.plugins_changed(plugins);
@@ -1140,7 +1153,12 @@ impl Library {
         } else {
             Subscription::none()
         };
-        Subscription::batch([audio, tick, self.listen_subscription()])
+        Subscription::batch([
+            audio,
+            tick,
+            self.listen_subscription(),
+            self.sync_subscription(),
+        ])
     }
 
     fn send(&self, command: Command) {
@@ -1194,9 +1212,17 @@ impl Library {
         let effect = match message {
             Message::Together(msg) => return self.together_msg(msg, http),
             Message::Listen(msg) => return self.listen_msg(msg),
+            Message::DeviceSync(msg) => return self.sync_msg(msg),
+            Message::HistorySync(msg) => return (self.hsync_msg(msg, http), None),
             Message::Nav(section) => {
                 self.close_wave_menu();
-                return (self.nav(section, http), None);
+                let nav = self.nav(section, http);
+                // Открыли «Статистику»: чужие данные старше 5 минут обновляем.
+                if section == Section::Stats {
+                    let sync = self.sync_start(device_sync::Reason::OpenStats);
+                    return (Task::batch([nav, sync]), None);
+                }
+                return (nav, None);
             }
             Message::Open(target) => {
                 // Из полноэкранного плеера (щелчок по исполнителю) — к
@@ -1337,7 +1363,11 @@ impl Library {
             Message::Lyrics(msg) => return self.lyrics_msg(msg),
             Message::PlayQueueAt(index) => self.play_queue_at(index),
             Message::HistoryLoaded(serial, result) => self.history_loaded(serial, result),
-            Message::HistoryReload => return (self.history_load(http), None),
+            Message::HistoryReload => {
+                // «Повторить» обновляет и сервер, и другие устройства.
+                let sync = self.hsync_start(history_sync::Reason::Open);
+                return (Task::batch([self.history_load(http), sync]), None);
+            }
             Message::LocalPlaysLoaded(plays) => {
                 self.local_plays_loaded(plays);
                 None
@@ -4070,6 +4100,7 @@ mod tests {
             context: api::HistoryContext::Wave,
             date,
             at: 0,
+            device: None,
         };
         library.local_plays_loaded(vec![disk("5", (2000, 1, 1)), disk("1", today)]);
         // День, подпись группы и треки — одной строкой на группу.

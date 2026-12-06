@@ -10,6 +10,9 @@ enum class SettingsPage(val title: String) {
     Plugins("Плагины"),
     SyncTogether("Слушать вместе"),
     About("О программе"),
+
+    /** Подэкран плагина YandexMusicTime; «назад» ведёт в «Плагины». */
+    ListenStats("Статистика"),
 }
 
 /**
@@ -128,6 +131,15 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
         SettingsPage.Plugins, "CopyTrackName",
         "Пункт «Скопировать название» в меню трека (кнопка «…») и в плеере",
         "копировать название формат artist title album буфер обмена плагин",
+    ),
+    SettingsEntry(
+        SettingsPage.Plugins, "YandexMusicTime", "Время прослушивания по дням и серия дней подряд",
+        "статистика время прослушивания серия дней огонёк рекорд неделя плагин",
+    ),
+    SettingsEntry(
+        SettingsPage.Plugins, "Синхронизировать между устройствами",
+        "Через ваш аккаунт Яндекса, тем же входом",
+        "yandexmusictime статистика устройства datasync синхронизация время прослушивания",
     ),
     SettingsEntry(
         SettingsPage.SyncTogether, "Слушать вместе", "Одна музыка на двух устройствах сразу, по Wi-Fi",

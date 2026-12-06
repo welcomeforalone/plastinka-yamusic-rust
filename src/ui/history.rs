@@ -23,6 +23,9 @@ pub struct LocalPlay {
     pub context: HistoryContext,
     pub date: Ymd,
     pub at: u64,
+    /// Имя другого устройства, где трек играл; `None` — это устройство.
+    /// На диск (`history_store`) не пишется.
+    pub device: Option<String>,
 }
 
 /// Прослушивания сеанса, от старых к новым.
@@ -291,6 +294,7 @@ mod tests {
             context,
             date,
             at: 0,
+            device: None,
         }
     }
 
