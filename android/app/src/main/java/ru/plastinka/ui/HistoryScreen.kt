@@ -1,16 +1,24 @@
 package ru.plastinka.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -19,24 +27,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import ru.plastinka.R
+import ru.plastinka.data.HistoryContext
 import ru.plastinka.data.PlayLog
 import ru.plastinka.data.Prefs
-import ru.plastinka.data.Track
-import ru.plastinka.data.dayLabel
+import ru.plastinka.data.markLiked
 import ru.plastinka.data.mergeHistory
 import ru.plastinka.data.todayLocal
 import ru.plastinka.datasync.HistorySyncHolder
 import ru.plastinka.datasync.mergeShared
-
-/** Строка экрана истории: подпись дня или трек. */
-private sealed interface HistoryRow {
-    data class Header(val label: String) : HistoryRow
-    data class Item(val track: Track, val queueIndex: Int, val device: String?) : HistoryRow
-}
 
 /**
  * Экран «История»: серверная история и локальный журнал, по дням, свежие
@@ -48,6 +52,7 @@ private sealed interface HistoryRow {
 @Composable
 fun HistoryScreen(model: AppViewModel, player: PlayerController?, onBack: () -> Unit) {
     val server by model.history.collectAsStateWithLifecycle()
+    val library by model.library.collectAsStateWithLifecycle()
     val local by PlayLog.plays.collectAsStateWithLifecycle()
     val shared by HistorySyncHolder.ui.collectAsStateWithLifecycle()
     val models by model.sharedTracks.collectAsStateWithLifecycle()
@@ -65,23 +70,15 @@ fun HistoryScreen(model: AppViewModel, player: PlayerController?, onBack: () -> 
     val journal = remember(local, shared.devices, models, syncOn) {
         if (syncOn) mergeShared(local, shared.devices, models) else local
     }
-    val days = remember(server.days, journal) { mergeHistory(server.days.orEmpty(), journal) }
-    // Очередь «История» — все треки списка подряд; нажатие играет с выбранного.
-    val (rows, queue) = remember(days) {
-        val today = todayLocal()
-        val rows = mutableListOf<HistoryRow>()
-        val queue = mutableListOf<Track>()
-        for (day in days) {
-            rows += HistoryRow.Header(dayLabel(day.date, today))
-            for (group in day.groups) {
-                for (track in group.tracks) {
-                    rows += HistoryRow.Item(track, queue.size, group.devices[track.id])
-                    queue += track
-                }
-            }
-        }
-        rows.toList() to queue.toList()
+    val uid = library.account?.uid
+    // Свой плейлист «Мне нравится» с сервера показывается как «Мне нравится».
+    val serverDays = remember(server.days, uid) {
+        val days = server.days.orEmpty()
+        if (uid != null) markLiked(days, uid) else days
     }
+    val days = remember(serverDays, journal) { mergeHistory(serverDays, journal) }
+    // Нажатие на трек играет очередь его группы с этого трека (как на десктопе).
+    val rows = remember(days) { historyRows(days, todayLocal()) }
 
     Column(Modifier.fillMaxSize()) {
         BackBar(onBack)
@@ -153,25 +150,27 @@ fun HistoryScreen(model: AppViewModel, player: PlayerController?, onBack: () -> 
                     }
                 } else {
                     LazyColumn(Modifier.fillMaxSize()) {
-                        items(rows.size, key = { index ->
-                            when (val row = rows.getOrNull(index)) {
-                                is HistoryRow.Header -> "h$index"
-                                is HistoryRow.Item -> "t$index:${row.track.id}"
-                                null -> "n$index"
-                            }
-                        }) { index ->
+                        items(rows.size, key = { index -> rows.getOrNull(index)?.key ?: "n$index" }) { index ->
                             when (val row = rows.getOrNull(index)) {
                                 is HistoryRow.Header -> PlText(
                                     row.label,
                                     PlType.title,
                                     modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 6.dp),
                                 )
+                                is HistoryRow.Context -> ContextRow(row)
                                 is HistoryRow.Item -> TrackRow(
                                     row.track,
                                     current = row.track.id == playing.currentId,
                                     soundOn = playing.soundOn,
                                     liked = playing.liked.contains(row.track.id),
-                                    onClick = { player?.playQueue(queue, row.queueIndex, "История") },
+                                    onClick = {
+                                        player?.playQueue(
+                                            row.queue,
+                                            row.queueIndex,
+                                            HistoryContext.History.label,
+                                            source = HistoryContext.History,
+                                        )
+                                    },
                                     onLike = { model.toggleLike(row.track) },
                                     caption = row.device,
                                 )
@@ -183,4 +182,48 @@ fun HistoryScreen(model: AppViewModel, player: PlayerController?, onBack: () -> 
             }
         }
     }
+}
+
+/** Плитка и подпись контекста группы: 40 dp, скругление 8 dp, как у обложек строк трека. */
+@Composable
+private fun ContextRow(row: HistoryRow.Context) {
+    val context = row.context
+    val open = LocalOpenRoute.current
+    val route = historyContextRoute(context, row.first?.coverUri)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(if (route != null && open != null) Modifier.clickable { open(route) } else Modifier)
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        when (context) {
+            HistoryContext.Wave -> Box(
+                Modifier.size(40.dp).clip(CircleShape).background(Pl.accentSoft),
+                contentAlignment = Alignment.Center,
+            ) { PlIcon(R.drawable.ic_wave, 20.dp, Pl.accent) }
+            HistoryContext.Liked -> GradientHeart(40.dp, 8.dp, 20.dp)
+            HistoryContext.History -> Box(
+                Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(Pl.surface3),
+                contentAlignment = Alignment.Center,
+            ) { PlIcon(R.drawable.ic_history, 20.dp, Pl.text2) }
+            else -> row.first?.let { Cover(it.artUrl("100x100"), it.id, 40.dp, 8.dp) }
+                ?: Box(Modifier.size(40.dp).clip(RoundedCornerShape(8.dp)).background(Pl.surface3))
+        }
+        Spacer(Modifier.width(12.dp))
+        PlText(context.label, PlType.bodyStrong, modifier = Modifier.weight(1f), maxLines = 1)
+    }
+}
+
+/** Страница, которую открывает строка контекста; у волны, «Истории» и прочего нажатия нет. */
+internal fun historyContextRoute(context: HistoryContext, cover: String?): CollectionRoute? = when (context) {
+    is HistoryContext.Album -> CollectionRoute.Album(context.id, context.title, cover)
+    is HistoryContext.Artist -> CollectionRoute.Artist(context.id, context.name, cover)
+    is HistoryContext.Playlist -> {
+        val uid = context.uid.toLongOrNull()
+        val kind = context.kind.toLongOrNull()
+        if (uid != null && kind != null) CollectionRoute.Playlist(uid, kind, context.title, cover) else null
+    }
+    HistoryContext.Liked -> CollectionRoute.Liked
+    HistoryContext.Wave, HistoryContext.History, is HistoryContext.Other -> null
 }

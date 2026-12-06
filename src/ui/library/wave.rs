@@ -463,6 +463,7 @@ fn source_text(key: &ListKey, title: Option<&str>) -> String {
         ListKey::TopTracks(_) => "Топ месяца".to_owned(),
         ListKey::SearchTracks(_) => "Поиск".to_owned(),
         ListKey::Wave => "Моя волна".to_owned(),
+        ListKey::History => "История".to_owned(),
         ListKey::Remote => "Слушаю вместе".to_owned(),
     }
 }
@@ -2022,6 +2023,7 @@ mod tests {
             "Мне нравится"
         );
         assert_eq!(source_text(&ListKey::Detached, None), "Мне нравится");
+        assert_eq!(source_text(&ListKey::History, None), "История");
         assert_eq!(
             source_text(&ListKey::Album(1), Some("Камнем по голове")),
             "Альбом «Камнем по голове»"

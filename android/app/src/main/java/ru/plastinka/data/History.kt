@@ -3,6 +3,9 @@ package ru.plastinka.data
 import java.time.LocalDate
 import java.time.ZoneId
 
+/** Подпись контекста «История» (она же `title` в DataSync и локальном журнале). */
+const val HISTORY_CONTEXT_TITLE = "История"
+
 /** Откуда играли: контекст очереди (и серверной истории, и локального журнала). */
 sealed interface HistoryContext {
     data class Album(val id: String, val title: String) : HistoryContext
@@ -10,6 +13,8 @@ sealed interface HistoryContext {
     data class Playlist(val uid: String, val kind: String, val title: String) : HistoryContext
     data object Wave : HistoryContext
     data object Liked : HistoryContext
+    /** Очередь собрана на экране «История». */
+    data object History : HistoryContext
     data class Other(val title: String) : HistoryContext
 
     /** Подпись контекста. */
@@ -20,6 +25,7 @@ sealed interface HistoryContext {
             is Playlist -> "Плейлист «$title»"
             Wave -> "Моя волна"
             Liked -> "Мне нравится"
+            History -> HISTORY_CONTEXT_TITLE
             is Other -> title
         }
 }
@@ -43,6 +49,27 @@ data class LocalPlay(
     val atMs: Long,
     val device: String? = null,
 )
+
+/**
+ * Свой плейлист «Мне нравится» с сервера (`kind` 3 у владельца `uid`) становится
+ * контекстом [HistoryContext.Liked]: как `mark_liked` на десктопе. Своя плитка,
+ * и на стыке с прослушиваниями сеанса это одна группа.
+ */
+fun markLiked(days: List<HistoryDay>, uid: Long): List<HistoryDay> {
+    val own = uid.toString()
+    return days.map { day ->
+        day.copy(
+            groups = day.groups.map { group ->
+                val ctx = group.context
+                if (ctx is HistoryContext.Playlist && ctx.uid == own && ctx.kind == "3") {
+                    group.copy(context = HistoryContext.Liked)
+                } else {
+                    group
+                }
+            },
+        )
+    }
+}
 
 /** Сегодняшний день по часовому поясу устройства. */
 fun todayLocal(): LocalDate = LocalDate.now(ZoneId.systemDefault())

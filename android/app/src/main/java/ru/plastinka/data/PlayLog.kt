@@ -180,7 +180,7 @@ object PlayLog {
         return LocalPlay(track, context, date, o.str("at")?.toLongOrNull() ?: 0L)
     }
 
-    private fun encodeContext(c: HistoryContext): JsonObject = buildJsonObject {
+    internal fun encodeContext(c: HistoryContext): JsonObject = buildJsonObject {
         when (c) {
             is HistoryContext.Album -> { put("t", "album"); put("id", c.id); put("title", c.title) }
             is HistoryContext.Artist -> { put("t", "artist"); put("id", c.id); put("title", c.name) }
@@ -189,11 +189,12 @@ object PlayLog {
             }
             HistoryContext.Wave -> put("t", "wave")
             HistoryContext.Liked -> put("t", "liked")
+            HistoryContext.History -> put("t", "history")
             is HistoryContext.Other -> { put("t", "other"); put("title", c.title) }
         }
     }
 
-    private fun decodeContext(element: kotlinx.serialization.json.JsonElement?): HistoryContext? {
+    internal fun decodeContext(element: kotlinx.serialization.json.JsonElement?): HistoryContext? {
         val o = element as? JsonObject ?: return null
         val title = o.str("title") ?: ""
         return when (o.str("t")) {
@@ -205,7 +206,9 @@ object PlayLog {
             }
             "wave" -> HistoryContext.Wave
             "liked" -> HistoryContext.Liked
-            "other" -> HistoryContext.Other(title)
+            "history" -> HistoryContext.History
+            // Старые версии писали игру из истории как «other» с этим названием.
+            "other" -> if (title == HISTORY_CONTEXT_TITLE) HistoryContext.History else HistoryContext.Other(title)
             else -> null
         }
     }

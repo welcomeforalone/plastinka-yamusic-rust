@@ -53,8 +53,8 @@ pub struct PluginSettings {
     pub listen_label: bool,
     /// Серия дней подряд рядом со временем.
     pub listen_streak: bool,
-    /// Серия огоньком вместо текста.
-    pub listen_flame: bool,
+    /// Серия в заголовке окна огоньком вместо текста.
+    pub listen_flame_title: bool,
     /// Пункт «Статистика» в меню.
     pub listen_menu: bool,
 }
@@ -78,7 +78,7 @@ impl Default for PluginSettings {
             listen_seconds: true,
             listen_label: true,
             listen_streak: true,
-            listen_flame: false,
+            listen_flame_title: true,
             listen_menu: true,
         }
     }
@@ -114,7 +114,9 @@ impl PluginSettings {
             listen_seconds: config.listen_seconds.unwrap_or(defaults.listen_seconds),
             listen_label: config.listen_label.unwrap_or(defaults.listen_label),
             listen_streak: config.listen_streak.unwrap_or(defaults.listen_streak),
-            listen_flame: config.listen_flame.unwrap_or(defaults.listen_flame),
+            listen_flame_title: config
+                .listen_flame_title
+                .unwrap_or(defaults.listen_flame_title),
             listen_menu: config.listen_menu.unwrap_or(defaults.listen_menu),
         }
     }
@@ -135,7 +137,7 @@ impl PluginSettings {
         config.listen_seconds = Some(self.listen_seconds);
         config.listen_label = Some(self.listen_label);
         config.listen_streak = Some(self.listen_streak);
-        config.listen_flame = Some(self.listen_flame);
+        config.listen_flame_title = Some(self.listen_flame_title);
         config.listen_menu = Some(self.listen_menu);
     }
 
@@ -232,9 +234,9 @@ mod tests {
         changed.write(&mut config);
         assert_eq!(PluginSettings::from_config(&config), changed);
 
-        // YandexMusicTime: по умолчанию выключен, остальное включено, кроме огонька.
+        // YandexMusicTime: по умолчанию выключен, остальное включено, огонёк в заголовке тоже.
         assert!(!defaults.listen_time && defaults.listen_timer && defaults.listen_menu);
-        assert!(!defaults.listen_flame && defaults.listen_label && defaults.listen_streak);
+        assert!(defaults.listen_flame_title && defaults.listen_label && defaults.listen_streak);
         // Синхронизация между устройствами включена по умолчанию.
         assert!(defaults.listen_sync);
         assert_eq!(defaults.listen_period, listen_time::Period::Total);
@@ -242,7 +244,7 @@ mod tests {
             listen_time: true,
             listen_period: listen_time::Period::Week,
             listen_seconds: false,
-            listen_flame: true,
+            listen_flame_title: false,
             listen_sync: false,
             ..changed
         };
@@ -252,7 +254,7 @@ mod tests {
         config.listen_period = Some("century".to_owned());
         let parsed = PluginSettings::from_config(&config);
         assert_eq!(parsed.listen_period, listen_time::Period::Total);
-        assert!(parsed.listen_flame);
+        assert!(!parsed.listen_flame_title);
         config.listen_period = Some("session".to_owned());
         assert_eq!(
             PluginSettings::from_config(&config).listen_period,

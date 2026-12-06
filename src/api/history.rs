@@ -48,11 +48,16 @@ pub enum HistoryContext {
     Wave,
     /// «Мне нравится»: так играли из своей коллекции.
     Liked,
+    /// Игра из экрана «История»: очередь собрана из треков группы истории.
+    History,
     /// Незнакомый вид: только подпись.
     Other(String),
 }
 
 impl HistoryContext {
+    /// Подпись группы «История»; в DataSync она же — `title` вида `other`.
+    pub const HISTORY_LABEL: &'static str = "История";
+
     /// Подпись над группой треков.
     pub fn label(&self) -> String {
         match self {
@@ -61,6 +66,7 @@ impl HistoryContext {
             Self::Playlist { title, .. } => format!("Плейлист «{title}»"),
             Self::Wave => "Моя волна".to_owned(),
             Self::Liked => "Мне нравится".to_owned(),
+            Self::History => Self::HISTORY_LABEL.to_owned(),
             Self::Other(title) => title.clone(),
         }
     }
@@ -1066,6 +1072,7 @@ mod tests {
         assert_eq!(album.label(), "Альбом «Т»");
         assert_eq!(HistoryContext::Wave.label(), "Моя волна");
         assert_eq!(HistoryContext::Liked.label(), "Мне нравится");
+        assert_eq!(HistoryContext::History.label(), "История");
         let playlist = HistoryContext::Playlist {
             owner: "1".into(),
             kind: "2".into(),

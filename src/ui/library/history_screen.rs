@@ -214,12 +214,13 @@ impl Library {
         index: usize,
     ) -> Option<Effect> {
         let group = self.history_shown.get(day)?.items.get(item)?;
-        let (tracks, context) = (group.tracks.clone(), group.context.clone());
+        let tracks = group.tracks.clone();
         let id = tracks.get(index)?.id.clone();
-        self.play_context = context;
+        self.play_context = HistoryContext::History;
         self.chosen = Some(id);
         self.player.skipped = 0;
-        self.queue = Some(Queue::new(ListKey::Detached, Arc::new(tracks), index));
+        self.queue = Some(Queue::new(ListKey::History, Arc::new(tracks), index));
+        self.remember_source(&ListKey::History);
         self.start(index, 0.0)
     }
 
@@ -231,6 +232,7 @@ impl Library {
                 liked_context()
             }
             ListKey::Wave => HistoryContext::Wave,
+            ListKey::History => HistoryContext::History,
             ListKey::TopTracks(_) => HistoryContext::Other("Топ месяца".to_owned()),
             ListKey::SearchTracks(_) => HistoryContext::Other("Поиск".to_owned()),
             ListKey::Album(serial)
@@ -543,7 +545,7 @@ impl Library {
                 kind: kind.clone(),
             })),
             HistoryContext::Liked => Some(Message::Nav(Section::Liked)),
-            HistoryContext::Wave | HistoryContext::Other(_) => None,
+            HistoryContext::Wave | HistoryContext::History | HistoryContext::Other(_) => None,
         };
         let cover: Element<'a, App> = match (context, first) {
             (HistoryContext::Wave, _) => context_tile(
@@ -556,6 +558,12 @@ impl Library {
                 Icon::HeartFilled,
                 theme::on_accent(),
                 theme::liked_tile(),
+                widgets::RADIUS_S,
+            ),
+            (HistoryContext::History, _) => context_tile(
+                Icon::History,
+                theme::text_secondary(),
+                theme::surface_3().into(),
                 widgets::RADIUS_S,
             ),
             (_, Some(track)) => widgets::cover(
@@ -833,6 +841,12 @@ mod tests {
         // Играть и грузить обложки можно, пока список показан.
         assert!(library.history_covers().is_empty());
         assert!(library.play_history_item(0, 0, 0).is_some());
+        assert_eq!(
+            library.queue.as_ref().map(|queue| queue.key.clone()),
+            Some(ListKey::History)
+        );
+        assert_eq!(library.play_context, HistoryContext::History);
+        assert_eq!(library.wave.source, "История");
         assert!(library.server_recent().is_empty());
     }
 

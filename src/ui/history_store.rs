@@ -96,6 +96,7 @@ enum StoredContext {
     },
     Wave,
     Liked,
+    History,
     Other {
         title: String,
     },
@@ -111,6 +112,7 @@ impl From<&HistoryContext> for StoredContext {
             }
             HistoryContext::Wave => Self::Wave,
             HistoryContext::Liked => Self::Liked,
+            HistoryContext::History => Self::History,
             HistoryContext::Other(title) => Self::Other { title },
         }
     }
@@ -124,6 +126,7 @@ impl From<StoredContext> for HistoryContext {
             StoredContext::Playlist { owner, kind, title } => Self::Playlist { owner, kind, title },
             StoredContext::Wave => Self::Wave,
             StoredContext::Liked => Self::Liked,
+            StoredContext::History => Self::History,
             StoredContext::Other { title } => Self::Other(title),
         }
     }
@@ -405,6 +408,7 @@ mod tests {
             play("4", HistoryContext::Wave, NOW - 30),
             play("5", HistoryContext::Liked, NOW - 20),
             play("6", HistoryContext::Other("Поиск".into()), NOW - 10),
+            play("7", HistoryContext::History, NOW - 5),
         ];
         save(&dir.file(), plays.clone(), NOW).unwrap();
         assert_eq!(load(&dir.file(), NOW), plays);

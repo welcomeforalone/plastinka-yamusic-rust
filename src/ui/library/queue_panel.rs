@@ -283,8 +283,10 @@ impl Library {
         }
         self.chosen = Some(track.id.clone());
         self.player.skipped = 0;
-        let queue = Queue::new(ListKey::Detached, Arc::new(vec![track]), 0);
+        let queue = Queue::new(ListKey::History, Arc::new(vec![track]), 0);
         self.queue = Some(queue);
+        self.play_context = crate::api::HistoryContext::History;
+        self.remember_source(&ListKey::History);
         self.start(0, 0.0)
     }
 

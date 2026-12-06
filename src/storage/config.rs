@@ -286,7 +286,7 @@ pub struct PluginsConfig {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub listen_streak: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
-    pub listen_flame: Option<bool>,
+    pub listen_flame_title: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub listen_menu: Option<bool>,
 }
@@ -655,6 +655,29 @@ close_to_tray = \"нет\"
         assert_eq!(config.auto_update, None);
         assert_eq!(config.close_to_tray, None);
         assert_eq!(config.scale_percent(), 100);
+    }
+
+    #[test]
+    fn old_listen_flame_key_is_ignored_and_dropped_on_save() {
+        // Старый `listen_flame = false` не читается: огонёк в заголовке
+        // включён у всех; при сохранении ключ исчезает.
+        let config: Config = toml::from_str(
+            "[plugins]
+listen_flame = false
+",
+        )
+        .unwrap();
+        let settings = crate::plugins::PluginSettings::from_config(&config.plugins);
+        assert!(settings.listen_flame_title);
+        let text = toml::to_string(&config).unwrap();
+        assert!(!text.contains("listen_flame"), "{text}");
+        let off: Config = toml::from_str(
+            "[plugins]
+listen_flame_title = false
+",
+        )
+        .unwrap();
+        assert!(!crate::plugins::PluginSettings::from_config(&off.plugins).listen_flame_title);
     }
 
     #[test]

@@ -239,6 +239,19 @@ class HistorySyncTest {
         )
     }
 
+    @Test
+    fun historyContextIsWrittenAsOtherAndParsedBack() {
+        val text = encodePlays(listOf(play("1", context = HistoryContext.History)))
+        assertTrue(text, text.contains("""{"k":"other","title":"История"}"""))
+        assertEquals(HistoryContext.History, parsePlays(text, NOW)?.single()?.context)
+        fun parse(c: String) = parsePlays("""[{"t":"1","at":1764870316,"c":$c}]""", NOW)?.single()?.context
+        assertEquals(HistoryContext.History, parse("""{"k":"history"}"""))
+        assertEquals(HistoryContext.History, parse("""{"k":"other","title":"  История "}"""))
+        assertEquals(HistoryContext.Other("Поиск"), parse("""{"k":"other","title":"Поиск"}"""))
+        // Старый Android: незнакомый `k` с `title` даёт Other(title).
+        assertEquals(HistoryContext.Other("Что-то"), parse("""{"k":"unknown","title":"Что-то"}"""))
+    }
+
     private fun remote(
         id: String = OTHER_ID,
         v: Long = 1,

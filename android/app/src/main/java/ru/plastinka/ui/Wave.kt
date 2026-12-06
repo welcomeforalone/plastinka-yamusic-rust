@@ -82,6 +82,7 @@ internal fun queueSourceLabel(queue: QueueHolder.State): String = when (val c = 
     is HistoryContext.Playlist -> "Плейлист «${c.title}»"
     is HistoryContext.Artist -> "Исполнитель ${c.name}"
     HistoryContext.Wave -> "Моя волна"
+    HistoryContext.History -> "История"
     is HistoryContext.Other -> c.title.ifBlank { "Очередь" }
 }
 

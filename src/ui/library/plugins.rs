@@ -1330,11 +1330,11 @@ impl Library {
             if settings.listen_streak {
                 rows = rows.push(sub_row(
                     "Огонёк вместо текста",
-                    "Цвет огонька меняется на 10, 50, 100 днях и на каждой следующей сотне"
+                    "В заголовке окна серия показывается огоньком с числом вместо текста «Дней подряд». Цвет меняется на 10, 50, 100 днях и на каждой следующей сотне; нажатие открывает «Статистику»"
                         .to_owned(),
                     switch(
-                        settings.listen_flame,
-                        change(settings, |s, on| s.listen_flame = on),
+                        settings.listen_flame_title,
+                        change(settings, |s, on| s.listen_flame_title = on),
                     ),
                 ));
             }

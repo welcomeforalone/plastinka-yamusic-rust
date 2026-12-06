@@ -11,6 +11,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import ru.plastinka.data.HISTORY_CONTEXT_TITLE
 import ru.plastinka.data.HistoryContext
 import ru.plastinka.data.LocalPlay
 import ru.plastinka.data.Track
@@ -86,6 +87,8 @@ fun encodePlays(plays: List<SyncedPlay>): String = buildString {
 private fun encodeContext(context: HistoryContext): String = when (context) {
     HistoryContext.Liked -> "{\"k\":\"liked\"}"
     HistoryContext.Wave -> "{\"k\":\"wave\"}"
+    // Как `other` с названием: старые ПК и Android покажут «История»; новые разберут обратно.
+    HistoryContext.History -> "{\"k\":\"other\",\"title\":${jsonQuote(HISTORY_CONTEXT_TITLE)}}"
     is HistoryContext.Playlist ->
         "{\"k\":\"playlist\",\"owner\":${jsonQuote(context.uid)},\"kind\":${jsonQuote(context.kind)}," +
             "\"title\":${jsonQuote(context.title)}}"
@@ -151,6 +154,8 @@ private fun parseContext(element: JsonElement?): HistoryContext {
     return when (obj["k"].str()) {
         "liked" -> HistoryContext.Liked
         "wave" -> HistoryContext.Wave
+        "history" -> HistoryContext.History
+        "other" -> if (other.title == HISTORY_CONTEXT_TITLE) HistoryContext.History else other
         "playlist" -> {
             val owner = id("owner")
             val kind = id("kind")

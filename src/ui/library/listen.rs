@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use iced::time::Instant;
-use iced::widget::{Space, column, container, row, scrollable};
+use iced::widget::{Space, button, column, container, row, scrollable};
 use iced::{Alignment, Border, Color, Element, Length, Padding, Task};
 
 use super::{Effect, Library, Message, PAGE_SIDE, PAGE_TOP};
@@ -49,6 +49,8 @@ const CARD_MIN: f32 = 200.0;
 const CARD_GAP: f32 = 12.0;
 /// Размер огонька в заголовке.
 const FLAME_SIZE: f32 = 14.0;
+/// Высота таблетки серии в заголовке окна.
+const PILL_HEIGHT: f32 = 24.0;
 /// Отступ таймера от краёв окна: не заезжает на название и кнопки окна, а
 /// центр остаётся центром окна.
 const SIDE_GAP: f32 = 170.0;
@@ -541,9 +543,12 @@ impl Listen {
                 text
             }
         });
-        // Нулевая серия (окно открыто свёрнутым): показывать нечего.
+        // Ноль при свёрнутом окне — «ещё не посчитано» (отметка дня идёт
+        // только при развёрнутом окне), показывать нечего. Ноль при
+        // развёрнутом окне — настоящая нулевая серия: серый огонёк.
         let shown = self.shown_streak().0;
-        let streak = (settings.listen_streak && shown > 0).then_some(shown);
+        let counted = shown > 0 || !self.minimized;
+        let streak = (settings.listen_streak && counted).then_some(shown);
         (time.is_some() || streak.is_some()).then_some(Title { time, streak })
     }
 }
@@ -825,15 +830,10 @@ fn title_view<'a>(title: &Title, settings: &PluginSettings) -> Element<'a, App> 
         items = items.push(theme::line("|", Style::Caption, theme::text_tertiary()));
     }
     if let Some(count) = title.streak {
-        if settings.listen_flame {
-            items = items.push(
-                row![
-                    icon(Icon::Flame, FLAME_SIZE, flame_color(count)),
-                    caption(count.to_string()),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            );
+        if settings.listen_flame_title {
+            // Нажимаема только таблетка: остальной заголовок (таймер, «|»,
+            // пустое место) мышь не ловит, и окно тянется за него.
+            items = items.push(streak_pill(count));
         } else {
             items = items.push(caption(streak_text(count, settings.listen_label)));
         }
@@ -845,6 +845,34 @@ fn title_view<'a>(title: &Title, settings: &PluginSettings) -> Element<'a, App> 
         .center_x(Length::Fill)
         .center_y(gate::TITLE_BAR_HEIGHT)
         .into()
+}
+
+/// Таблетка серии в заголовке: огонёк цвета серии и число; нажатие открывает
+/// «Статистику». Курсор-рука у кнопки iced по умолчанию.
+fn streak_pill<'a>(count: u64) -> Element<'a, App> {
+    button(
+        row![
+            icon(Icon::Flame, FLAME_SIZE, flame_color(count)),
+            theme::line(count.to_string(), Style::Caption, theme::text_secondary()),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
+    )
+    .height(PILL_HEIGHT)
+    .padding(Padding::default().left(10).right(12))
+    .style(|_, status| button::Style {
+        background: Some(
+            match status {
+                button::Status::Hovered | button::Status::Pressed => theme::surface_4(),
+                _ => theme::surface_3(),
+            }
+            .into(),
+        ),
+        border: Border::default().rounded(widgets::ROUND),
+        ..button::Style::default()
+    })
+    .on_press(App::Library(Message::Nav(super::Section::Stats)))
+    .into()
 }
 
 /// Сколько карточек влезает в ширину `inner` (не меньше одной).
@@ -1087,18 +1115,13 @@ impl Library {
             stat_card("Текущая сессия", format_long(data.session), None),
             stat_card("Прошлая сессия", format_long(data.previous), None),
         ];
-        let flames = self.plugins.listen_flame;
         let streaks = vec![
             stat_card(
                 "Серия дней подряд",
                 days_text(data.streak),
-                flames.then(|| flame_color(data.streak)),
+                Some(flame_color(data.streak)),
             ),
-            stat_card(
-                "Рекорд",
-                days_text(data.best),
-                flames.then(|| flame_color(data.best)),
-            ),
+            stat_card("Рекорд", days_text(data.best), Some(flame_color(data.best))),
         ];
         let rows = week_rows(&data.week, data.today_index);
         let week = container(
@@ -1300,6 +1323,32 @@ mod tests {
         listen.dirty = true;
         assert!(!listen.take_due(at(base, 40_000)));
         assert!(listen.take_due(at(base, 61_000)));
+    }
+
+    #[test]
+    fn zero_streak_is_not_counted_while_minimized() {
+        let base = Instant::now();
+        let mut listen = on();
+        let settings = settings();
+        // Свёрнуто: серия ещё не посчитана — в заголовке её нет.
+        listen.minimized = true;
+        assert_eq!(
+            listen.title(&settings, base, DAY).map(|t| t.streak),
+            Some(None)
+        );
+        // Развёрнуто: нулевая серия — серый огонёк с нулём.
+        listen.minimized = false;
+        assert_eq!(
+            listen.title(&settings, base, DAY).map(|t| t.streak),
+            Some(Some(0))
+        );
+        // Серия N > 0 видна и при свёрнутом окне.
+        listen.stats.streak.visit(DAY);
+        listen.minimized = true;
+        assert_eq!(
+            listen.title(&settings, base, DAY).map(|t| t.streak),
+            Some(Some(1))
+        );
     }
 
     #[test]

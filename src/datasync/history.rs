@@ -95,6 +95,11 @@ fn context_text(context: &HistoryContext) -> String {
     match context {
         HistoryContext::Liked => r#"{"k":"liked"}"#.to_owned(),
         HistoryContext::Wave => r#"{"k":"wave"}"#.to_owned(),
+        // Как `other` с подписью: старые версии ПК и Android так и читают.
+        HistoryContext::History => format!(
+            r#"{{"k":"other","title":{}}}"#,
+            js(HistoryContext::HISTORY_LABEL)
+        ),
         HistoryContext::Playlist { owner, kind, title } => format!(
             r#"{{"k":"playlist","owner":{},"kind":{},"title":{}}}"#,
             js(owner),
@@ -184,6 +189,7 @@ fn parse_context(value: Option<&Value>) -> HistoryContext {
     match kind {
         "liked" => HistoryContext::Liked,
         "wave" => HistoryContext::Wave,
+        "history" => HistoryContext::History,
         "playlist" => {
             let (owner, kind) = (label(object, "owner"), label(object, "kind"));
             if owner.is_empty() || kind.is_empty() {
@@ -215,7 +221,13 @@ fn parse_context(value: Option<&Value>) -> HistoryContext {
                 name: label(object, "name"),
             }
         }
-        "other" => title_or_fallback(label(object, "title")),
+        "other" => {
+            let title = label(object, "title");
+            if title == HistoryContext::HISTORY_LABEL {
+                return HistoryContext::History;
+            }
+            title_or_fallback(title)
+        }
         _ => fallback(),
     }
 }
@@ -787,6 +799,7 @@ pub mod check {
         match context {
             HistoryContext::Liked => "liked",
             HistoryContext::Wave => "wave",
+            HistoryContext::History => "history",
             HistoryContext::Playlist { .. } => "playlist",
             HistoryContext::Album { .. } => "album",
             HistoryContext::Artist { .. } => "artist",
@@ -1166,6 +1179,10 @@ mod tests {
         let kinds = [
             (HistoryContext::Wave, r#"{"k":"wave"}"#),
             (
+                HistoryContext::History,
+                r#"{"k":"other","title":"История"}"#,
+            ),
+            (
                 HistoryContext::Album {
                     id: "5".into(),
                     title: "А".into(),
@@ -1186,6 +1203,8 @@ mod tests {
         ];
         for (context, text) in kinds {
             assert_eq!(context_text(&context), text);
+            let value: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(parse_context(Some(&value)), context, "{text}");
         }
     }
 
@@ -1334,6 +1353,26 @@ mod tests {
         assert_eq!(contexts[0], &HistoryContext::Other("Прослушивания".into()));
         assert_eq!(contexts[1], &HistoryContext::Other("Прослушивания".into()));
         assert_eq!(contexts[2], &HistoryContext::Other("без владельца".into()));
+    }
+
+    #[test]
+    fn history_kind_parses_and_unknown_kind_gives_fallback() {
+        let value: Value = serde_json::from_str(r#"{"k":"history"}"#).unwrap();
+        assert_eq!(parse_context(Some(&value)), HistoryContext::History);
+        let value: Value = serde_json::from_str(r#"{"k":"other","title":"История"}"#).unwrap();
+        assert_eq!(parse_context(Some(&value)), HistoryContext::History);
+        let value: Value = serde_json::from_str(r#"{"k":"other","title":"Поиск"}"#).unwrap();
+        assert_eq!(
+            parse_context(Some(&value)),
+            HistoryContext::Other("Поиск".into())
+        );
+        // Незнакомый `k` даже с `title` даёт подпись по умолчанию: так
+        // разбирала и версия до `history`.
+        let value: Value = serde_json::from_str(r#"{"k":"будущий","title":"Вид"}"#).unwrap();
+        assert_eq!(
+            parse_context(Some(&value)),
+            HistoryContext::Other("Прослушивания".into())
+        );
     }
 
     #[test]

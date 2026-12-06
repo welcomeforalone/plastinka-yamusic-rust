@@ -1216,6 +1216,8 @@ impl Library {
             Message::HistorySync(msg) => return (self.hsync_msg(msg, http), None),
             Message::Nav(section) => {
                 self.close_wave_menu();
+                // Таблетка серии лежит и в заголовке полноэкранного плеера.
+                self.close_fullscreen();
                 let nav = self.nav(section, http);
                 // Открыли «Статистику»: чужие данные старше 5 минут обновляем.
                 if section == Section::Stats {
