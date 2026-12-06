@@ -1,5 +1,6 @@
 package ru.plastinka.sync
 
+import kotlin.math.abs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,6 +39,9 @@ interface SyncPlayerPort {
     fun updateNext(track: Track, next: Track?)
     fun setPlayWhenReady(play: Boolean)
     fun seekTo(positionMs: Long)
+
+    /** Скорость воспроизведения (подстройка ведомого; высота тона не меняется). 1,0 — обычная. */
+    fun setSpeed(speed: Float)
 
     /** Ведомый больше не слушает (связь закрыта): убрать из очереди показ чужого `next`. */
     fun dropRemoteQueue(track: Track?)
@@ -86,11 +90,13 @@ class SyncPlayback(
     private val peerNameOf: (PeerInfo) -> String = { it.name },
     /** Куда публиковать состояние для экранов (в приложении — общий [SyncPlayBridge.ui]). */
     private val _ui: MutableStateFlow<SyncPlayUi> = MutableStateFlow(SyncPlayUi()),
+    /** Таймер: через `delayMs` вызвать `block` (главный поток); возвращает отмену. */
+    private val schedule: (Long, () -> Unit) -> (() -> Unit) = { _, _ -> {} },
 ) {
     val ui: StateFlow<SyncPlayUi> = _ui.asStateFlow()
 
     private val counter = RevCounter(selfId)
-    private val adjuster = SlaveAdjuster()
+    private val follower = FollowerSync()
 
     private var peer: PeerInfo? = null
     private var role: Role? = null
@@ -111,8 +117,20 @@ class SyncPlayback(
     private var applying = false
     private var takeover = false
 
-    /** Ждём первый `tick` после нового трека или перемотки ведущего: он исправляет расхождение сразу. */
-    private var awaitFirstTick = false
+    // ---- Фазы ведомого (§5.2). Playing у плеера в «готовимся» и «ждём» — false, а по смыслу играем. ----
+
+    private enum class Phase { None, Stand, Prepare, Wait, Play }
+
+    private var phase = Phase.None
+    private var prepKind = FollowerSync.Kind.Start
+    private var prepAt = 0L
+    private var attempt = 0
+    private var waitSince = 0L
+    private var plannedAt = 0L
+    private var cancelTimer: (() -> Unit)? = null
+    private var speed = 1f
+    private var lastTick: SyncMessage.Tick? = null
+    private var lastTickAt = 0L
 
     /** Ведущий до обрыва связи (§4.4, восстановление): id, собеседник и время обрыва. */
     private var rememberedOwner: String? = null
@@ -163,8 +181,7 @@ class SyncPlayback(
         owner = null
         applied = null
         lastShared = null
-        awaitFirstTick = false
-        adjuster.reset()
+        resetFollower()
         // Восстановление (без `join`, тот же собеседник, не позже 10 минут): ведущий прежний.
         restoredOwner = if (!e.join && rememberedPeer == e.peer.id && clock() - rememberedAt <= RESTORE_WINDOW_MS) {
             rememberedOwner
@@ -194,10 +211,11 @@ class SyncPlayback(
         lastShared = null
         myInitial = null
         takeover = false
-        adjuster.reset()
+        // Ведомый, ждавший включения, доигрывает как свой: включаем сразу.
+        resetFollower(playNow = wasSlave)
         port.toast(e.text)
         if (wasSlave) port.dropRemoteQueue(port.snapshot().track)
-        baseline = baselineOf(port.snapshot())
+        baseline = baselineOf(snap())
         publish()
     }
 
@@ -215,7 +233,7 @@ class SyncPlayback(
     // ---- Начальный обмен (§4.4) ----
 
     private fun sendInitial() {
-        val snap = port.snapshot()
+        val snap = snap()
         val st = SyncState(
             rev = counter.current,
             by = selfId,
@@ -247,6 +265,7 @@ class SyncPlayback(
         try {
             when (SyncLogic.chooseInitial(local, remote, myRole)) {
                 InitialChoice.Local -> {
+                    resetFollower()
                     owner = selfId
                     applied = Rev(local.rev, local.by)
                     lastShared = local
@@ -258,12 +277,13 @@ class SyncPlayback(
                     applyAsSlave(remote)
                 }
                 InitialChoice.None -> {
+                    resetFollower()
                     owner = null
                     applied = null
                 }
             }
             initialDone = true
-            baseline = baselineOf(port.snapshot())
+            baseline = baselineOf(snap())
         } finally {
             applying = false
         }
@@ -287,7 +307,7 @@ class SyncPlayback(
         applying = true
         try {
             if (st.owner == selfId) applyAsMaster(st) else applyAsSlave(st)
-            baseline = baselineOf(port.snapshot())
+            baseline = baselineOf(snap())
         } finally {
             applying = false
         }
@@ -297,6 +317,7 @@ class SyncPlayback(
     /** Состояние ведомого (пауза, перемотка) у ведущего: применить, если расхождение больше порога. */
     private fun applyAsMaster(st: SyncState) {
         owner = selfId
+        resetFollower()
         val snap = port.snapshot()
         if (st.track?.id != snap.track?.id) return
         if (snap.playing != st.playing) port.setPlayWhenReady(st.playing)
@@ -307,24 +328,196 @@ class SyncPlayback(
     private fun applyAsSlave(st: SyncState) {
         owner = st.owner
         val track = st.track
-        val snap = port.snapshot()
+        val real = port.snapshot()
         if (track == null) {
-            if (snap.playing) port.setPlayWhenReady(false)
+            resetFollower()
+            if (real.playing) port.setPlayWhenReady(false)
             return
         }
         val target = targetPosition(st, withDelay = true)
-        if (snap.track?.id != track.id) {
-            port.startRemote(track, st.next, target, st.playing)
-            adjuster.noteOwnStartOrSeek(clock())
-            awaitFirstTick = st.playing
+        if (real.track?.id != track.id) {
+            if (st.playing) {
+                // Готовимся на паузе с запасом: пока грузится поток, ведущий уходит вперёд.
+                port.startRemote(track, st.next, target + follower.leadMs(FollowerSync.Kind.Start), false)
+                enterPrepare(FollowerSync.Kind.Start)
+            } else {
+                standBy()
+                port.startRemote(track, st.next, target, false)
+            }
             return
         }
-        if (snap.next?.id != st.next?.id) port.updateNext(track, st.next)
-        if (snap.playing != st.playing) port.setPlayWhenReady(st.playing)
-        if (SyncLogic.needsSeek(snap.positionMs, target)) {
-            remoteSeek(target)
-            adjuster.noteOwnStartOrSeek(clock())
-            awaitFirstTick = st.playing
+        if (real.next?.id != st.next?.id) port.updateNext(track, st.next)
+        if (!st.playing) {
+            standBy()
+            if (real.playing) port.setPlayWhenReady(false)
+            if (SyncLogic.needsSeek(real.positionMs, target)) remoteSeek(target)
+            return
+        }
+        val own = real.positionMs
+        when (phase) {
+            Phase.Prepare -> realign(target)
+            Phase.Wait -> {
+                val wait = own - target
+                if (wait < 0 || wait > FollowerSync.START_LEAD_MAX_MS) realign(target) else planWait(wait)
+            }
+            Phase.Play -> {
+                val drift = own - target
+                if (!real.playing || abs(drift) > FollowerSync.HARD_SEEK_MS) {
+                    realign(target)
+                } else {
+                    setSpeed(follower.speedNow(drift))
+                }
+            }
+            else -> {
+                val drift = own - target
+                if (real.playing && abs(drift) <= FollowerSync.HARD_SEEK_MS) {
+                    // Связь восстановилась, а тот же трек уже играет: без паузы, догоняем скоростью.
+                    phase = Phase.Play
+                    follower.noteAligned(clock())
+                    setSpeed(follower.speedNow(drift))
+                } else {
+                    realign(target)
+                }
+            }
+        }
+    }
+
+    // ---- Фазы ведомого ----
+
+    private fun waiting() = phase == Phase.Prepare || phase == Phase.Wait
+
+    /** Снимок плеера; в «готовимся» и «ждём» ведомый по смыслу играет. */
+    private fun snap(): PlayerSnap {
+        val s = port.snapshot()
+        return if (waiting()) s.copy(playing = true) else s
+    }
+
+    private fun cancelWait() {
+        cancelTimer?.invoke()
+        cancelTimer = null
+    }
+
+    private fun setSpeed(value: Float) {
+        if (value == speed) return
+        speed = value
+        port.setSpeed(value)
+    }
+
+    /** Ведомый больше не ведомый (или связи нет): таймер отменён, скорость 1,0. */
+    private fun resetFollower(playNow: Boolean = false) {
+        val wasWaiting = waiting()
+        cancelWait()
+        phase = Phase.None
+        follower.reset()
+        lastTick = null
+        setSpeed(1f)
+        if (wasWaiting && playNow) quiet { port.setPlayWhenReady(true) }
+    }
+
+    /** Освободить ресурсы при остановке службы воспроизведения. */
+    fun release() = resetFollower()
+
+    private fun standBy() {
+        cancelWait()
+        phase = Phase.Stand
+        follower.noteAligned(clock())
+        setSpeed(1f)
+    }
+
+    private fun enterPrepare(kind: FollowerSync.Kind) {
+        cancelWait()
+        phase = Phase.Prepare
+        prepKind = kind
+        prepAt = clock()
+        attempt = 0
+        follower.noteAligned(prepAt)
+        setSpeed(1f)
+    }
+
+    /** Выровнять: пауза, перемотка на `цель + запас`, готовимся заново. */
+    private fun realign(target: Long) {
+        cancelWait()
+        if (port.snapshot().playing) port.setPlayWhenReady(false)
+        remoteSeek(target + follower.leadMs(FollowerSync.Kind.Seek))
+        enterPrepare(FollowerSync.Kind.Seek)
+    }
+
+    private fun startPlaying() {
+        cancelWait()
+        phase = Phase.Play
+        follower.noteAligned(clock())
+        quiet { port.setPlayWhenReady(true) }
+    }
+
+    /** Включить звук через [waitMs] (0 и меньше — сразу). */
+    private fun planWait(waitMs: Long) {
+        cancelWait()
+        if (waitMs <= 0) {
+            startPlaying()
+            return
+        }
+        plannedAt = clock() + waitMs
+        cancelTimer = schedule(waitMs) {
+            cancelTimer = null
+            if (phase == Phase.Wait) startPlaying()
+        }
+    }
+
+    private fun tickTarget(t: SyncMessage.Tick): Long =
+        SyncLogic.positionNow(t.positionMs, t.at, true, 0L, clock(), delayMs())
+
+    /** Цель сейчас: по свежему `tick` без буферизации, иначе по последнему `state`. */
+    private fun currentTarget(): Long {
+        val t = lastTick
+        if (t != null && t.rev == applied?.rev && !t.buffering) return tickTarget(t)
+        val st = lastShared ?: return 0L
+        return targetPosition(st, withDelay = true)
+    }
+
+    /** Ведущий сам буферизуется: его позиция стоит, время включения не назначаем. */
+    private fun masterBuffering(): Boolean {
+        val t = lastTick ?: return false
+        return t.rev == applied?.rev && t.buffering && clock() - lastTickAt < NO_TICK_MS
+    }
+
+    /** Плеер дошёл до `STATE_READY` в фазе «готовимся». */
+    private fun followerReady() {
+        if (phase != Phase.Prepare) return
+        val now = clock()
+        follower.noteLead(prepKind, now - prepAt)
+        if (masterBuffering()) {
+            phase = Phase.Wait
+            waitSince = now
+            return
+        }
+        val wait = port.snapshot().positionMs - currentTarget()
+        when (val action = follower.decideReady(prepKind, wait, attempt)) {
+            is ReadyAction.PlayAfter -> {
+                phase = Phase.Wait
+                waitSince = now
+                planWait(action.waitMs)
+            }
+            ReadyAction.Retry -> {
+                attempt++
+                prepAt = now
+                quiet { remoteSeek(currentTarget() + follower.leadMs(prepKind)) }
+            }
+            ReadyAction.PlayNow -> startPlaying()
+        }
+    }
+
+    /** `tick` в фазе «ждём»: пересчитать время включения. */
+    private fun replanFromTick(t: SyncMessage.Tick) {
+        if (t.buffering) {
+            // Ведущий буферизуется: время включения снимаем, ждём `tick` без буферизации.
+            cancelWait()
+            return
+        }
+        val wait = port.snapshot().positionMs - tickTarget(t)
+        if (wait <= 0) {
+            startPlaying()
+        } else if (cancelTimer == null || abs(clock() + wait - plannedAt) > REPLAN_TOLERANCE_MS) {
+            planWait(wait)
         }
     }
 
@@ -344,22 +537,24 @@ class SyncPlayback(
         if (!isSlave) return
         val rev = applied?.rev ?: return
         if (t.rev != rev) return
-        val snap = port.snapshot()
-        // Первый tick без буферизации у ведущего после нового трека или перемотки (§5.2).
-        val first = awaitFirstTick && !t.buffering
-        if (first) awaitFirstTick = false
-        val target = adjuster.onTick(
-            t, rev, 0L, clock(), snap.positionMs, snap.buffering, delayMs(),
-            immediate = first && !snap.buffering,
-        )
-        if (target != null) {
-            applying = true
-            try {
-                remoteSeek(target)
-                baseline = baselineOf(port.snapshot())
-            } finally {
-                applying = false
+        // Ведомый мог сам перейти на следующий трек: старые `tick` ведущего к нему не относятся.
+        if (port.snapshot().track?.id != lastShared?.track?.id) return
+        val now = clock()
+        lastTick = t
+        lastTickAt = now
+        when (phase) {
+            Phase.Wait -> replanFromTick(t)
+            Phase.Play -> {
+                val own = port.snapshot()
+                if (!own.playing) return
+                val drift = own.positionMs - tickTarget(t)
+                when (val d = follower.onTick(drift, now, t.buffering || own.buffering)) {
+                    TickDecision.Keep -> Unit
+                    is TickDecision.Speed -> setSpeed(d.value)
+                    TickDecision.Align -> quiet { realign(tickTarget(t)) }
+                }
             }
+            else -> Unit
         }
     }
 
@@ -367,19 +562,56 @@ class SyncPlayback(
 
     /** Перемотка на плеере (причина SEEK): пользователь или мы сами? Свои чужие перемотки отсеиваются по счётчику. */
     fun onSeek() {
+        var own = false
         if (pendingRemoteSeeks > 0 && clock() - pendingSince < PENDING_SEEK_MS) {
             pendingRemoteSeeks--
         } else {
             pendingRemoteSeeks = 0
             ownSeeks++
+            own = true
         }
         onPlayerChanged()
+        if (own && isSlave) {
+            // Пользователь перемотал: ожидание отменяем (играем с его позиции), подстройка начинается заново.
+            if (waiting()) startPlaying() else follower.noteAligned(clock())
+        }
+    }
+
+    /**
+     * Play пользователя (экран, шторка, медиакнопки): в «готовимся» и «ждём» включить сразу.
+     * `true` — обработано, плееру команду не передавать.
+     */
+    fun onUserPlay(): Boolean {
+        if (!isSlave || !waiting()) return false
+        startPlaying()
+        return true
+    }
+
+    /**
+     * Пауза пользователя в «готовимся» и «ждём»: ожидание отменяется, уходит `state` с паузой на
+     * позиции ведущего сейчас. `true` — обработано.
+     */
+    fun onUserPause(): Boolean {
+        if (!isSlave || !waiting()) return false
+        val position = currentTarget()
+        cancelWait()
+        phase = Phase.Stand
+        setSpeed(1f)
+        // Позиция паузы — та, что слышал бы ведомый; перемотка не должна считаться своей.
+        applying = true
+        try {
+            remoteSeek(position)
+        } finally {
+            applying = false
+        }
+        onPlayerChanged()
+        return true
     }
 
     /** Плеер или очередь изменились. Сравнивает снимок с базой и при своём изменении шлёт `state`. */
     fun onPlayerChanged() {
         if (applying) return
-        val snap = port.snapshot()
+        val snap = snap()
         if (!linked || !initialDone) {
             baseline = baselineOf(snap)
             return
@@ -393,6 +625,14 @@ class SyncPlayback(
         if (cur == base && !force) return
         if (isSlave) {
             // Свой трек у ведомого не отслеживаем (иначе ошибка или конец трека сошли бы за выбор).
+            // Пользователь поставил паузу или продолжил: фаза следует за плеером.
+            if (snap.playing && (phase == Phase.Stand || phase == Phase.None)) {
+                phase = Phase.Play
+                follower.noteAligned(clock())
+            } else if (!snap.playing && phase == Phase.Play) {
+                phase = Phase.Stand
+                setSpeed(1f)
+            }
             if (cur.playing != base.playing || cur.seeks != base.seeks) sendState(snap)
             return
         }
@@ -405,12 +645,26 @@ class SyncPlayback(
     /** Звук пошёл после запуска или перемотки (STATE_READY): ведущий сразу шлёт `tick`. */
     fun onReady() {
         if (isMasterPlaying()) sendTick(port.snapshot())
+        if (isSlave) followerReady()
     }
 
     /** Раз в секунду: ведущий шлёт `tick`, пока играет. */
     fun onSecond() {
         if (pendingRemoteSeeks > 0 && clock() - pendingSince >= PENDING_SEEK_MS) pendingRemoteSeeks = 0
         if (isMasterPlaying()) sendTick(port.snapshot())
+        if (isSlave) followerSecond()
+    }
+
+    // Ведомый раз в секунду: страховки фаз «готовимся» и «ждём».
+    private fun followerSecond() {
+        val now = clock()
+        if (phase == Phase.Prepare && now - prepAt >= PREPARE_TIMEOUT_MS) {
+            // Плеер так и не дошёл до готовности: играем как есть, подстройка догонит.
+            startPlaying()
+        } else if (phase == Phase.Wait && cancelTimer == null && now - maxOf(waitSince, lastTickAt) >= NO_TICK_MS) {
+            // Ведущий не шлёт `tick` 3 с: считаем по `state`.
+            planWait(port.snapshot().positionMs - currentTarget())
+        }
     }
 
     private fun isMasterPlaying(): Boolean =
@@ -449,6 +703,7 @@ class SyncPlayback(
     /** Ведомый выбрал свой трек или список, запустил волну: устройство становится ведущим. */
     fun becomeMaster() {
         if (!linked || !initialDone) return
+        resetFollower()
         owner = selfId
         takeover = true
         publish()
@@ -467,13 +722,20 @@ class SyncPlayback(
 
     /** Выполнить действие без отправки состояния (ошибка трека у ведомого и подобное). */
     fun quiet(block: () -> Unit) {
+        val outer = applying
         applying = true
         try {
             block()
-            baseline = baselineOf(port.snapshot())
+            baseline = baselineOf(snap())
         } finally {
-            applying = false
+            applying = outer
         }
+    }
+
+    /** Трек не включился у ведомого: ожидание отменено, пауза без отправки состояния. */
+    fun quietStop(block: () -> Unit) {
+        if (isSlave) standBy()
+        quiet(block)
     }
 
     private fun publish() {
@@ -497,6 +759,15 @@ class SyncPlayback(
 
     companion object {
         private const val PENDING_SEEK_MS = 1_500L
+
+        /** Нет `tick` столько — считаем цель по `state`. */
+        private const val NO_TICK_MS = 3_000L
+
+        /** Время включения пересчитываем, если сдвиг больше. */
+        private const val REPLAN_TOLERANCE_MS = 30L
+
+        /** Плеер не дошёл до готовности за это время — играем как есть. */
+        private const val PREPARE_TIMEOUT_MS = 10_000L
 
         /** Сколько после обрыва помним ведущего (§5.3). */
         private const val RESTORE_WINDOW_MS = 600_000L

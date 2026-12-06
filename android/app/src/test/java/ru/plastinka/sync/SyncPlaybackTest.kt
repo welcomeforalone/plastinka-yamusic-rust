@@ -20,6 +20,7 @@ class FakePort : SyncPlayerPort {
     val calls = mutableListOf<String>()
     val toasts = mutableListOf<String>()
     val likes = mutableListOf<Pair<String, Boolean>>()
+    val speeds = mutableListOf<Float>()
     var core: SyncPlayback? = null
     private val callbacks = mutableListOf<String>()
 
@@ -51,9 +52,13 @@ class FakePort : SyncPlayerPort {
         callbacks += "seek"
     }
 
+    override fun setSpeed(speed: Float) {
+        speeds += speed
+    }
+
     override fun dropRemoteQueue(track: Track?) {
+        // Следующий трек остаётся: ведомый доигрывает текущий и его.
         calls += "drop"
-        next = null
     }
 
     override fun perform(action: String) {
@@ -84,7 +89,7 @@ class SyncPlaybackTest {
     private inner class Dev(val id: String, val delay: Long = 0) {
         val port = FakePort()
         val outbox = mutableListOf<SyncMessage>()
-        val core = SyncPlayback(id, port, { outbox += it; true }, { now }, { delay })
+        val core = SyncPlayback(id, port, { outbox += it; true }, { now }, { delay }, schedule = ::schedule)
 
         init {
             port.core = core
@@ -92,6 +97,40 @@ class SyncPlaybackTest {
 
         fun sent(): List<SyncState> = outbox.filterIsInstance<SyncMessage.State>().map { it.state }
     }
+
+    // Таймер с ручным временем: общий для всех устройств теста.
+    private class Timer(val at: Long, val block: () -> Unit) {
+        var cancelled = false
+    }
+
+    private val timers = mutableListOf<Timer>()
+
+    private fun schedule(delay: Long, block: () -> Unit): () -> Unit {
+        val t = Timer(now + delay, block)
+        timers += t
+        return { t.cancelled = true }
+    }
+
+    private fun advance(ms: Long) {
+        val end = now + ms
+        while (true) {
+            val t = timers.filter { !it.cancelled && it.at <= end }.minByOrNull { it.at } ?: break
+            timers.remove(t)
+            now = maxOf(now, t.at)
+            t.block()
+        }
+        now = end
+    }
+
+    /** Ведомый дошёл до готовности и включился по таймеру. */
+    private fun settle(d: Dev) {
+        d.core.onReady()
+        val last = timers.filter { !it.cancelled }.maxOfOrNull { it.at }
+        if (last != null) advance(maxOf(0L, last - now))
+        d.port.flush()
+    }
+
+    private fun pendingTimers() = timers.count { !it.cancelled }
 
     private fun peerInfo(id: String) = PeerInfo(id, "Устройство ${id.first()}", "android")
 
@@ -133,6 +172,10 @@ class SyncPlaybackTest {
         assertFalse(a.core.isSlave)
         assertTrue(b.core.isSlave)
         assertEquals("t1", b.port.track?.id)
+        // Трек готовится на паузе с запасом 1,5 с: 5000 + 1500.
+        assertFalse(b.port.playing)
+        assertTrue(b.port.calls.contains("start:t1@6500:false"), b.port.calls.toString())
+        settle(b)
         assertTrue(b.port.playing)
         assertEquals(PlayRole.Master, a.core.ui.value.role)
         assertEquals(PlayRole.Slave, b.core.ui.value.role)
@@ -186,6 +229,7 @@ class SyncPlaybackTest {
         val b = Dev(idB)
         playing(a)
         link(a, b)
+        settle(b)
         a.outbox.clear()
         b.port.playing = false
         b.core.onPlayerChanged()
@@ -208,6 +252,7 @@ class SyncPlaybackTest {
         val b = Dev(idB)
         playing(a, pos = 5_000)
         link(a, b)
+        settle(b)
         a.port.calls.clear()
         // Ведомый перемотал на 30 с: ведущий следует.
         b.port.pos = 30_000
@@ -240,7 +285,7 @@ class SyncPlaybackTest {
         assertEquals("t2", b.port.track?.id)
         assertEquals("t3", b.port.next?.id)
         // Запуск с позиции «сейчас»: 0 + 500 мс прошло с отправки.
-        assertTrue(b.port.calls.last { it.startsWith("start") }.startsWith("start:t2@500"), b.port.calls.toString())
+        assertTrue(b.port.calls.last { it.startsWith("start") }.startsWith("start:t2@2000:false"), b.port.calls.toString())
         b.port.flush()
         assertTrue(b.outbox.isEmpty())
     }
@@ -334,6 +379,7 @@ class SyncPlaybackTest {
         val b = Dev(idB)
         playing(a, "t1")
         link(a, b)
+        settle(b)
         b.core.becomeMaster()
         b.core.onPlayerChanged()
         pump(a, b)
@@ -345,28 +391,258 @@ class SyncPlaybackTest {
         assertFalse(a.port.playing)
     }
 
-    @Test
-    fun tickAdjustsSlaveAfterTwoDrifts() {
-        val a = Dev(idA)
-        val b = Dev(idB)
-        playing(a, pos = 10_000)
-        link(a, b)
-        b.port.calls.clear()
-        // Ведомый отстаёт на секунду; ведущий шлёт tick раз в секунду.
-        val drift = 1_000L
+    /** Три `tick` по секунде: ведущий на `master`, ведомый впереди на [drift]. */
+    private fun driftTicks(a: Dev, b: Dev, drift: Long) {
         repeat(3) {
             now += 1_000
             a.port.pos += 1_000
-            b.port.pos += 1_000 - (if (it == 0) drift else 0)
+            b.port.pos = a.port.pos + drift
             a.core.onSecond()
             pump(a, b)
             b.port.flush()
         }
-        // Первое расхождение: пауза после запуска 1,5 с; второе и далее — перемотка на позицию ведущего.
-        val seeks = b.port.calls.filter { it.startsWith("seek") }
-        assertTrue(seeks.isNotEmpty(), b.port.calls.toString())
+    }
+
+    @Test
+    fun tickDriftChangesSpeedWithoutSeek() {
+        val a = Dev(idA)
+        val b = Dev(idB)
+        playing(a, pos = 10_000)
+        link(a, b)
+        settle(b)
+        now += 2_000
+        a.port.pos += 2_000
+        b.port.calls.clear()
+        driftTicks(a, b, 300)
+        assertTrue(b.port.calls.none { it.startsWith("seek") }, b.port.calls.toString())
+        assertEquals(0.985f, b.port.speeds.last(), 0.0001f)
+        // Позади на 300: быстрее.
+        driftTicks(a, b, -300)
+        driftTicks(a, b, -300)
+        assertTrue(b.port.speeds.last() > 1f, b.port.speeds.toString())
+        assertTrue(b.outbox.isEmpty(), "подстройка не должна сходить за действие пользователя")
+    }
+
+    @Test
+    fun hardDriftAlignsOnPauseWithLead() {
+        val a = Dev(idA)
+        val b = Dev(idB)
+        playing(a, pos = 10_000)
+        link(a, b)
+        settle(b)
+        now += 2_000
+        a.port.pos += 2_000
+        b.port.calls.clear()
+        driftTicks(a, b, 3_000)
+        // Выравнивание: пауза и перемотка на цель + запас перемотки (400 мс).
+        assertEquals(listOf("playing:false", "seek:${a.port.pos + 400}"), b.port.calls.filter { it.startsWith("playing") || it.startsWith("seek") })
         b.port.flush()
-        assertTrue(b.outbox.isEmpty(), "подстройка не должна сходить за перемотку пользователя")
+        assertTrue(b.outbox.isEmpty())
+        // Плеер готов: включится по таймеру, когда ведущий дойдёт до позиции.
+        b.core.onReady()
+        assertEquals(1, pendingTimers())
+        advance(400)
+        assertTrue(b.port.playing)
+    }
+
+    @Test
+    fun newTrackPlaysByTimerWithoutSendingState() {
+        val a = Dev(idA)
+        val b = Dev(idB)
+        playing(a, pos = 0)
+        link(a, b)
+        settle(b)
+        now += 1_000
+        a.port.track = track("t2")
+        a.port.pos = 0
+        a.core.onPlayerChanged()
+        pump(a, b)
+        assertTrue(b.port.calls.last { it.startsWith("start") }.startsWith("start:t2@875:false"), b.port.calls.toString())
+        assertFalse(b.port.playing)
+        b.port.flush()
+        b.core.onReady()
+        assertEquals(1, pendingTimers())
+        advance(874)
+        assertFalse(b.port.playing)
+        advance(1)
+        assertTrue(b.port.playing)
+        b.port.flush()
+        assertTrue(b.outbox.isEmpty(), b.outbox.toString())
+    }
+
+    @Test
+    fun shortLeadRetriesWithBiggerLead() {
+        val a = Dev(idA)
+        val b = Dev(idB)
+        playing(a, pos = 0)
+        link(a, b)
+        // Подготовка заняла 2 с, запас 1,5 с кончился: перемотка на паузе ещё раз, звук не включается.
+        now += 2_000
+        a.port.pos += 2_000
+        b.port.calls.clear()
+        b.core.onReady()
+        assertTrue(b.port.calls.any { it.startsWith("seek") }, b.port.calls.toString())
+        assertFalse(b.port.playing)
+        assertEquals(0, pendingTimers())
+        b.port.flush()
+        assertTrue(b.outbox.isEmpty())
+    }
+
+    @Test
+    fun masterBufferingMeansNoPlayTime() {
+        val a = Dev(idA)
+        val b = Dev(idB)
+        playing(a, "t1", 0)
+        link(a, b)
+        a.port.track = track("t2")
+        a.port.pos = 0
+        a.core.onPlayerChanged()
+        val rev = a.sent().last().rev
+        pump(a, b)
+        b.core.onEvent(SyncEvent.Message(SyncMessage.Tick(rev, 0, now, true)))
+        b.core.onReady()
+        assertEquals(0, pendingTimers())
+        advance(5_000)
+        assertFalse(b.port.playing)
+        // Ведущий начал играть: tick без буферизации назначает время включения.
+        b.core.onEvent(SyncEvent.Message(SyncMessage.Tick(rev, 0, now, false)))
+        assertEquals(1, pendingTimers())
+        advance(1_500)
+        assertTrue(b.port.playing)
+    }
+
+    @Test
+    fun unlinkResetsSpeedAndCancelsTimer() {
+        val a = Dev(idA)
+        val b = Dev(idB)
+        playing(a, pos = 10_000)
+        link(a, b)
+        settle(b)
+        now += 2_000
+        a.port.pos += 2_000
+        driftTicks(a, b, 300)
+        assertTrue(b.port.speeds.last() < 1f)
+        b.core.onEvent(SyncEvent.Unlinked(peerInfo(idA), "x", dropped = true, selfInitiated = false))
+        assertEquals(1f, b.port.speeds.last())
+        // Ждущий включения ведомый при разрыве играет сразу, таймер отменён.
+        val c = Dev(idA)
+        val d = Dev(idB)
+        playing(c, pos = 5_000)
+        link(c, d)
+        d.core.onReady()
+        assertEquals(1, pendingTimers())
+        d.core.onEvent(SyncEvent.Unlinked(peerInfo(idA), "x", dropped = true, selfInitiated = false))
+        assertTrue(d.port.playing)
+        assertEquals(0, pendingTimers())
+        assertEquals(1, d.port.calls.count { it == "playing:true" })
+    }
+
+    @Test
+    fun userPauseWhileWaitingSendsPauseState() {
+        val a = Dev(idA)
+        val b = Dev(idB)
+        playing(a, pos = 5_000)
+        link(a, b)
+        b.core.onReady()
+        assertEquals(1, pendingTimers())
+        now += 500
+        a.port.pos += 500
+        assertTrue(b.core.onUserPause())
+        assertEquals(0, pendingTimers())
+        val s = b.sent().last()
+        assertFalse(s.playing)
+        assertEquals(5_500L, s.positionMs)
+        advance(5_000)
+        assertFalse(b.port.playing)
+        pump(a, b)
+        assertFalse(a.port.playing)
+        // Паузу в других фазах плеер обрабатывает сам.
+        assertFalse(b.core.onUserPause())
+    }
+
+    @Test
+    fun userPlayWhileWaitingStartsAtOnce() {
+        val a = Dev(idA)
+        val b = Dev(idB)
+        playing(a, pos = 5_000)
+        link(a, b)
+        b.core.onReady()
+        assertTrue(b.core.onUserPlay())
+        assertTrue(b.port.playing)
+        assertEquals(0, pendingTimers())
+        b.port.flush()
+        assertTrue(b.outbox.isEmpty())
+        assertFalse(b.core.onUserPlay())
+    }
+
+    @Test
+    fun slaveMovedToNextTrackIgnoresOldTicksThenFollowsState() {
+        val a = Dev(idA)
+        val b = Dev(idB)
+        playing(a, "t1", 214_000)
+        a.port.next = track("t2")
+        link(a, b)
+        settle(b)
+        // Трек у ведомого кончился раньше, чем пришло `state`: плеер сам перешёл на следующий.
+        b.port.track = track("t2")
+        b.port.pos = 0
+        b.core.onPlayerChanged()
+        assertTrue(b.outbox.isEmpty())
+        b.port.calls.clear()
+        // Ведущий ещё шлёт tick предыдущего трека (позиция у конца): ни перемоток, ни выравнивания.
+        repeat(4) {
+            now += 1_000
+            a.port.pos += 1_000
+            b.port.pos += 1_000
+            a.core.onSecond()
+            pump(a, b)
+        }
+        assertTrue(b.port.calls.isEmpty(), b.port.calls.toString())
+        assertTrue(b.port.playing)
+        // Ведущий перешёл на t2: тот же трек у ведомого, без перезапуска; уходит только новое `next`.
+        a.port.track = track("t2")
+        a.port.pos = b.port.pos
+        a.port.next = track("t3")
+        a.core.onPlayerChanged()
+        pump(a, b)
+        assertTrue(b.port.calls.none { it.startsWith("start") || it.startsWith("seek") || it == "playing:false" }, b.port.calls.toString())
+        assertTrue(b.port.calls.contains("next:t3"), b.port.calls.toString())
+        assertEquals("t2", b.port.track?.id)
+        assertTrue(b.outbox.isEmpty())
+    }
+
+    @Test
+    fun unlinkKeepsNextTrackForSlave() {
+        val a = Dev(idA)
+        val b = Dev(idB)
+        playing(a, "t1")
+        a.port.next = track("t2")
+        link(a, b)
+        settle(b)
+        b.core.onEvent(SyncEvent.Unlinked(peerInfo(idA), "x", dropped = true, selfInitiated = false))
+        assertTrue(b.port.calls.contains("drop"))
+        assertEquals("t2", b.port.next?.id)
+        assertTrue(b.port.playing)
+        assertEquals(1f, b.port.speeds.lastOrNull() ?: 1f)
+    }
+
+    @Test
+    fun restoredLinkWithPlayingSlaveAdjustsSpeedWithoutPause() {
+        val a = Dev(idA)
+        val b = Dev(idB)
+        playing(a, pos = 10_000)
+        link(a, b)
+        settle(b)
+        drop(a, b)
+        // Короткий обрыв: у обоих тот же трек играет, ведомый впереди на 300 мс.
+        b.port.pos = a.port.pos + 300
+        b.port.calls.clear()
+        b.port.speeds.clear()
+        link(a, b)
+        assertTrue(b.core.isSlave)
+        assertTrue(b.port.calls.none { it.startsWith("seek") || it.startsWith("playing") || it.startsWith("start") }, b.port.calls.toString())
+        assertEquals(listOf(0.985f), b.port.speeds)
+        assertTrue(b.port.playing)
     }
 
     @Test
@@ -428,7 +704,9 @@ class SyncPlaybackTest {
         a.port.pos = 0
         a.core.onPlayerChanged()
         pump(a, b)
-        assertTrue(b.port.calls.last { it.startsWith("start") }.startsWith("start:t2@80:true"), b.port.calls.toString())
+        assertTrue(b.port.calls.last { it.startsWith("start") }.startsWith("start:t2@1580:false"), b.port.calls.toString())
+        b.port.flush()
+        settle(b)
         // Позиция в собственном state ведомого — синхронная, без поправки.
         b.port.pos = 280
         b.port.playing = false
@@ -463,6 +741,7 @@ class SyncPlaybackTest {
         a.port.repeat = "all"
         a.port.next = track("t9")
         link(a, b)
+        settle(b)
         val ui = b.core.ui.value
         assertTrue(ui.shuffle)
         assertEquals("all", ui.repeat)
@@ -585,6 +864,7 @@ class SyncPlaybackTest {
         val b = Dev(idB)
         playing(a, "t1", 5_000)
         link(a, b)
+        settle(b)
         // У ведомого rev больше: его пауза и возобновление подняли счётчик.
         b.port.playing = false
         b.core.onPlayerChanged()
@@ -631,6 +911,7 @@ class SyncPlaybackTest {
         val b = Dev(idB)
         playing(a, "t1", 215_000)
         link(a, b)
+        settle(b)
         b.port.pos = 215_000
         // Трек кончился и стартовал заново по повтору: позиция 0, счётчик перезапусков вырос.
         now += 1_000
@@ -640,58 +921,8 @@ class SyncPlaybackTest {
         assertEquals(1, a.sent().size)
         assertEquals(0L, a.sent().first().positionMs)
         pump(a, b)
-        assertTrue(b.port.calls.contains("seek:0"), b.port.calls.toString())
+        assertTrue(b.port.calls.contains("seek:400"), b.port.calls.toString())
         b.port.flush()
         assertTrue(b.outbox.isEmpty())
-    }
-
-    @Test
-    fun firstTickFixesDriftAtOnce() {
-        val a = Dev(idA)
-        val b = Dev(idB)
-        playing(a, "t1", 0)
-        link(a, b)
-        // Ведущий сменил трек; ведомый стартовал по прикидке, а у ведущего звук пошёл на 700 мс позже.
-        a.port.track = track("t2")
-        a.port.pos = 0
-        a.core.onPlayerChanged()
-        pump(a, b)
-        b.port.calls.clear()
-        now += 300
-        b.port.pos = 300
-        // Через 300 мс (внутри паузы 1,5 с) у ведущего позиция только 0: первый tick исправляет сразу.
-        a.port.pos = 0
-        a.core.onReady()
-        pump(a, b)
-        assertEquals(listOf("seek:0"), b.port.calls.filter { it.startsWith("seek") })
-        // Последующие tick-и подчиняются обычным правилам: один расходящийся не перематывает.
-        b.port.calls.clear()
-        now += 1_000
-        a.port.pos = 1_000
-        b.port.pos = 2_000
-        a.core.onSecond()
-        pump(a, b)
-        assertTrue(b.port.calls.none { it.startsWith("seek") })
-    }
-
-    @Test
-    fun firstTickWaitsForNonBufferingMaster() {
-        val a = Dev(idA)
-        val b = Dev(idB)
-        playing(a, "t1", 0)
-        link(a, b)
-        a.port.track = track("t2")
-        a.port.pos = 0
-        a.core.onPlayerChanged()
-        val rev = a.sent().last().rev
-        pump(a, b)
-        b.port.calls.clear()
-        now += 300
-        // Tick с buffering=true пропускается и «первым» не считается.
-        b.core.onEvent(SyncEvent.Message(SyncMessage.Tick(rev, 0, now, true)))
-        assertTrue(b.port.calls.none { it.startsWith("seek") })
-        b.port.pos = 300
-        b.core.onEvent(SyncEvent.Message(SyncMessage.Tick(rev, 0, now, false)))
-        assertTrue(b.port.calls.any { it == "seek:0" }, b.port.calls.toString())
     }
 }

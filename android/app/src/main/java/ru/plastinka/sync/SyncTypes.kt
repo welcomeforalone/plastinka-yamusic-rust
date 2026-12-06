@@ -79,7 +79,7 @@ data class SyncTiming(
     val firstPingIntervalMs: Long = 200,
     val pingIntervalMs: Long = 3_000,
     /** Ничего не пришло столько — связь потеряна (§4.2). */
-    val deadAfterMs: Long = 15_000,
+    val deadAfterMs: Long = 30_000,
     val reconnectWindowMs: Long = 600_000,
     val reconnectIntervalMs: Long = 5_000,
     val shutdownByeTimeoutMs: Long = 500,

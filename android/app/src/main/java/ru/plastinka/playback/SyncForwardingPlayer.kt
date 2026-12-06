@@ -92,6 +92,27 @@ internal class SyncForwardingPlayer(
         super.seekTo(mediaItemIndex, positionMs)
     }
 
+    // ---- пауза и продолжение: ведомый в «готовимся» и «ждём» ----
+
+    // У плеера в эти фазы playWhenReady уже false, и его пауза не дала бы события, поэтому
+    // команды пользователя перехватываются здесь (см. [SyncPlayback.onUserPause]).
+
+    override fun play() {
+        if (sync()?.onUserPlay() == true) return
+        super.play()
+    }
+
+    override fun pause() {
+        if (sync()?.onUserPause() == true) return
+        super.pause()
+    }
+
+    override fun setPlayWhenReady(playWhenReady: Boolean) {
+        val handled = if (playWhenReady) sync()?.onUserPlay() else sync()?.onUserPause()
+        if (handled == true) return
+        super.setPlayWhenReady(playWhenReady)
+    }
+
     // ---- режимы ----
 
     override fun setShuffleModeEnabled(shuffleModeEnabled: Boolean) {

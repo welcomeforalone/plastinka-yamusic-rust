@@ -17,7 +17,7 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(3);
 /// Не реже этого каждая сторона шлёт хоть что-то.
 pub const SEND_INTERVAL: Duration = Duration::from_secs(5);
 /// Ничего не пришло столько — связь потеряна.
-pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(15);
+pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy)]
 struct Sample {

@@ -144,71 +144,130 @@ class LogicTest {
         assertTrue(SyncLogic.needsSeek(1121, 1000))
     }
 
-    private fun tick(rev: Long, pos: Long, at: Long, buffering: Boolean = false) = SyncMessage.Tick(rev, pos, at, buffering)
+    private val speedEps = 0.0001f
 
-    @Test
-    fun adjustNeedsTwoTicksInARow() {
-        val a = SlaveAdjuster()
-        // Часы одинаковы (offset 0). Цель 10000 при now = at.
-        assertNull(a.onTick(tick(1, 10_000, 1000), 1, 0, 1000, 9_000, false))
-        assertEquals(11_000L, a.onTick(tick(1, 11_000, 2000), 1, 0, 2000, 10_000, false))
+    private fun assertSpeed(expected: Float, d: TickDecision) {
+        val v = (d as? TickDecision.Speed)?.value
+        assertTrue(v != null && kotlin.math.abs(v - expected) < speedEps, "ожидали скорость $expected, получили $d")
+    }
+
+    /** Три `tick` подряд с одним расхождением, каждый через секунду, начиная с [from]. */
+    private fun ticks3(f: FollowerSync, drift: Long, from: Long): TickDecision {
+        f.onTick(drift, from, false)
+        f.onTick(drift, from + 1_000, false)
+        return f.onTick(drift, from + 2_000, false)
     }
 
     @Test
-    fun adjustResetsWhenBackInSync() {
-        val a = SlaveAdjuster()
-        assertNull(a.onTick(tick(1, 10_000, 1000), 1, 0, 1000, 9_000, false))
-        assertNull(a.onTick(tick(1, 11_000, 2000), 1, 0, 2000, 11_050, false))
-        assertNull(a.onTick(tick(1, 12_000, 3000), 1, 0, 3000, 11_000, false))
+    fun speedFollowsDriftSignAndLimits() {
+        // Впереди на 300 — медленнее, позади — быстрее.
+        assertTrue(FollowerSync.speedFor(300) < 1f)
+        assertTrue(FollowerSync.speedFor(-300) > 1f)
+        assertEquals(0.985f, FollowerSync.speedFor(300), speedEps)
+        // Предел 0,96 / 1,04.
+        assertEquals(0.96f, FollowerSync.speedFor(5_000), speedEps)
+        assertEquals(1.04f, FollowerSync.speedFor(-5_000), speedEps)
+        // Минимум отклонения 0,01, пока идёт подстройка.
+        assertEquals(0.99f, FollowerSync.speedFor(100), speedEps)
+        assertEquals(1.01f, FollowerSync.speedFor(-100), speedEps)
     }
 
     @Test
-    fun adjustHonoursThrottleAndGrace() {
-        val a = SlaveAdjuster()
-        a.onTick(tick(1, 10_000, 1000), 1, 0, 1000, 0, false)
-        assertEquals(11_000L, a.onTick(tick(1, 11_000, 2000), 1, 0, 2000, 0, false))
-        // 1 с после своей перемотки — пауза 1,5 с.
-        assertNull(a.onTick(tick(1, 12_000, 3000), 1, 0, 3000, 0, false))
-        assertNull(a.onTick(tick(1, 13_000, 4000), 1, 0, 4000, 0, false)) // первый расходящийся после паузы
-        // Второй расходящийся, но с прошлой подстройки 3 с (< 4 с).
-        assertNull(a.onTick(tick(1, 14_000, 5000), 1, 0, 5000, 0, false))
-        // Прошло 4 с.
-        assertEquals(15_000L, a.onTick(tick(1, 15_000, 6000), 1, 0, 6000, 0, false))
+    fun hysteresisStartsAt250AndEndsBelow60() {
+        val f = FollowerSync()
+        f.noteAligned(0)
+        // 200 мс — внутри мёртвой зоны: скорость 1,0.
+        assertSpeed(1f, ticks3(f, 200, 2_000))
+        // 300 мс — подстройка началась.
+        assertSpeed(0.985f, ticks3(f, 300, 5_000))
+        // Дальше она держится, пока не меньше 60 мс (100 мс ещё подстраиваем).
+        assertSpeed(0.99f, ticks3(f, 100, 8_000))
+        assertSpeed(1f, ticks3(f, 40, 11_000))
+        // И снова не начинается внутри зоны.
+        assertSpeed(1f, ticks3(f, 200, 14_000))
     }
 
     @Test
-    fun adjustIgnoresBufferingAndOtherRev() {
-        val a = SlaveAdjuster()
-        assertNull(a.onTick(tick(1, 10_000, 1000, buffering = true), 1, 0, 1000, 0, false))
-        assertNull(a.onTick(tick(1, 11_000, 2000, buffering = true), 1, 0, 2000, 0, false))
-        assertNull(a.onTick(tick(1, 12_000, 3000), 1, 0, 3000, 0, false))
-        // Своя буферизация.
-        assertNull(a.onTick(tick(1, 13_000, 4000), 1, 0, 4000, 0, true))
-        assertNull(a.onTick(tick(1, 14_000, 5000), 1, 0, 5000, 0, true))
-        // Чужая ревизия.
-        assertNull(a.onTick(tick(2, 15_000, 6000), 1, 0, 6000, 0, false))
-        assertNull(a.onTick(tick(2, 16_000, 7000), 1, 0, 7000, 0, false))
-        // Нет оценки часов.
-        assertNull(a.onTick(tick(1, 17_000, 8000), 1, null, 8000, 0, false))
+    fun medianDropsSingleOutlier() {
+        val f = FollowerSync()
+        assertEquals(TickDecision.Keep, f.onTick(10, 0, false))
+        assertEquals(TickDecision.Keep, f.onTick(4_000, 1_000, false))
+        // Выброс 4 с не двигает медиану: перемотки нет, скорость 1,0.
+        assertSpeed(1f, f.onTick(20, 2_000, false))
     }
 
     @Test
-    fun adjustSkipsGraceAfterOwnStart() {
-        val a = SlaveAdjuster()
-        a.noteOwnStartOrSeek(900)
-        // Пауза 1,5 с кончается в 2400: tick в 1000 и 2000 не считаются.
-        assertNull(a.onTick(tick(1, 10_000, 1000), 1, 0, 1000, 0, false))
-        assertNull(a.onTick(tick(1, 11_000, 2000), 1, 0, 2000, 0, false))
-        assertNull(a.onTick(tick(1, 12_000, 3000), 1, 0, 3000, 0, false)) // первый расходящийся
-        assertEquals(13_000L, a.onTick(tick(1, 13_000, 4000), 1, 0, 4000, 0, false))
+    fun hardDriftAlignsOnceThenSpeedAtLimit() {
+        val f = FollowerSync()
+        assertEquals(TickDecision.Align, ticks3(f, 3_000, 0))
+        // Сразу после выравнивания: 1,5 с без выборок, потом снова три `tick`; но рано (< 20 с).
+        assertEquals(TickDecision.Keep, f.onTick(3_000, 1_000, false))
+        assertSpeed(0.96f, ticks3(f, 3_000, 5_000))
+        // Спустя 20 с с прошлого выравнивания — можно снова.
+        assertEquals(TickDecision.Align, f.onTick(3_000, 22_000, false))
+        // Отставание (минус) работает так же.
+        val g = FollowerSync()
+        assertEquals(TickDecision.Align, ticks3(g, -3_000, 0))
     }
 
     @Test
-    fun adjustUsesClockOffsetAndDelay() {
-        val a = SlaveAdjuster()
-        // at собеседника 5000 при offset 4000 — наши 1000; сейчас 1200: цель = 10000 + 200 + 30.
-        assertNull(a.onTick(tick(1, 10_000, 5000), 1, 4000, 1200, 0, false, 30))
-        assertEquals(10_230L, a.onTick(tick(1, 10_000, 5000), 1, 4000, 1200, 0, false, 30))
+    fun bufferingAndSettleTimeGiveNoSamples() {
+        val f = FollowerSync()
+        f.noteAligned(1_000)
+        // 1,5 с после выравнивания выборок нет.
+        assertEquals(TickDecision.Keep, f.onTick(3_000, 1_500, false))
+        assertEquals(TickDecision.Keep, f.onTick(3_000, 2_400, false))
+        // Буферизация сбрасывает накопленное: после неё снова нужны три выборки.
+        f.onTick(3_000, 3_000, false)
+        f.onTick(3_000, 4_000, false)
+        assertEquals(TickDecision.Keep, f.onTick(3_000, 5_000, true))
+        assertEquals(TickDecision.Keep, f.onTick(3_000, 6_000, false))
+        assertEquals(TickDecision.Keep, f.onTick(3_000, 7_000, false))
+        assertEquals(TickDecision.Align, f.onTick(3_000, 8_000, false))
+    }
+
+    @Test
+    fun stateDriftSetsSpeedAtOnce() {
+        val f = FollowerSync()
+        assertEquals(0.985f, f.speedNow(300), speedEps)
+        assertEquals(1f, FollowerSync().speedNow(200), speedEps)
+    }
+
+    @Test
+    fun readyAfterStartWaitsOrRetriesOrPlaysNow() {
+        val f = FollowerSync()
+        assertEquals(1_500L, f.startLeadMs)
+        assertEquals(400L, f.seekLeadMs)
+        // Запас остался: ждём.
+        assertEquals(ReadyAction.PlayAfter(700), f.decideReady(FollowerSync.Kind.Start, 700, 0))
+        assertEquals(ReadyAction.PlayAfter(0), f.decideReady(FollowerSync.Kind.Start, 0, 0))
+        // Не хватило: запас растёт на недостачу, два повтора, потом сразу.
+        assertEquals(ReadyAction.Retry, f.decideReady(FollowerSync.Kind.Start, -300, 0))
+        assertEquals(1_800L, f.startLeadMs)
+        assertEquals(ReadyAction.Retry, f.decideReady(FollowerSync.Kind.Start, -200, 1))
+        assertEquals(2_000L, f.startLeadMs)
+        assertEquals(ReadyAction.PlayNow, f.decideReady(FollowerSync.Kind.Start, -100, 2))
+        assertEquals(2_000L, f.startLeadMs)
+        // Запас перемотки живёт отдельно.
+        assertEquals(400L, f.seekLeadMs)
+    }
+
+    @Test
+    fun leadFollowsPrepareTimeAndIsClamped() {
+        val f = FollowerSync()
+        // p = 1000: цель 1,3·1000 + 250 = 1550; (1500 + 1550) / 2 = 1525.
+        f.noteLead(FollowerSync.Kind.Start, 1_000)
+        assertEquals(1_525L, f.startLeadMs)
+        // p = 200: цель 510; (400 + 510) / 2 = 455.
+        f.noteLead(FollowerSync.Kind.Seek, 200)
+        assertEquals(455L, f.seekLeadMs)
+        repeat(20) { f.noteLead(FollowerSync.Kind.Start, 100_000) }
+        assertEquals(FollowerSync.START_LEAD_MAX_MS, f.startLeadMs)
+        repeat(20) { f.noteLead(FollowerSync.Kind.Start, 0) }
+        assertEquals(FollowerSync.START_LEAD_MIN_MS, f.startLeadMs)
+        repeat(20) { f.noteLead(FollowerSync.Kind.Seek, 0) }
+        // Мгновенная подготовка даёт цель 250 мс: запас сходится к ней (выше минимума 150).
+        assertEquals(250L, f.seekLeadMs)
     }
 
     @Test
@@ -230,19 +289,5 @@ class LogicTest {
         // «Трек только у одной» важнее.
         val none = b.copy(owner = idA, track = null)
         assertEquals(InitialChoice.Local, SyncLogic.chooseInitial(a, none, Role.Initiator))
-    }
-
-    @Test
-    fun firstTickCorrectsImmediately() {
-        val adj = SlaveAdjuster()
-        adj.noteOwnStartOrSeek(1_000)
-        // Через 100 мс после своего запуска (пауза 1,5 с): обычный tick молчит, первый — перематывает сразу.
-        assertNull(adj.onTick(SyncMessage.Tick(1, 20_000, 1_100, false), 1, 0, 1_100, 5_000, false))
-        assertEquals(
-            20_000L,
-            adj.onTick(SyncMessage.Tick(1, 20_000, 1_100, false), 1, 0, 1_100, 5_000, false, immediate = true),
-        )
-        // В пределах порога ничего не делает.
-        assertNull(adj.onTick(SyncMessage.Tick(1, 20_000, 1_200, false), 1, 0, 1_200, 20_100, false, immediate = true))
     }
 }

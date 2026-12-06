@@ -12,6 +12,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -239,8 +241,9 @@ class NsdDiscovery(app: Application) : Discovery {
  * Склейка службы с приложением: решает, когда держать сеть (правило 2 и экономия).
  *
  * Служба работает, только если синхронизация включена, подписка подтверждена
- * ([AccountHolder.uid] появляется лишь после проверки Плюса) и приложение на экране либо
- * что-то играет. Ушли с экрана и ничего не играет — через 15 с (не гасим сеть на каждом
+ * ([AccountHolder.uid] появляется лишь после проверки Плюса) и выполняется хотя бы одно:
+ * приложение на экране, плеер должен играть, связь есть или идёт её восстановление
+ * ([SyncRunPolicy.shouldRun]). Ничего из этого нет — через 15 с (не гасим сеть на каждом
  * повороте экрана или переходе) служба останавливается с `bye shutdown`. Выход из аккаунта и
  * выключение функции останавливают её сразу.
  */
@@ -256,6 +259,11 @@ class SyncRuntime(private val app: Application) {
     @Volatile
     private var playing = false
 
+    @Volatile
+    private var link: LinkState = LinkState.Idle
+
+    private val locks = SyncLocks(app)
+
     val service: SyncService = SyncService(
         secrets = SyncSecretStore(app),
         pairedStore = PrefsPairedStore(),
@@ -266,6 +274,13 @@ class SyncRuntime(private val app: Application) {
 
     /** Подписаться на смену аккаунта и настройки. Вызывается один раз при старте приложения. */
     fun attach() {
+        // Вид связи (а не каждое её обновление) решает, жить ли службе и держать ли блокировки.
+        scope.launch {
+            service.ui.map { it.link }.distinctUntilChangedBy { it::class }.collect {
+                link = it
+                update()
+            }
+        }
         AccountHolder.onChanged = { update() }
         Prefs.onSyncEnabledChanged = { update() }
         update()
@@ -277,7 +292,7 @@ class SyncRuntime(private val app: Application) {
         update()
     }
 
-    /** Что-то играет (плеер сообщает на шаге интерфейса): связь не гасится при уходе с экрана. */
+    /** Плеер должен играть (`playWhenReady`): связь не гасится при уходе с экрана. */
     fun setPlaying(value: Boolean) {
         playing = value
         update()
@@ -295,7 +310,8 @@ class SyncRuntime(private val app: Application) {
             return
         }
         val device = DeviceInfo(Prefs.syncDeviceId, Prefs.syncDeviceName, "android", SyncPolicy.accountLabel(uid))
-        if (foreground || playing) {
+        locks.update(SyncRunPolicy.wantWifiLock(link), SyncRunPolicy.wantWakeLock(foreground, playing, link))
+        if (SyncRunPolicy.shouldRun(foreground, playing, link)) {
             stopJob?.cancel()
             stopJob = null
             if (started != null && started != device) stopService()
@@ -304,11 +320,15 @@ class SyncRuntime(private val app: Application) {
                 service.start(device)
             }
         } else if (started != null && stopJob?.isActive != true) {
-            stopJob = scope.launch {
-                delay(BACKGROUND_GRACE_MS)
-                mutex.withLock {
-                    if (!foreground && !playing) stopService()
-                }
+            scheduleStop()
+        }
+    }
+
+    private fun scheduleStop() {
+        stopJob = scope.launch {
+            delay(BACKGROUND_GRACE_MS)
+            mutex.withLock {
+                if (!SyncRunPolicy.shouldRun(foreground, playing, link)) stopService()
             }
         }
     }
@@ -316,10 +336,25 @@ class SyncRuntime(private val app: Application) {
     private suspend fun stopService() {
         if (started == null) return
         started = null
+        locks.update(wifi = false, wake = false)
         service.stop()
     }
 
     private companion object {
         const val BACKGROUND_GRACE_MS = 15_000L
     }
+}
+
+/** Чистые правила: когда жить службе связи и какие блокировки держать. */
+object SyncRunPolicy {
+    /** Служба нужна, пока экран виден, плеер должен играть или есть связь (в т.ч. восстановление). */
+    fun shouldRun(foreground: Boolean, playWhenReady: Boolean, link: LinkState): Boolean =
+        foreground || playWhenReady || link is LinkState.Linked || link is LinkState.Reconnecting
+
+    /** Wi-Fi не должен засыпать, пока связь установлена. */
+    fun wantWifiLock(link: LinkState): Boolean = link is LinkState.Linked
+
+    /** CPU на паузе в фоне: на игре свою блокировку держит ExoPlayer. */
+    fun wantWakeLock(foreground: Boolean, playWhenReady: Boolean, link: LinkState): Boolean =
+        link is LinkState.Linked && !foreground && !playWhenReady
 }

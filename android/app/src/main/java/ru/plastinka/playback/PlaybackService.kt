@@ -267,8 +267,9 @@ class PlaybackService : MediaSessionService() {
                 Wave.startedAtMs = now
 
                 if (!QueueHolder.state.value.isWave) {
-                    // Ушли из волны: последний трек волны закрываем событием до выхода.
-                    if (Wave.session != null && Wave.started) {
+                    // Ушли из волны: последний трек волны закрываем событием до выхода
+                    // (ведомый обратную связь волны не шлёт).
+                    if (Wave.session != null && Wave.started && !isSlave) {
                         closeWaveTrack(previousTrack, previousStart, now, repeated = false, disliked = disliked)
                     }
                     Wave.session = null
@@ -379,11 +380,20 @@ class PlaybackService : MediaSessionService() {
             clock = { android.os.SystemClock.elapsedRealtime() },
             delayMs = { Prefs.syncDelayMs.toLong() },
             _ui = SyncPlayBridge.ui,
+            schedule = { delay, block ->
+                val task = Runnable { block() }
+                mainHandler.postDelayed(task, delay)
+                ({ mainHandler.removeCallbacks(task) })
+            },
         )
         sync = core
         SyncPlayback.current = core
         player.addListener(object : Player.Listener {
-            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = core.onPlayerChanged()
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                // Плеер «должен играть» (не реальный звук): на подгрузке и между треками связь не гасится.
+                app.sync.setPlaying(playWhenReady)
+                core.onPlayerChanged()
+            }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 // «Повторять трек»: тот же трек с нуля; ведомому нужно новое `state`.
                 if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) syncRestarts++
@@ -403,11 +413,6 @@ class PlaybackService : MediaSessionService() {
                 reason: Int,
             ) {
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) core.onSeek()
-            }
-
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                // Пока что-то играет, связь не гасится при уходе с экрана.
-                app.sync.setPlaying(isPlaying)
             }
         })
         mainHandler.postDelayed(syncTicker, 1_000)
@@ -455,17 +460,46 @@ class PlaybackService : MediaSessionService() {
         override fun startRemote(track: Track, next: Track?, positionMs: Long, play: Boolean) {
             val title = title()
             QueueHolder.chosenId = track.id
-            QueueHolder.set(listOfNotNull(track, next), 0, title, false, ru.plastinka.data.HistoryContext.Other(title))
             // У ведомого очереди нет: свои режимы выключены, показываются режимы ведущего.
             player.shuffleModeEnabled = false
             player.repeatMode = Player.REPEAT_MODE_OFF
-            player.setMediaItem(mediaItemOf(track), positionMs)
+            val nextIndex = player.nextMediaItemIndex
+            val advance = nextIndex != C.INDEX_UNSET &&
+                player.currentMediaItem?.mediaId != track.id &&
+                player.getMediaItemAt(nextIndex).mediaId == track.id
+            if (advance) {
+                // Ведущий перешёл на тот трек, что у нас уже следующий: старт из загруженных данных.
+                player.playWhenReady = play
+                player.seekTo(nextIndex, positionMs)
+                trimAround(next)
+                QueueHolder.set(listOfNotNull(track, next), 0, title, false, ru.plastinka.data.HistoryContext.Other(title))
+            } else {
+                QueueHolder.set(listOfNotNull(track, next), 0, title, false, ru.plastinka.data.HistoryContext.Other(title))
+                // Два трека: ExoPlayer сам перейдёт на `next` и заранее подгрузит его.
+                player.setMediaItems(listOfNotNull(mediaItemOf(track), next?.let(::mediaItemOf)), 0, positionMs)
+                player.playWhenReady = play
+            }
             player.prepare()
-            player.playWhenReady = play
+        }
+
+        /**
+         * Оставляет в плеере текущий элемент и после него `next` (если есть). Текущий не трогается,
+         * звук не прерывается; уже стоящий следом нужный элемент остаётся (не грузится заново).
+         */
+        private fun trimAround(next: Track?) {
+            val current = player.currentMediaItemIndex
+            val count = player.mediaItemCount
+            val keep = next != null && count == current + 2 && player.getMediaItemAt(current + 1).mediaId == next.id
+            if (!keep) {
+                if (current + 1 < count) player.removeMediaItems(current + 1, count)
+                next?.let { player.addMediaItem(mediaItemOf(it)) }
+            }
+            if (current > 0) player.removeMediaItems(0, current)
         }
 
         override fun updateNext(track: Track, next: Track?) {
             val state = QueueHolder.state.value
+            trimAround(next)
             QueueHolder.set(listOfNotNull(track, next), 0, state.title, false, state.context)
         }
 
@@ -476,9 +510,18 @@ class PlaybackService : MediaSessionService() {
 
         override fun seekTo(positionMs: Long) = player.seekTo(positionMs)
 
+        // Sonic в цепочке `DefaultAudioSink` меняет скорость, не трогая высоту тона.
+        override fun setSpeed(speed: Float) = player.setPlaybackSpeed(speed)
+
         override fun dropRemoteQueue(track: Track?) {
+            // Связь закрыта: доигрываем текущий и следующий, свою очередь не строим. Лишь убираем
+            // из плеера уже сыгранные элементы, чтобы индекс плеера и очереди совпали.
             val state = QueueHolder.state.value
-            if (track != null) QueueHolder.set(listOf(track), 0, state.title, false, state.context)
+            if (track == null) return
+            val following = state.tracks.getOrNull(state.current + 1)
+            val current = player.currentMediaItemIndex
+            if (current > 0) player.removeMediaItems(0, current)
+            QueueHolder.set(listOfNotNull(track, following), 0, state.title, false, state.context)
         }
 
         override fun perform(action: String) {
@@ -769,7 +812,7 @@ class PlaybackService : MediaSessionService() {
         if (failure.kind == FailKind.Auth) AuthEvents.needRelogin()
         val name = nameOf(failedId)?.let { "«$it»" } ?: "трек"
         toastLong("Не удалось включить $name на этом устройстве: ${failure.reason}")
-        sync?.quiet { player.pause() }
+        sync?.quietStop { player.pause() }
     }
 
     /** «Прервался» для трека, который уже звучал, иначе «Не удалось включить». */
@@ -1389,6 +1432,10 @@ class PlaybackService : MediaSessionService() {
         Wave.requestTopUp = null
         mainHandler.removeCallbacksAndMessages(null)
         syncScope.cancel()
+        // Скорость 1,0 и отмена таймера ведомого.
+        sync?.release()
+        // Плеера больше нет: «должен играть» не держит службу связи.
+        app.sync.setPlaying(false)
         SyncPlayback.current = null
         SyncPlayBridge.ui.value = ru.plastinka.sync.SyncPlayUi()
         scope.cancel()
