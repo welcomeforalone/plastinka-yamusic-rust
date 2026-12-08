@@ -494,19 +494,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     is ru.plastinka.data.SearchBest.AlbumHit -> {
                         val tracks = albumDetails(token, best.card.id).tracks
                         val ctx = ru.plastinka.data.HistoryContext.Album(best.card.id, best.card.displayTitle)
-                        player?.playQueue(tracks, 0, best.card.displayTitle, source = ctx)
+                        player?.playList(tracks, best.card.displayTitle, ctx)
                     }
                     is ru.plastinka.data.SearchBest.PlaylistHit -> {
                         val tracks = api.playlistTracks(token, best.card.uid, best.card.kind)
                         val ctx = ru.plastinka.data.HistoryContext.Playlist(
                             best.card.uid.toString(), best.card.kind.toString(), best.card.title,
                         )
-                        player?.playQueue(tracks, 0, best.card.title, source = ctx)
+                        player?.playList(tracks, best.card.title, ctx)
                     }
                     is ru.plastinka.data.SearchBest.ArtistHit -> {
                         val tracks = api.artistBrief(token, best.card.id).popular
                         val ctx = ru.plastinka.data.HistoryContext.Artist(best.card.id, best.card.name)
-                        player?.playQueue(tracks, 0, best.card.name, source = ctx)
+                        player?.playList(tracks, best.card.name, ctx)
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {

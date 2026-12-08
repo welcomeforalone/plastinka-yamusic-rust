@@ -151,6 +151,7 @@ fun HistoryScreen(model: AppViewModel, player: PlayerController?, onBack: () -> 
                 } else {
                     LazyColumn(Modifier.fillMaxSize()) {
                         items(rows.size, key = { index -> rows.getOrNull(index)?.key ?: "n$index" }) { index ->
+                            val playFromList = rememberListPlayer(player)
                             when (val row = rows.getOrNull(index)) {
                                 is HistoryRow.Header -> PlText(
                                     row.label,
@@ -164,11 +165,11 @@ fun HistoryScreen(model: AppViewModel, player: PlayerController?, onBack: () -> 
                                     soundOn = playing.soundOn,
                                     liked = playing.liked.contains(row.track.id),
                                     onClick = {
-                                        player?.playQueue(
+                                        playFromList(
                                             row.queue,
                                             row.queueIndex,
                                             HistoryContext.History.label,
-                                            source = HistoryContext.History,
+                                            HistoryContext.History,
                                         )
                                     },
                                     onLike = { model.toggleLike(row.track) },

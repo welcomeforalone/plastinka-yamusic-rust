@@ -72,10 +72,10 @@ fun rememberTrackLinks(track: Track): TrackLinks {
     )
 }
 
-/** Лист «Исполнители»: строки как в меню трека (56 dp, `body`). */
+/** Лист «Исполнители»: строки как в меню трека (56 dp, `body`); общий для ссылки в строке и меню «…». */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ArtistsSheet(artists: List<ArtistRef>, onDismiss: () -> Unit, onOpen: (CollectionRoute) -> Unit) {
+internal fun ArtistsSheet(artists: List<ArtistRef>, onDismiss: () -> Unit, onOpen: (CollectionRoute) -> Unit) {
     PlBottomSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp)) {
             PlText(

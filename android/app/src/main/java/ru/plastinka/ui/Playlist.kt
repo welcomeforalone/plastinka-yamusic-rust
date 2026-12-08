@@ -45,8 +45,8 @@ fun PlaylistScreen(
                         title = title,
                         totalMs = tracks.sumOf { it.durationMs ?: 0L },
                         count = tracks.size,
-                        onPlay = { player?.playQueue(tracks, 0, title, source = source) },
-                        onShuffle = { player?.playQueue(tracks.shuffled(), 0, title, source = source) },
+                        onPlay = { player?.playList(tracks, title, source) },
+                        onShuffle = { player?.playList(tracks, title, source, shuffle = true) },
                     )
                 }
                 when {

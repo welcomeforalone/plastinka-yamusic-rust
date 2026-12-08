@@ -167,13 +167,14 @@ internal fun TopMonthScreen(
                 if (top.tracks.isNotEmpty()) {
                     item(key = "h-tracks") { PageSection("Треки месяца") }
                     items(top.tracks.size, key = { "t$it:${top.tracks.getOrNull(it)?.id}" }) { index ->
+                        val playFromList = rememberListPlayer(player)
                         top.tracks.getOrNull(index)?.let { track ->
                             TrackRow(
                                 track,
                                 current = track.id == playing.currentId,
                                 soundOn = playing.soundOn,
                                 liked = playing.liked.contains(track.id),
-                                onClick = { player?.playQueue(top.tracks, index, TOP_SOURCE_TITLE, source = source) },
+                                onClick = { playFromList(top.tracks, index, TOP_SOURCE_TITLE, source) },
                                 onLike = { model.toggleLike(track) },
                                 number = index + 1,
                             )

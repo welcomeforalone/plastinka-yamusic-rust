@@ -73,8 +73,8 @@ fun ArtistScreen(
                         title = shownName,
                         totalMs = 0L,
                         count = popular.size,
-                        onPlay = { player?.playQueue(popular, 0, shownName, source = source) },
-                        onShuffle = { player?.playQueue(popular.shuffled(), 0, shownName, source = source) },
+                        onPlay = { player?.playList(popular, shownName, source) },
+                        onShuffle = { player?.playList(popular, shownName, source, shuffle = true) },
                         subtitle = albums.size.takeIf { it > 0 }?.let { albumsCount(it) },
                         // Пока список понравившихся исполнителей неизвестен, сердце не показываем.
                         titleAction = likedArtists.artists?.let { list ->

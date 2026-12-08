@@ -37,15 +37,21 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.plastinka.PlastinkaApp
 import ru.plastinka.R
+import ru.plastinka.data.ArtistRef
 import ru.plastinka.data.CopyName
 import ru.plastinka.data.FckCensor
 import ru.plastinka.data.ReplaceOutcome
 import ru.plastinka.data.Prefs
 import ru.plastinka.data.Track
 
-/** Что действие меню может сделать: контекст, открыть лист замены, выбор файла, убрать замену. */
+/**
+ * Что действие меню может сделать: контекст, открыть страницу (альбом, исполнитель),
+ * лист «Исполнители», лист замены, выбор файла, убрать замену.
+ */
 class TrackActionHost(
     val context: Context,
+    val openRoute: ((CollectionRoute) -> Unit)?,
+    val openArtists: () -> Unit,
     val openReplace: () -> Unit,
     val pickFile: () -> Unit,
     val clearReplacement: () -> Unit,
@@ -58,15 +64,53 @@ class TrackAction(
     val run: (TrackActionHost) -> Unit,
 )
 
+/** Пункт меню про исполнителей трека: нет ссылок, одна страница сразу или лист выбора. */
+internal sealed interface ArtistMenuEntry {
+    data object None : ArtistMenuEntry
+
+    class Single(val artist: ArtistRef, val route: CollectionRoute) : ArtistMenuEntry
+
+    data object Many : ArtistMenuEntry
+}
+
+/** Как в ссылке на исполнителя в строке трека: один с номером — сразу страница, несколько — лист. */
+internal fun artistMenuEntry(track: Track): ArtistMenuEntry {
+    val linkable = linkableArtists(track)
+    val only = linkable.singleOrNull()
+    val route = only?.let(::artistRouteOf)
+    return when {
+        only != null && route != null -> ArtistMenuEntry.Single(only, route)
+        linkable.isEmpty() -> ArtistMenuEntry.None
+        else -> ArtistMenuEntry.Many
+    }
+}
+
 /**
- * Действия меню трека. Новые действия добавляются здесь, в одном месте:
- * меню и кнопка «…» появляются, только если список не пуст (пустых меню нет).
- * Читает настройки плагинов, поэтому при смене переключателя интерфейс
- * перерисовывается сам.
+ * Действия меню трека в порядке десктопа. Новые действия добавляются здесь, в одном месте.
+ * Меню есть у каждого трека: переходы появляются, если есть куда идти ([canNavigate] —
+ * задан `LocalOpenRoute`). Читает настройки плагинов, поэтому при смене переключателя
+ * интерфейс перерисовывается сам.
  */
-fun trackActions(track: Track): List<TrackAction> = buildList {
+fun trackActions(track: Track, canNavigate: Boolean): List<TrackAction> = buildList {
+    // «Скачать» — этап 7 плана «Android догоняет ПК»; первым пунктом, как на десктопе.
     if (Prefs.copyName) {
         add(TrackAction(R.drawable.ic_copy, "Скопировать название") { host -> copyTrackName(host.context, track) })
+    }
+    if (canNavigate) {
+        albumRouteOf(track)?.let { route ->
+            add(TrackAction(R.drawable.ic_album, "Перейти к альбому") { host -> host.openRoute?.invoke(route) })
+        }
+        when (val entry = artistMenuEntry(track)) {
+            ArtistMenuEntry.None -> Unit
+            is ArtistMenuEntry.Single -> add(
+                TrackAction(R.drawable.ic_artist, "К исполнителю: ${entry.artist.name}") { host ->
+                    host.openRoute?.invoke(entry.route)
+                },
+            )
+            ArtistMenuEntry.Many -> add(
+                TrackAction(R.drawable.ic_artist, "К исполнителю…") { host -> host.openArtists() },
+            )
+        }
     }
     // FckCensor: ручные замены звука (как в меню трека на десктопе).
     if (Prefs.fckCensor) {
@@ -95,8 +139,9 @@ private fun copyTrackName(context: Context, track: Track) {
 }
 
 /**
- * Кнопка «…» с нижним листом действий трека. Если действий нет, не рисуется
- * вовсе (и места не занимает).
+ * Кнопка «…» с нижним листом действий трека: есть у каждого трека, даже
+ * недоступного. Если список пуст (нет ни плагинов, ни переходов), лист
+ * открывается без пунктов.
  */
 @Composable
 fun TrackMoreButton(
@@ -105,15 +150,18 @@ fun TrackMoreButton(
     iconSize: Dp = 22.dp,
     tint: Color = Pl.text2,
 ) {
-    val actions = trackActions(track)
-    if (actions.isEmpty()) return
+    val openRoute = LocalOpenRoute.current
+    val actions = trackActions(track, canNavigate = openRoute != null)
     var open by remember { mutableStateOf(false) }
+    var artists by remember { mutableStateOf(false) }
     var replacing by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
     val context = LocalContext.current
-    val host = remember(track.id, context) {
+    val host = remember(track.id, context, openRoute) {
         TrackActionHost(
             context = context,
+            openRoute = openRoute,
+            openArtists = { artists = true },
             openReplace = { replacing = true },
             pickFile = { picking = true },
             clearReplacement = {
@@ -135,6 +183,12 @@ fun TrackMoreButton(
     }
     if (open) {
         TrackMenuSheet(track, actions, host, onDismiss = { open = false })
+    }
+    if (artists && openRoute != null) {
+        ArtistsSheet(linkableArtists(track), onDismiss = { artists = false }) { route ->
+            artists = false
+            openRoute(route)
+        }
     }
     if (replacing) ReplaceSheet(track, onDismiss = { replacing = false })
     if (picking) FilePickHost(track.id, onFinished = { picking = false })

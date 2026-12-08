@@ -529,7 +529,9 @@ class PlaybackService : MediaSessionService() {
             when (action) {
                 "next" -> if (wave && !player.hasNextMediaItem()) requestNextInWave() else player.seekToNextMediaItem()
                 "previous" -> player.seekToPrevious()
-                "shuffle" -> if (!wave) player.shuffleModeEnabled = !player.shuffleModeEnabled
+                "shuffle" -> if (!wave) {
+                    if (player.shuffleModeEnabled) player.shuffleModeEnabled = false else player.enableShuffleFromCurrent()
+                }
                 "repeat" -> player.repeatMode = when {
                     wave -> if (player.repeatMode == Player.REPEAT_MODE_ONE) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ONE
                     player.repeatMode == Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL

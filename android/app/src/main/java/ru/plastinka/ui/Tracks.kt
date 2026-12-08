@@ -104,7 +104,8 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawEqBars(color: C
 
 /**
  * Строка трека: высота 64, обложка 48. `current` — трек очереди, `soundOn` —
- * звук идёт (столбики качаются). Недоступный трек не нажимается.
+ * звук идёт (столбики качаются). Недоступный трек нажимается: нажатие
+ * решает [playFromList] (копия или подсказка).
  */
 @Composable
 fun TrackRow(
@@ -130,7 +131,7 @@ fun TrackRow(
         modifier
             .fillMaxWidth()
             .height(64.dp)
-            .then(if (available) Modifier.clickable(onClick = onClick) else Modifier)
+            .clickable(onClick = onClick)
             .padding(start = 16.dp, end = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -196,6 +197,18 @@ fun TrackRow(
                 }
             }
         }
+        // Длительность справа от названия (макет: `caption`, text3, tnum, зазор 12 dp до сердца).
+        // Колонка названия сжимается (weight), длительность и кнопки — нет.
+        val durationMs = track.durationMs
+        if (durationMs != null) {
+            Spacer(Modifier.width(12.dp))
+            PlText(
+                formatDuration(durationMs),
+                PlType.caption.copy(fontFeatureSettings = "tnum"),
+                if (available) Pl.text3 else Pl.textDisabled,
+                maxLines = 1,
+            )
+        }
         // Зоны нажатия уже, чем в макете по высоте: значки встают с зазором 12 dp
         // (зона сердца 34 dp при значке 22, зона «…» 32 dp при значке 20).
         Spacer(Modifier.width(6.dp))
@@ -206,7 +219,7 @@ fun TrackRow(
             Modifier.size(width = 34.dp, height = 48.dp),
             tint = if (available) null else Pl.textDisabled,
         )
-        // «…» только если в меню есть действия (плагины включены).
+        // «…» есть у каждого трека, в том числе недоступного.
         TrackMoreButton(
             track,
             Modifier.size(width = 32.dp, height = 48.dp),
@@ -313,9 +326,9 @@ fun rememberPlayingState(player: PlayerController?): PlayingState {
 }
 
 /**
- * Строки треков для `LazyColumn`. Недоступные показываются серыми и не
- * нажимаются; нажатие запускает очередь `tracks` с этого трека (недоступные
- * плеер из очереди отсеивает сам).
+ * Строки треков для `LazyColumn`. Недоступные показываются серыми; нажатие
+ * идёт через [playFromList]: пауза у играющего, переход в уже собранной очереди,
+ * иначе очередь `tracks` с этого трека (недоступные без копии плеер отсеивает сам).
  */
 fun LazyListScope.trackItems(
     tracks: List<Track>,
@@ -326,13 +339,14 @@ fun LazyListScope.trackItems(
     source: ru.plastinka.data.HistoryContext? = null,
 ) {
     items(tracks.size, key = { index -> "$index:${tracks.getOrNull(index)?.id}" }) { index ->
+        val playFromList = rememberListPlayer(player)
         tracks.getOrNull(index)?.let { track ->
             TrackRow(
                 track,
                 current = track.id == state.currentId,
                 soundOn = state.soundOn,
                 liked = state.liked.contains(track.id),
-                onClick = { player?.playQueue(tracks, index, queueTitle, source = source) },
+                onClick = { playFromList(tracks, index, queueTitle, source) },
                 onLike = { model.toggleLike(track) },
             )
         }

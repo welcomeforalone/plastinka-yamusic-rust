@@ -19,6 +19,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.plastinka.R
 import ru.plastinka.data.HistoryContext
+import ru.plastinka.data.TrackFilter
 import ru.plastinka.playback.QueueHolder
 import ru.plastinka.playback.currentTrack
 
@@ -44,6 +49,13 @@ fun LikesTab(library: LibraryUi, model: AppViewModel, player: PlayerController?,
     val soundOn = player?.isPlaying?.collectAsStateWithLifecycle()?.value ?: false
     val currentId = queue.currentTrack()?.id
     val tracks = library.tracks
+    // Запрос живёт, пока открыт экран; строки для поиска считаются один раз на список.
+    var query by rememberSaveable { mutableStateOf("") }
+    val haystacks = remember(tracks) { tracks.map(TrackFilter::haystack) }
+    val found = remember(tracks, haystacks, query) {
+        TrackFilter.matching(haystacks, query)?.mapNotNull { tracks.getOrNull(it) }
+    }
+    val shown = found ?: tracks
 
     Box(Modifier.fillMaxSize()) {
         DetailGlow()
@@ -57,8 +69,8 @@ fun LikesTab(library: LibraryUi, model: AppViewModel, player: PlayerController?,
                     title = "Мне нравится",
                     totalMs = tracks.sumOf { it.durationMs ?: 0L },
                     count = tracks.size,
-                    onPlay = { player?.playQueue(tracks, 0, "Мне нравится", source = HistoryContext.Liked) },
-                    onShuffle = { player?.playQueue(tracks.shuffled(), 0, "Мне нравится", source = HistoryContext.Liked) },
+                    onPlay = { player?.playList(tracks, "Мне нравится", HistoryContext.Liked) },
+                    onShuffle = { player?.playList(tracks, "Мне нравится", HistoryContext.Liked, shuffle = true) },
                 )
             }
             if (tracks.isEmpty()) {
@@ -87,14 +99,41 @@ fun LikesTab(library: LibraryUi, model: AppViewModel, player: PlayerController?,
                     }
                 }
             } else {
-                items(tracks.size, key = { tracks.getOrNull(it)?.id ?: it.toString() }) { index ->
-                    tracks.getOrNull(index)?.let { track ->
+                // «Слушать» и «Перемешать» в шапке работают по всему списку, как на десктопе.
+                item(key = "search") {
+                    Spacer(Modifier.height(10.dp))
+                    SearchField(query, { query = it }, placeholder = "Поиск трека")
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (shown.isEmpty()) {
+                    item(key = "nothing") {
+                        Column(
+                            Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 48.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            PlText("Ничего не нашлось", PlType.bodyStrong, textAlign = TextAlign.Center)
+                            PlText(
+                                "В «Мне нравится» нет треков по запросу «${query.trim()}».",
+                                PlType.secondary,
+                                Pl.text2,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Pill("Сбросить поиск", kind = PillKind.Tonal, onClick = { query = "" })
+                        }
+                    }
+                }
+                // Очередь при поиске — найденные треки; ключ — id трека, он уникален в списке.
+                items(shown.size, key = { shown.getOrNull(it)?.id ?: it.toString() }) { index ->
+                    val playFromList = rememberListPlayer(player)
+                    shown.getOrNull(index)?.let { track ->
                         TrackRow(
                             track,
                             current = track.id == currentId,
                             soundOn = soundOn,
                             liked = liked.contains(track.id),
-                            onClick = { player?.playQueue(tracks, index, "Мне нравится", source = HistoryContext.Liked) },
+                            onClick = { playFromList(shown, index, "Мне нравится", HistoryContext.Liked) },
                             onLike = { model.toggleLike(track) },
                         )
                     }

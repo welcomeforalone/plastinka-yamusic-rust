@@ -166,6 +166,7 @@ private fun AllResults(
 ) {
     val best = result.best
     val tracks = result.tracks
+    val playFromList = rememberListPlayer(player)
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
         if (best != null) {
             item(key = "best") {
@@ -173,7 +174,7 @@ private fun AllResults(
                     best,
                     onOpen = {
                         when (best) {
-                            is SearchBest.TrackHit -> player?.playQueue(listOf(best.track), 0, "Поиск")
+                            is SearchBest.TrackHit -> playFromList(listOf(best.track), 0, "Поиск", null)
                             is SearchBest.AlbumHit -> onOpen(openAlbum(best.card))
                             is SearchBest.ArtistHit -> onOpen(openArtist(best.card))
                             is SearchBest.PlaylistHit -> onOpen(openPlaylist(best.card))
@@ -193,7 +194,7 @@ private fun AllResults(
                         current = track.id == playing.currentId,
                         soundOn = playing.soundOn,
                         liked = playing.liked.contains(track.id),
-                        onClick = { player?.playQueue(tracks, index, "Поиск") },
+                        onClick = { playFromList(tracks, index, "Поиск", null) },
                         onLike = { model.toggleLike(track) },
                     )
                 }

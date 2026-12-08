@@ -50,8 +50,8 @@ fun AlbumScreen(
                         title = shownTitle,
                         totalMs = tracks.sumOf { it.durationMs ?: 0L },
                         count = tracks.size,
-                        onPlay = { player?.playQueue(tracks, 0, shownTitle, source = source) },
-                        onShuffle = { player?.playQueue(tracks.shuffled(), 0, shownTitle, source = source) },
+                        onPlay = { player?.playList(tracks, shownTitle, source) },
+                        onShuffle = { player?.playList(tracks, shownTitle, source, shuffle = true) },
                         subtitleContent = card?.let { c ->
                             { AlbumSubtitle(c.artists, c.year, tracks.size, tracks.sumOf { it.durationMs ?: 0L }, onOpenArtist) }
                         },

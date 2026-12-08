@@ -294,7 +294,7 @@ private fun CollectionHub(
         LikedCard(
             count = library.tracks.size,
             onOpen = { onOpen(CollectionRoute.Liked) },
-            onPlay = { player?.playQueue(library.tracks, 0, "Мне нравится", source = HistoryContext.Liked) },
+            onPlay = { player?.playList(library.tracks, "Мне нравится", HistoryContext.Liked) },
         )
         Spacer(Modifier.height(8.dp))
         HubRow(R.drawable.ic_playlist, "Плейлисты", collection.playlists?.size) {

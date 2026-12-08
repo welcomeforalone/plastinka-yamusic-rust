@@ -604,7 +604,7 @@ fun FullPlayer(
 
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
             // Шапка 48 dp: стрелка слева, «ИГРАЕТ ИЗ» и источник по центру, «…» справа.
-            // Кнопка «…» есть, только если у трека есть действия (включён плагин).
+            // Кнопка «…» есть всегда; переход к альбому или исполнителю закрывает плеер.
             Box(Modifier.fillMaxWidth().height(48.dp).padding(start = 10.dp, end = 12.dp)) {
                 Box(
                     Modifier

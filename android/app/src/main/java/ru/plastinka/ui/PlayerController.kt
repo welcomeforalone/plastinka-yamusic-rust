@@ -137,6 +137,8 @@ class PlayerController(val controller: MediaController) {
         isWave: Boolean = false,
         /** Откуда очередь (альбом, плейлист…): попадает в локальный журнал прослушиваний. */
         source: ru.plastinka.data.HistoryContext? = null,
+        /** Нажатие в списке: старт строго с нажатого трека, без перехода к следующему играбельному. */
+        exact: Boolean = false,
     ) {
         // Пустой список или индекс вне списка: текущую очередь не трогаем.
         if (tracks.getOrNull(startIndex) == null) return
@@ -163,29 +165,60 @@ class PlayerController(val controller: MediaController) {
         // стартуем с нажатого трека или с ближайшего играбельного после него. Недоступный трек,
         // у которого копию ещё не искали, остаётся: сервис найдёт её перед воспроизведением
         // (иначе трек, до которого не докрутили, выпал бы из очереди, хотя копия у него есть).
-        val relink = ru.plastinka.data.Relink.current
-        val queueable = { t: Track -> t.playable || relink?.worthQueueing(t) == true }
-        val target = tracks.drop(startIndex).firstOrNull(queueable) ?: return
+        val queueable = ::isQueueable
+        val target = (if (exact) tracks.getOrNull(startIndex)?.takeIf(queueable) else tracks.drop(startIndex).firstOrNull(queueable))
+            ?: return
         val playable = tracks.filter(queueable)
         val index = playable.indexOfFirst { it === target }
         if (index < 0) return
         val wasWave = QueueHolder.state.value.isWave
-        if (isWave) {
-            // Волна идёт линейно и догружается по индексу: перемешивание выключаем,
-            // повтор трека начинается выключенным (повтор списка запоминаем до выхода).
-            controller.shuffleModeEnabled = false
-            if (!wasWave) listRepeat = controller.repeatMode
-            controller.repeatMode = Player.REPEAT_MODE_OFF
-        } else if (wasWave) {
-            // Повтор одного трека был волновым: у списков остаётся прежний выбор пользователя.
-            controller.repeatMode = listRepeat
-        }
+        // Повтор списка запоминаем до того, как волна его сменит.
+        if (isWave && !wasWave) listRepeat = controller.repeatMode
         QueueHolder.chosenId = if (isWave) null else target.id
         QueueHolder.set(playable, index, title, isWave, source)
         if (isWave) PlaybackService.waveQueued(playable.map { it.id })
         val items = playable.map(PlaybackService::mediaItemOf)
         controller.setMediaItems(items, index, 0)
+        // Режимы — после смены списка: ведомый «Слушать вместе» этим становится ведущим, а до
+        // этого его команда перемешивания или повтора ушла бы чужому ведущему. Меняем только
+        // отличающееся значение.
+        if (isWave) {
+            // Волна идёт линейно и догружается по индексу: перемешивания нет,
+            // повтор трека начинается выключенным.
+            if (controller.shuffleModeEnabled) controller.shuffleModeEnabled = false
+            if (controller.repeatMode != Player.REPEAT_MODE_OFF) controller.repeatMode = Player.REPEAT_MODE_OFF
+        } else if (wasWave && controller.repeatMode != listRepeat) {
+            // Повтор одного трека был волновым: у списков остаётся прежний выбор пользователя.
+            controller.repeatMode = listRepeat
+        }
         controller.prepare()
+        controller.play()
+    }
+
+    /**
+     * «Слушать» (`shuffle = false`) и «Перемешать» (`true`) в шапке списка, как `play_list` на
+     * десктопе. «Перемешать» включает режим перемешивания плеера; список остаётся в исходном
+     * порядке. При включённом режиме старт — со случайного играбельного трека, иначе с первого.
+     */
+    fun playList(
+        tracks: List<Track>,
+        title: String,
+        source: ru.plastinka.data.HistoryContext? = null,
+        shuffle: Boolean = false,
+    ) {
+        val candidates = tracks.indices.filter { i -> tracks.getOrNull(i)?.let(::isQueueable) == true }
+        if (candidates.isEmpty()) return
+        val shuffled = shuffle || controller.shuffleModeEnabled
+        val start = (if (shuffled) candidates.random() else candidates.firstOrNull()) ?: return
+        playQueue(tracks, start, title, source = source, exact = true)
+        // Порядок со стартовым треком первым строит сессия при включении режима.
+        if (shuffle && !controller.shuffleModeEnabled) controller.shuffleModeEnabled = true
+    }
+
+    /** Перейти к треку уже собранной очереди (порядок перемешивания остаётся) и играть. */
+    fun playIndex(index: Int) {
+        seekTo(index, 0)
+        if (controller.playbackState == Player.STATE_IDLE) controller.prepare()
         controller.play()
     }
 

@@ -74,7 +74,7 @@ fun ArtistTracksScreen(
                                     Modifier.weight(1f),
                                     fillWidth = true,
                                     icon = R.drawable.ic_play_filled,
-                                    onClick = { player?.playQueue(tracks, 0, name, source = source) },
+                                    onClick = { player?.playList(tracks, name, source) },
                                 )
                                 Pill(
                                     "Перемешать",
@@ -82,7 +82,7 @@ fun ArtistTracksScreen(
                                     kind = PillKind.Outline,
                                     fillWidth = true,
                                     icon = R.drawable.ic_shuffle,
-                                    onClick = { player?.playQueue(tracks.shuffled(), 0, name, source = source) },
+                                    onClick = { player?.playList(tracks, name, source, shuffle = true) },
                                 )
                             }
                         }

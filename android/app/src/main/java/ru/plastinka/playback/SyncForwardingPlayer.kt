@@ -3,6 +3,7 @@ package ru.plastinka.playback
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
@@ -117,6 +118,10 @@ internal class SyncForwardingPlayer(
 
     override fun setShuffleModeEnabled(shuffleModeEnabled: Boolean) {
         if (router.shuffle()) return
+        // Включаем перемешивание: текущий трек первым, остальные вперемешку.
+        if (shuffleModeEnabled && !wrappedPlayer.shuffleModeEnabled) {
+            (wrappedPlayer as? ExoPlayer)?.setShuffleFirst(currentMediaItemIndex)
+        }
         super.setShuffleModeEnabled(shuffleModeEnabled)
     }
 
@@ -127,19 +132,32 @@ internal class SyncForwardingPlayer(
 
     // ---- новый список: ведомый становится ведущим ----
 
+    /**
+     * ExoPlayer после `setMediaItems` ставит стартовый трек в случайное место порядка
+     * перемешивания: треки, стоящие в порядке раньше него, не сыграют. Если режим включён,
+     * порядок строится заново со стартовым (уже текущим) треком первым.
+     */
+    private fun shuffleFromCurrent() {
+        val exo = wrappedPlayer as? ExoPlayer ?: return
+        if (exo.shuffleModeEnabled) exo.setShuffleFirst(exo.currentMediaItemIndex)
+    }
+
     override fun setMediaItems(mediaItems: MutableList<MediaItem>) {
         takeOver()
         super.setMediaItems(mediaItems)
+        shuffleFromCurrent()
     }
 
     override fun setMediaItems(mediaItems: MutableList<MediaItem>, resetPosition: Boolean) {
         takeOver()
         super.setMediaItems(mediaItems, resetPosition)
+        shuffleFromCurrent()
     }
 
     override fun setMediaItems(mediaItems: MutableList<MediaItem>, startIndex: Int, startPositionMs: Long) {
         takeOver()
         super.setMediaItems(mediaItems, startIndex, startPositionMs)
+        shuffleFromCurrent()
     }
 
     override fun setMediaItem(mediaItem: MediaItem) {
