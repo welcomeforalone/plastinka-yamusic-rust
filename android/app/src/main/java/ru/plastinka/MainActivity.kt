@@ -19,6 +19,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.plastinka.ui.AppViewModel
 import ru.plastinka.ui.DarkAreas
 import ru.plastinka.ui.PlastinkaTheme
+import ru.plastinka.ui.PlayerHolder
 import ru.plastinka.ui.Pip
 import ru.plastinka.ui.RootScreen
 import ru.plastinka.ui.Tone
@@ -74,6 +75,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        // Возврат на экран: что показывает интерфейс и что в плеере (контроллер мог ещё не собраться).
+        Diagnostics.event(
+            "экран: виден, " + (PlayerHolder.current?.snapshotLine() ?: "контроллер ещё не готов"),
+        )
         (application as? PlastinkaApp)?.sync?.setForeground(true)
         // Серия дней и время: приложение открыто.
         ru.plastinka.playback.ListenTimeHolder.onVisible(true)

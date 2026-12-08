@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -108,7 +109,7 @@ fun SearchTab(
             if (top == CollectionRoute.Hub) {
                 SearchMain(model, player, onOpen = push)
             } else {
-                DetailRouteScreen(top, model, player, onBack = pop, push = push)
+                DetailRouteScreen(top, model, player, onBack = pop, push = push, below = stack.getOrNull(stack.lastIndex - 1))
             }
         }
     }
@@ -144,10 +145,34 @@ private fun SearchMain(model: AppViewModel, player: PlayerController?, onOpen: (
             slot.error != null -> ErrorState(slot.error) { model.retrySearch(tab) }
             result == null || (result.isEmpty && result.best == null) ->
                 Message("Ничего не нашлось", "Проверьте запрос или попробуйте другое слово")
-            tab == SearchKind.All -> AllResults(result, playing, player, model, onOpen)
-            else -> TypedResults(tab, slot, playing, player, model, onOpen)
+            else -> {
+                result.corrected?.let { CorrectionNote(it) }
+                if (tab == SearchKind.All) {
+                    AllResults(result, playing, player, model, onOpen)
+                } else {
+                    TypedResults(tab, slot, playing, player, model, onOpen)
+                }
+            }
         }
     }
+}
+
+/** «Показаны результаты по запросу «…»»: Яндекс исправил опечатку (как на десктопе). */
+@Composable
+private fun CorrectionNote(corrected: String) {
+    PlText(
+        "Показаны результаты по запросу «$corrected»",
+        PlType.secondary,
+        Pl.text2,
+        Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 4.dp),
+        maxLines = 1,
+    )
+}
+
+/** Кнопка Play в правом нижнем углу обложки плитки. */
+@Composable
+private fun BoxScope.TilePlay(onClick: () -> Unit) {
+    PlayButton(36.dp, playing = false, onClick = onClick, modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp))
 }
 
 private fun openAlbum(card: AlbumCard) = CollectionRoute.Album(card.id, card.displayTitle, card.coverUri)
@@ -206,8 +231,10 @@ private fun AllResults(
                 TileRow {
                     items(result.albums, key = { it.id }) { card ->
                         MediaTile(
-                            card.coverUrl("200x200"), card.id, card.displayTitle, albumSubtitle(card),
+                            card.coverUrl("200x200"), card.id, card.displayTitle,
+                            albumCaption(card, withArtists = true),
                             Modifier.width(TILE_WIDTH),
+                            overlay = { TilePlay { model.playAlbum(card) } },
                             onClick = { onOpen(openAlbum(card)) },
                         )
                     }
@@ -231,8 +258,9 @@ private fun AllResults(
                     items(result.playlists, key = { "${it.uid}:${it.kind}" }) { card ->
                         MediaTile(
                             card.coverUrl("200x200"), "${card.uid}:${card.kind}", card.title,
-                            tracksCount(card.trackCount),
+                            playlistCaption(card).ifEmpty { null },
                             Modifier.width(TILE_WIDTH),
+                            overlay = { TilePlay { model.playPlaylist(card) } },
                             onClick = { onOpen(openPlaylist(card)) },
                         )
                     }
@@ -263,21 +291,24 @@ private fun TypedResults(
             SearchKind.Track -> trackItems(result.tracks, playing, player, model, "Поиск")
             SearchKind.Album -> items(result.albums, key = { "a${it.id}" }) { card ->
                 MediaRow(
-                    card.coverUrl("100x100"), card.id, 8.dp, card.displayTitle, albumSubtitle(card),
+                    card.coverUrl("100x100"), card.id, 8.dp, card.displayTitle,
+                    albumCaption(card, withArtists = true),
                     onClick = { onOpen(openAlbum(card)) },
+                    trailing = { PlayButton(36.dp, playing = false, onClick = { model.playAlbum(card) }) },
                 )
             }
             SearchKind.Artist -> items(result.artists, key = { "r${it.id}" }) { card ->
                 MediaRow(
-                    card.coverUrl("100x100"), card.id, 24.dp, card.name, null,
+                    card.coverUrl("100x100"), card.id, 24.dp, card.name, artistNote(card),
                     onClick = { onOpen(openArtist(card)) },
                 )
             }
             else -> items(result.playlists, key = { "p${it.uid}:${it.kind}" }) { card ->
                 MediaRow(
                     card.coverUrl("100x100"), "${card.uid}:${card.kind}", 8.dp, card.title,
-                    tracksCount(card.trackCount),
+                    playlistCaption(card).ifEmpty { null },
                     onClick = { onOpen(openPlaylist(card)) },
+                    trailing = { PlayButton(36.dp, playing = false, onClick = { model.playPlaylist(card) }) },
                 )
             }
         }

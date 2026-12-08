@@ -1,5 +1,6 @@
 package ru.plastinka.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ fun ArtistTracksScreen(
     model: AppViewModel,
     player: PlayerController?,
     onBack: () -> Unit,
+    onOpenArtist: () -> Unit,
 ) {
     val loaded by model.artistTracks.collectAsStateWithLifecycle()
     val playing = rememberPlayingState(player)
@@ -56,7 +58,7 @@ fun ArtistTracksScreen(
             LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = 16.dp)) {
                 item(key = "head") {
                     Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 14.dp)) {
-                        PlText(name, PlType.body, Pl.text2, maxLines = 1)
+                        PlText(name, PlType.body, Pl.text, Modifier.clickable(onClick = onOpenArtist), maxLines = 1)
                         PlText("Все треки", PlType.hero)
                         if (state?.loaded == true) {
                             Spacer(Modifier.height(4.dp))

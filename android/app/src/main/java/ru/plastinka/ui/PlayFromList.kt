@@ -91,6 +91,48 @@ internal fun PlayerController.playFromList(
     }
 }
 
+/** Что делает нажатие на трек в «Недавно играли» листа очереди. */
+internal sealed interface HistoryTap {
+    /** Трек уже в текущей очереди: играть с него, очередь и перемешивание не трогать. */
+    class Seek(val index: Int) : HistoryTap
+
+    /** Очередь из одного этого трека с источником «История». */
+    data object Replace : HistoryTap
+
+    /** Играть нечем (копии нет, звука нет): сообщение, очередь не меняется. */
+    data object Unavailable : HistoryTap
+}
+
+/**
+ * Решает, что делать с нажатием на трек из «Недавно играли» (как `play_history` на десктопе):
+ * есть в очереди — играем с него; иначе очередь из одного трека, если ему есть чем играть.
+ * Ведомый «Слушать вместе» держит чужую очередь из присланных треков, поэтому у него — всегда новая.
+ */
+internal fun planHistoryTap(
+    item: Track,
+    queue: QueueHolder.State,
+    slave: Boolean,
+    queueable: (Track) -> Boolean,
+): HistoryTap {
+    if (!slave) {
+        val index = queue.tracks.indexOfFirst { it.id == item.id }
+        if (index >= 0) return HistoryTap.Seek(index)
+    }
+    return if (queueable(item)) HistoryTap.Replace else HistoryTap.Unavailable
+}
+
+/** Нажатие на трек в «Недавно играли»: см. [planHistoryTap]. Недоступному треку — та же подсказка, что в списках. */
+internal fun PlayerController.playFromHistory(context: Context, item: Track) {
+    val slave = SyncPlayBridge.ui.value.role == PlayRole.Slave
+    when (val tap = planHistoryTap(item, QueueHolder.state.value, slave, ::isQueueable)) {
+        is HistoryTap.Seek -> playIndex(tap.index)
+        HistoryTap.Replace ->
+            playQueue(listOf(item), 0, "История", source = HistoryContext.History, exact = true)
+        HistoryTap.Unavailable ->
+            Toast.makeText(context.applicationContext, TRACK_UNAVAILABLE_HINT, Toast.LENGTH_LONG).show()
+    }
+}
+
 /** Обработчик нажатия на строку списка для экрана: `player` может быть `null` (плеер ещё не готов). */
 @Composable
 internal fun rememberListPlayer(player: PlayerController?): (List<Track>, Int, String, HistoryContext?) -> Unit {

@@ -15,6 +15,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -457,6 +458,8 @@ fun MediaRow(
     title: String,
     subtitle: String?,
     onClick: () -> Unit,
+    /** Кнопка справа (Play у карточки); `null` — без неё. */
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     Row(
         Modifier.fillMaxWidth().height(64.dp).clickable(onClick = onClick).padding(horizontal = 16.dp),
@@ -467,6 +470,10 @@ fun MediaRow(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             PlText(title, PlType.body, maxLines = 1)
             if (subtitle != null) PlText(subtitle, PlType.secondary, Pl.text2, maxLines = 1)
+        }
+        if (trailing != null) {
+            Spacer(Modifier.width(12.dp))
+            trailing()
         }
     }
 }
@@ -483,6 +490,8 @@ fun MediaTile(
     subtitle: String?,
     modifier: Modifier = Modifier,
     subtitleLines: Int = 1,
+    /** Содержимое поверх обложки (Play в правом нижнем углу); `null` — без него. */
+    overlay: (@Composable BoxScope.() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(16.dp)
@@ -498,6 +507,7 @@ fun MediaTile(
                     contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                 )
             }
+            overlay?.invoke(this)
         }
         Spacer(Modifier.height(6.dp))
         PlText(title, PlType.secondaryStrong, maxLines = 1)

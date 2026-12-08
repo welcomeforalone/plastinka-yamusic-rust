@@ -57,6 +57,9 @@ class PlastinkaApp : Application() {
         ru.plastinka.ui.AccentState.load()
         ru.plastinka.ui.ThemeState.load()
         tokenStore = TokenStore.get(this)
+        // Снимок очереди и решение ресивера кнопок наушников: до того, как система доставит нажатие.
+        ru.plastinka.playback.QueueSnapshotStore.init(this)
+        ru.plastinka.playback.ResumeGate.init(this)
         api = YandexApi(http)
         fckCensor = FckCensor.get(http, cacheDir, filesDir, contentResolver)
         slopless = ru.plastinka.data.Slopless.get(http, cacheDir)

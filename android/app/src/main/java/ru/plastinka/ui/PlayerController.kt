@@ -10,14 +10,46 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
+import ru.plastinka.Diagnostics
 import ru.plastinka.data.Track
 import ru.plastinka.playback.PlaybackService
 import ru.plastinka.playback.QueueHolder
+import ru.plastinka.playback.currentTrack
+import ru.plastinka.playback.queueSnapshot
 import ru.plastinka.sync.PlayRole
 import ru.plastinka.sync.SyncPlayBridge
 
+/**
+ * Живой контроллер приложения. Отложенные действия (после сети) берут его в момент вызова, а не
+ * тот, что был при нажатии: активность могла пересоздаться, и прежний контроллер уже отпущен.
+ */
+object PlayerHolder {
+    @Volatile
+    var current: PlayerController? = null
+}
+
+/**
+ * Очередь можно запускать, только пока контроллер подключён к службе: команды отпущенного или
+ * отключённого контроллера пропадают, а `QueueHolder` уже показал бы новый трек.
+ */
+internal fun queueCommandsAllowed(connected: Boolean): Boolean = connected
+
 /** Обёртка над MediaController: запустить очередь, управлять воспроизведением. */
 class PlayerController(val controller: MediaController) {
+
+    init {
+        PlayerHolder.current = this
+        Diagnostics.event("контроллер: подключён (${if (controller.isConnected) "да" else "нет"}), ${snapshotLine()}")
+    }
+
+    /** Что показывает интерфейс и что в плеере: строка для журнала (расхождение помечено). */
+    fun snapshotLine(): String {
+        val queue = QueueHolder.state.value
+        return queueSnapshot(
+            queue.currentTrack(), queue.current, queue.tracks.size,
+            controller.currentMediaItem?.mediaId, controller.currentMediaItemIndex, controller.mediaItemCount,
+        ) + ", играет ${controller.isPlaying}"
+    }
 
     /** Играет ли сейчас: меняется мгновенно по событию плеера, без опроса. */
     private val _isPlaying = MutableStateFlow(controller.isPlaying)
@@ -142,6 +174,11 @@ class PlayerController(val controller: MediaController) {
     ) {
         // Пустой список или индекс вне списка: текущую очередь не трогаем.
         if (tracks.getOrNull(startIndex) == null) return
+        // Контроллер отпущен или отключён: команды пропали бы, а UI показал бы трек, которого нет в плеере.
+        if (!queueCommandsAllowed(controller.isConnected)) {
+            Diagnostics.event("очередь: отказ, контроллер не подключён (размер ${tracks.size}, волна $isWave)")
+            return
+        }
         // Волна не повторяет треки: одинаковые в первой порции отбрасываются (нажатый остаётся).
         var from = startIndex
         val tracks = if (isWave) {
@@ -174,6 +211,10 @@ class PlayerController(val controller: MediaController) {
         val wasWave = QueueHolder.state.value.isWave
         // Повтор списка запоминаем до того, как волна его сменит.
         if (isWave && !wasWave) listRepeat = controller.repeatMode
+        Diagnostics.event(
+            "очередь: запуск, размер ${playable.size}, старт $index, id ${target.id}, волна $isWave, " +
+                "контроллер подключён ${controller.isConnected}",
+        )
         QueueHolder.chosenId = if (isWave) null else target.id
         QueueHolder.set(playable, index, title, isWave, source)
         if (isWave) PlaybackService.waveQueued(playable.map { it.id })
@@ -206,6 +247,7 @@ class PlayerController(val controller: MediaController) {
         source: ru.plastinka.data.HistoryContext? = null,
         shuffle: Boolean = false,
     ) {
+        if (!queueCommandsAllowed(controller.isConnected)) return
         val candidates = tracks.indices.filter { i -> tracks.getOrNull(i)?.let(::isQueueable) == true }
         if (candidates.isEmpty()) return
         val shuffled = shuffle || controller.shuffleModeEnabled
@@ -217,6 +259,7 @@ class PlayerController(val controller: MediaController) {
 
     /** Перейти к треку уже собранной очереди (порядок перемешивания остаётся) и играть. */
     fun playIndex(index: Int) {
+        if (!queueCommandsAllowed(controller.isConnected)) return
         seekTo(index, 0)
         if (controller.playbackState == Player.STATE_IDLE) controller.prepare()
         controller.play()
@@ -251,6 +294,7 @@ class PlayerController(val controller: MediaController) {
     fun previous() = controller.seekToPrevious()
     fun seekTo(positionMs: Long) = controller.seekTo(positionMs)
     fun seekTo(index: Int, positionMs: Long) {
+        if (!queueCommandsAllowed(controller.isConnected)) return
         // Выбор из очереди — осознанный: ИИ-трек не пропускаем.
         QueueHolder.chosenId = QueueHolder.state.value.tracks.getOrNull(index)?.id
         controller.seekTo(index, positionMs)
@@ -292,6 +336,8 @@ class PlayerController(val controller: MediaController) {
     val durationMs: Long get() = controller.duration.coerceAtLeast(0)
 
     fun release() {
+        Diagnostics.event("контроллер: освобождён")
+        if (PlayerHolder.current === this) PlayerHolder.current = null
         modesScope.cancel()
         controller.release()
     }

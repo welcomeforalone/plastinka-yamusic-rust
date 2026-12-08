@@ -3,6 +3,7 @@ package ru.plastinka.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -14,26 +15,20 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.plastinka.data.AlbumCard
+import ru.plastinka.PlastinkaApp
 import ru.plastinka.data.ArtistCard
+import ru.plastinka.data.Prefs
+import ru.plastinka.data.SlopLabel
 
-/** Сколько популярных треков показываем. */
-private const val POPULAR_SHOWN = 10
-
-/** «1 альбом / 2 альбома / 5 альбомов». */
-private fun albumsCount(n: Int): String {
-    val word = when {
-        n % 100 in 11..14 -> "альбомов"
-        n % 10 == 1 -> "альбом"
-        n % 10 in 2..4 -> "альбома"
-        else -> "альбомов"
-    }
-    return "$n $word"
-}
+/** Сколько популярных треков показываем (как на десктопе); «Слушать» и очередь берут весь список. */
+private const val POPULAR_SHOWN = 5
 
 /** Экран исполнителя: шапка, популярные треки и лента альбомов. */
 @Composable
@@ -57,8 +52,10 @@ fun ArtistScreen(
     val details = state?.data
     val shownName = details?.card?.name ?: name
     val source = ru.plastinka.data.HistoryContext.Artist(id, shownName)
-    val popular = details?.popular.orEmpty().take(POPULAR_SHOWN)
+    val popular = details?.popular.orEmpty()
     val albums = details?.albums.orEmpty()
+    val aiArtist = rememberIsAiArtist(id)
+    val stats = artistStatsText(details?.card, albums.size, details?.listeners)
     val coverUrl = (details?.card?.coverUri ?: coverUri)?.takeIf { it.contains("%%") }
         ?.let { "https://${it.replace("%%", "400x400")}" }
     val error = state?.error
@@ -75,7 +72,23 @@ fun ArtistScreen(
                         count = popular.size,
                         onPlay = { player?.playList(popular, shownName, source) },
                         onShuffle = { player?.playList(popular, shownName, source, shuffle = true) },
-                        subtitle = albums.size.takeIf { it > 0 }?.let { albumsCount(it) },
+                        subtitleContent = {
+                            Column {
+                                if (stats.isNotEmpty()) {
+                                    PlText(stats, PlType.secondary.copy(fontFeatureSettings = "tnum"), Pl.text2)
+                                }
+                                if (aiArtist) {
+                                    Row(
+                                        Modifier.padding(top = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        AiTag()
+                                        PlText("по данным slopless.art", PlType.secondary, Pl.text2)
+                                    }
+                                }
+                            }
+                        },
                         // Пока список понравившихся исполнителей неизвестен, сердце не показываем.
                         titleAction = likedArtists.artists?.let { list ->
                             {
@@ -107,7 +120,7 @@ fun ArtistScreen(
                             item {
                                 SectionHeader("Популярные треки", bottom = 4.dp, link = "Все треки", onAll = onOpenAllTracks)
                             }
-                            trackItems(popular, playing, player, model, shownName, source)
+                            trackItems(popular, playing, player, model, shownName, source, shown = POPULAR_SHOWN)
                         }
                         if (albums.isNotEmpty()) {
                             item { SectionHeader("Альбомы") }
@@ -121,7 +134,7 @@ fun ArtistScreen(
                                             card.coverUrl("200x200"),
                                             card.id,
                                             card.displayTitle,
-                                            card.year?.toString(),
+                                            albumCaption(card, withArtists = false),
                                             Modifier.width(140.dp),
                                             onClick = { onOpenAlbum(card) },
                                         )
@@ -140,4 +153,17 @@ fun ArtistScreen(
 @Composable
 private fun SectionHeader(text: String) {
     PlText(text, PlType.title, modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 8.dp))
+}
+
+/**
+ * Исполнитель отмечен как ИИ (Slopless включён и ответ получен). Данные просим при показе;
+ * экран перерисовывается, когда ответ пришёл (`version`).
+ */
+@Composable
+private fun rememberIsAiArtist(id: String): Boolean {
+    if (!Prefs.slopless) return false
+    val slop = (LocalContext.current.applicationContext as? PlastinkaApp)?.slopless ?: return false
+    val version by slop.version.collectAsStateWithLifecycle()
+    LaunchedEffect(id) { slop.wantArtists(listOf(id)) }
+    return version >= 0 && slop.artistLabel(id) == SlopLabel.Ai
 }

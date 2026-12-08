@@ -22,6 +22,7 @@ import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.CancellationException
@@ -33,6 +34,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import ru.plastinka.Diagnostics
 import ru.plastinka.PlastinkaApp
@@ -61,6 +63,9 @@ import ru.plastinka.sync.SyncPlayerPort
 class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
+
+    /** Сам плеер (без обёртки «Слушать вместе»): снимок очереди и продолжение читают его состояние. */
+    private var exo: ExoPlayer? = null
 
     /** «Слушать вместе»: логика ведущего и ведомого; события связи приходят на главном потоке. */
     private var sync: SyncPlayback? = null
@@ -132,7 +137,44 @@ class PlaybackService : MediaSessionService() {
 
         /** «Не нравится» на последнем треке: ждём порцию и переходим к первому новому. */
         @Volatile
-        var advanceOnAppend = false
+        private var advance = false
+
+        /** Меняется только через сеттер: состояние ждущей волны сразу доходит до экрана. */
+        var advanceOnAppend: Boolean
+            get() = advance
+            set(value) {
+                advance = value
+                QueueHolder.setWaveWaiting(value)
+            }
+
+        /** Волна восстановлена из снимка: её сессия могла устареть на сервере (до первой удачной порции). */
+        @Volatile
+        var restored = false
+
+        /** Продолжение волны из снимка: прежняя сессия и уже бывшие треки; новая сессия начнётся, если эта устарела. */
+        fun restore(snap: WaveSnap?, ids: List<String>) {
+            reset()
+            session = snap?.session?.takeIf { it.isNotEmpty() }
+            batchId = snap?.batchId
+            from = snap?.from
+            restored = true
+            resetSeen(ids)
+        }
+
+        /** Всё состояние волны с нуля: служба пересоздана или уничтожена, прежняя сессия не нужна. */
+        fun reset() {
+            session = null
+            batchId = null
+            from = null
+            started = false
+            gen += 1
+            previousTrack = null
+            startedAtMs = null
+            dislikeSkip = false
+            advanceOnAppend = false
+            restored = false
+            resetSeen(emptyList())
+        }
 
         /** Запросить догрузку (выставляет сервис, пока он жив). */
         @Volatile
@@ -142,6 +184,10 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         Diagnostics.event("служба воспроизведения: запущена")
+        // Новый плеер пуст: очередь и состояние волны прежней службы к нему не относятся.
+        // Восстановление очереди (если будет) идёт позже, уже после этого сброса.
+        QueueHolder.clear()
+        Wave.reset()
 
         // Источник данных: plastinka://track/<id> решается в сетевой адрес —
         // сначала FckCensor, потом поток Яндекса. Звук только потоком; единственное
@@ -174,11 +220,16 @@ class PlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
 
+        exo = player
+        instance = this
         player.addListener(object : Player.Listener {
             /** Текущий трек сменился, но ещё не зазвучал: в журнал он попадёт, когда пойдёт звук. */
             private var pendingLog = false
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                // Снимок очереди: на паузе сразу, пока играет — раз в несколько секунд.
+                mainHandler.removeCallbacks(snapshotTicker)
+                if (isPlaying) mainHandler.postDelayed(snapshotTicker, SNAPSHOT_EVERY_MS) else saveSnapshot(player)
                 if (isPlaying) {
                     // Трек зазвучал: счётчик пропусков сломанных треков начинается заново.
                     skips = 0
@@ -223,6 +274,17 @@ class PlaybackService : MediaSessionService() {
                 }
             }
 
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                Diagnostics.event(
+                    "плеер: играть $playWhenReady, причина ${playWhenReadyReasonName(reason)}, " +
+                        "состояние ${player.playbackState}, приостановка ${player.playbackSuppressionReason}",
+                )
+            }
+
+            override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+                Diagnostics.event("плеер: приостановка звука, код $playbackSuppressionReason")
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 // Всё восстановление синхронно: иначе Media3 успеет снять сервис с переднего плана.
                 handleError(player, error)
@@ -245,9 +307,22 @@ class PlaybackService : MediaSessionService() {
                 // Слева направо — вперёд; кнопка «Назад» (SEEK на меньший индекс) — назад.
                 lastForward = reason != Player.MEDIA_ITEM_TRANSITION_REASON_SEEK || index >= lastIndex
                 lastIndex = index
-                QueueHolder.setCurrent(index)
+                // Показываем тот трек, что реально в плеере: индекс сверяется по id элемента.
+                // Не нашёлся в очереди (ведомый собирает очередь руками, прежняя очередь ещё не
+                // заменена) — индекс очереди не трогаем, расхождение уходит в журнал.
+                val queueNow = QueueHolder.state.value
+                val shown = reconcileIndex(queueNow.tracks, index, player.currentMediaItem?.mediaId)
+                val shownIndex = shown ?: queueNow.current
+                QueueHolder.setCurrent(shownIndex)
+                Diagnostics.event(
+                    "трек: переход ($reason), " + queueSnapshot(
+                        queueNow.tracks.getOrNull(shownIndex), shownIndex, queueNow.tracks.size,
+                        player.currentMediaItem?.mediaId, index, player.mediaItemCount,
+                    ) + ", волна ${queueNow.isWave}, перемешивание ${player.shuffleModeEnabled}",
+                )
                 // Slopless: проверить трек после того, как переход закончит обрабатываться.
                 mainHandler.post { slopCheck(player) }
+                saveSnapshot(player)
                 applyNormalization()
                 wantAhead(player)
                 reportBegin()
@@ -454,7 +529,7 @@ class PlaybackService : MediaSessionService() {
 
         private fun title(): String {
             val peer = (app.sync.service.ui.value.link as? LinkState.Linked)?.peer?.name
-            return if (peer != null) "Слушаю с $peer" else "Слушаю вместе"
+            return togetherQueueTitle(peer)
         }
 
         override fun startRemote(track: Track, next: Track?, positionMs: Long, play: Boolean) {
@@ -547,6 +622,244 @@ class PlaybackService : MediaSessionService() {
         override fun setLike(trackId: String, liked: Boolean) = QueueHolder.setLike(trackId, liked)
     }
 
+    // ------------------------------------------------------ снимок очереди и продолжение с наушников
+
+    /** Раз в несколько секунд игры обновляет снимок (позиция меняется). Главный поток. */
+    private val snapshotTicker = object : Runnable {
+        override fun run() {
+            val player = exo ?: return
+            if (!player.isPlaying) return
+            saveSnapshot(player)
+            mainHandler.postDelayed(this, SNAPSHOT_EVERY_MS)
+        }
+    }
+
+    /**
+     * Записать снимок очереди (метаданные, правило 1): в фоне и атомарно. Не пишем при чужой очереди
+     * ведомого «Слушать вместе», без подтверждённой подписки (после выхода и потери Плюса файл
+     * удаляется) и для пустой очереди. Главный поток.
+     */
+    private fun saveSnapshot(player: Player) {
+        if (isSlave || AccountHolder.uid == null) return
+        val state = QueueHolder.state.value
+        val playingId = player.currentMediaItem?.mediaId
+        val position = if (playingId != null && playingId == state.currentTrack()?.id) player.currentPosition else 0L
+        val wave = if (state.isWave) WaveSnap(Wave.session, Wave.batchId, Wave.from) else null
+        QueueSnapshotStore.windowed(
+            state.tracks, state.current, position, state.title, state.context, state.isWave, wave,
+        )?.let(QueueSnapshotStore::saveAsync)
+    }
+
+    /** Вернул ли отказ-«ничего не играть» для future продолжения. */
+    private class ResumeRefused(reason: String) : Exception(reason)
+
+    /** Проверка Плюса по сети, как при входе (`account/status`). Любой сбой, кроме 401, — «сети нет». */
+    private suspend fun checkPlus(token: String): PlusCheck {
+        val status = withTimeoutOrNull(RESUME_CHECK_TIMEOUT_MS) {
+            try {
+                app.api.accountStatus(token)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ru.plastinka.data.YandexApi.UnauthorizedException) {
+                return@withTimeoutOrNull e
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return when (status) {
+            null -> PlusCheck.Network
+            is ru.plastinka.data.AccountInfo -> if (status.hasPlus) PlusCheck.Plus(status.uid) else PlusCheck.NoPlus
+            else -> PlusCheck.Unauthorized
+        }
+    }
+
+    /**
+     * Решение о продолжении (правило 2) и сам снимок: фон; результат отдаётся на главном потоке.
+     * Подписка подтверждена — `AccountHolder.allow`, очередь в `QueueHolder` и состояние волны уже
+     * применены, и вызывается [onItems]. Иначе — сообщение и [onRefused]; плеер не трогается.
+     */
+    private fun resumeAsync(
+        onItems: (MediaSession.MediaItemsWithStartPosition) -> Unit,
+        onRefused: (String) -> Unit,
+        fromWindow: Boolean = false,
+    ) {
+        // Из окна подписку уже проверил экран входа: сеть не нужна (см. [trustedPlusCheck]). Главный поток.
+        val trusted = trustedPlusCheck(fromWindow, AccountHolder.uid)
+        scope.launch {
+            val snapshot = QueueSnapshotStore.read()
+            val token = app.tokenStore.load()
+            val check = when {
+                snapshot == null || token == null -> PlusCheck.Skipped
+                trusted != null -> trusted
+                else -> checkPlus(token)
+            }
+            val decision = resumeDecision(snapshot != null, token != null, check)
+            mainHandler.post {
+                val player = exo
+                // Пока читали снимок, пользователь вышел из аккаунта: подтверждение устарело.
+                val stale = trusted is PlusCheck.Plus && AccountHolder.uid != trusted.uid
+                when {
+                    decision is ResumeDecision.Play && snapshot != null && player != null && stale ->
+                        onRefused("вход сброшен")
+                    decision is ResumeDecision.Play && snapshot != null && player != null -> {
+                        if (trusted == null) ResumeGate.setPlus(true)
+                        if (player.mediaItemCount > 0 || isSlave ||
+                            (fromWindow && QueueHolder.state.value.tracks.isNotEmpty())
+                        ) {
+                            // Пока проверяли, в плеере уже что-то появилось: чужую очередь не затираем.
+                            Diagnostics.event("продолжение: в плеере уже есть очередь, снимок не применён")
+                            onRefused("очередь уже есть")
+                        } else {
+                            if (AccountHolder.uid != decision.uid) AccountHolder.allow(decision.uid)
+                            Diagnostics.event(
+                                "продолжение: очередь из снимка (${snapshot.tracks.size} треков, волна ${snapshot.isWave})",
+                            )
+                            onItems(applyRestore(snapshot))
+                        }
+                    }
+                    decision is ResumeDecision.Refuse -> {
+                        if (check == PlusCheck.NoPlus) ResumeGate.setPlus(false)
+                        Diagnostics.event("продолжение: отказ (${decision.reason})")
+                        // Из окна пользователь ничего не нажимал: без тоста, только журнал.
+                        if (!fromWindow) toastLong(decision.message)
+                        onRefused(decision.reason)
+                    }
+                    else -> onRefused("служба остановлена")
+                }
+            }
+        }
+    }
+
+    /** Применить снимок: очередь приложения, состояние волны и список для плеера. Главный поток. */
+    private fun applyRestore(s: QueueSnapshot): MediaSession.MediaItemsWithStartPosition {
+        QueueHolder.set(s.tracks, s.index, s.title, s.isWave, s.context)
+        // Трек, к которому вернулись сами, Slopless не пропускает; в волне выбор не фиксируется.
+        QueueHolder.chosenId = if (s.isWave) null else s.current?.id
+        if (s.isWave) Wave.restore(s.wave, s.tracks.map { it.id })
+        return MediaSession.MediaItemsWithStartPosition(s.tracks.map(::mediaItemOf), s.index, s.positionMs)
+    }
+
+    /** Future для `onPlaybackResumption`: упавший future Media3 переживает (Play на пустом плеере, без звука). */
+    private fun resumeFuture(): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+        val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+        resumeAsync(
+            onItems = { items ->
+                future.set(items)
+                scheduleSettle()
+            },
+            onRefused = { reason ->
+                future.setException(ResumeRefused(reason))
+                // Media3 после отказа всё равно нажмёт Play на пустом плеере: возвращаем паузу и убираем уведомление.
+                mainHandler.post {
+                    exo?.playWhenReady = false
+                    settleResume()
+                }
+            },
+        )
+        return future
+    }
+
+    /**
+     * Восстановить последнюю очередь в плеер, не запуская звук (для обычного открытия приложения).
+     * Вызывается из окна после проверки подписки на экране входа: повторного запроса статуса нет
+     * (правило 2 соблюдено через `AccountHolder.uid`). Очередь, уже стоящую в плеере, не затирает.
+     * Результат `true` — очередь стоит в плеере на паузе. Главный поток.
+     */
+    fun restoreLastQueue(play: Boolean = false): ListenableFuture<Boolean> {
+        val future = SettableFuture.create<Boolean>()
+        resumeAsync(
+            onItems = { items ->
+                val player = exo
+                if (player == null) {
+                    future.set(false)
+                } else {
+                    player.setMediaItems(items.mediaItems, items.startIndex, items.startPositionMs)
+                    // Без звука не готовим: поток не открывается, сеть не нужна, ошибок при открытии нет.
+                    // Play на неготовом плеере Media3 сам вызывает prepare().
+                    if (play) player.prepare()
+                    player.playWhenReady = play
+                    future.set(true)
+                }
+            },
+            onRefused = { future.set(false) },
+            fromWindow = true,
+        )
+        return future
+    }
+
+    // Служба поднята ресивером как служба переднего плана: уведомление нужно сразу, а настоящего
+    // (Media3) может и не быть, если очередь не продолжилась. Без него система через несколько секунд
+    // убила бы приложение (ForegroundServiceDidNotStartInTimeException).
+    private var placeholderShown = false
+    private val settleRunnable = Runnable { settleResume() }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == Intent.ACTION_MEDIA_BUTTON && ResumeGate.foregroundRequested) {
+            ResumeGate.foregroundRequested = false
+            showResumePlaceholder()
+        }
+        return super.onStartCommand(intent, flags, startId)
+    }
+
+    private fun showResumePlaceholder() {
+        try {
+            val manager = getSystemService(android.app.NotificationManager::class.java)
+            manager?.createNotificationChannel(
+                android.app.NotificationChannel(
+                    RESUME_CHANNEL, "Продолжение воспроизведения", android.app.NotificationManager.IMPORTANCE_LOW,
+                ),
+            )
+            val notification = androidx.core.app.NotificationCompat.Builder(this, RESUME_CHANNEL)
+                .setSmallIcon(R.drawable.ic_stat_plastinka)
+                .setContentTitle("Plastinka")
+                .setContentText("Продолжаем воспроизведение…")
+                .setOngoing(true)
+                .setForegroundServiceBehavior(androidx.core.app.NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+                .build()
+            androidx.core.app.ServiceCompat.startForeground(
+                this, RESUME_NOTIFICATION_ID, notification,
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+            )
+            placeholderShown = true
+            // Запас на случай, если ни успех, ни отказ не придут (сеть висит).
+            mainHandler.postDelayed(settleRunnable, RESUME_SAFETY_MS)
+        } catch (e: Exception) {
+            Diagnostics.event("продолжение: уведомление не показано: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** Через короткую паузу после успеха: Media3 уже показал своё уведомление. */
+    private fun scheduleSettle() {
+        mainHandler.removeCallbacks(settleRunnable)
+        mainHandler.postDelayed(settleRunnable, SETTLE_DELAY_MS)
+    }
+
+    /**
+     * Убрать временное уведомление. Играет очередь — остаётся уведомление Media3. Ничего не играет —
+     * выходим с переднего плана и останавливаем службу.
+     */
+    private fun settleResume() {
+        mainHandler.removeCallbacks(settleRunnable)
+        if (!placeholderShown) {
+            // Служба поднята без уведомления (обычный запуск), а играть нечего: пусть не висит.
+            exo?.let { if (it.mediaItemCount == 0 && !it.playWhenReady) stopSelf() }
+            return
+        }
+        placeholderShown = false
+        val player = exo ?: return
+        val manager = getSystemService(android.app.NotificationManager::class.java)
+        val showing = player.mediaItemCount > 0 &&
+            player.playbackState != Player.STATE_IDLE && player.playbackState != Player.STATE_ENDED
+        if (showing) {
+            if (!player.playWhenReady) stopForeground(STOP_FOREGROUND_DETACH)
+            manager?.cancel(RESUME_NOTIFICATION_ID)
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            manager?.cancel(RESUME_NOTIFICATION_ID)
+            if (!player.playWhenReady) stopSelf()
+        }
+    }
+
     // ------------------------------------------------------ кнопки системного плеера
 
     /** Разрешает контроллерам наши команды и выполняет их. */
@@ -564,6 +877,16 @@ class PlaybackService : MediaSessionService() {
                 .setAvailableSessionCommands(commands)
                 .build()
         }
+
+        /**
+         * Play на наушниках (или у системы), когда в плеере пусто: продолжаем сохранённую очередь, но
+         * только после проверки Плюса по сети (правило 2). В Media3 1.5.1 сигнатура без признака
+         * «для воспроизведения»: этот вызов бывает только из запроса Play.
+         */
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = resumeFuture()
 
         override fun onCustomCommand(
             session: MediaSession,
@@ -1234,7 +1557,17 @@ class PlaybackService : MediaSessionService() {
             val applied: Int
             try {
                 val queueIds = snap.state.tracks.take(snap.state.current + 1).map(app.api::waveTrackId)
-                val batch = app.api.waveTracks(token, snap.session.orEmpty(), queueIds)
+                // Сессии нет (снимок без неё) или восстановленная сессия устарела на сервере (ошибка 4xx, кроме
+                // 401 и 429) — как `unknownSession`: начинаем новую с теми же настройками, без сообщений.
+                val batch = if (snap.session.isNullOrEmpty()) {
+                    null
+                } else {
+                    try {
+                        app.api.waveTracks(token, snap.session, queueIds)
+                    } catch (e: ru.plastinka.data.YandexApi.HttpStatusException) {
+                        if (Wave.restored && e.code in 400..499 && e.code != 401 && e.code != 429) null else throw e
+                    }
+                }
                 // Сессия кончилась: новая с нуля (с выбранными настройками), её треки догружаем.
                 val ready = batch ?: app.api.startWave(token, Prefs.waveSettings.seeds())
                 val renewed = batch == null
@@ -1260,7 +1593,14 @@ class PlaybackService : MediaSessionService() {
             }
             empty++
             if (empty > MAX_EMPTY) {
-                onMain { giveUpWaiting(player) }
+                onMain {
+                    giveUpWaiting(player)
+                    // Не ждали порцию, но и следующего трека нет: «Далее» честно скажет «пока неизвестно».
+                    val queue = QueueHolder.state.value
+                    if (queue.isWave && queue.tracks.size <= queue.current + 1) {
+                        QueueHolder.setWaveBlocked()
+                    }
+                }
                 return
             }
         }
@@ -1283,6 +1623,8 @@ class PlaybackService : MediaSessionService() {
             Wave.batchId = batch.batchId
             if (batch.from != null) Wave.from = batch.from
         }
+        // Порция принята: восстановленная сессия (или новая вместо неё) рабочая.
+        Wave.restored = false
         val fresh = batch.tracks.filter { Wave.markSeen(it.id) }
         Log.i(TAG, "волна: порция ${batch.tracks.size} треков, новых ${fresh.size}")
         if (fresh.isEmpty()) return 0
@@ -1303,6 +1645,7 @@ class PlaybackService : MediaSessionService() {
     private fun giveUpWaiting(player: Player) {
         if (!Wave.advanceOnAppend) return
         Wave.advanceOnAppend = false
+        QueueHolder.setWaveBlocked()
         Diagnostics.event("волна: новых треков нет, ждать порцию перестали")
         toast("Волна пока не нашла новых треков. Попробуйте позже")
         val state = player.playbackState
@@ -1419,6 +1762,7 @@ class PlaybackService : MediaSessionService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
         Diagnostics.event("приложение смахнули из списка (музыка играла: ${player?.playWhenReady == true})")
+        exo?.let { saveSnapshot(it) }
         if (player == null || !player.playWhenReady) {
             stopSelf()
         }
@@ -1426,6 +1770,10 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         Diagnostics.event("служба воспроизведения: остановлена")
+        // Очередь на диск до сброса: с неё продолжит кнопка наушников.
+        exo?.let { saveSnapshot(it) }
+        exo = null
+        instance = null
         // Учёт времени: остановка звука и запись файла (в фоне, процесс живёт дальше).
         ListenTimeHolder.onPlayingChanged(false)
         ListenTimeHolder.flush()
@@ -1446,11 +1794,28 @@ class PlaybackService : MediaSessionService() {
             release()
             mediaSession = null
         }
+        // Плеера нет: очередь в интерфейсе без него — неправда.
+        QueueHolder.clear()
+        Wave.reset()
         super.onDestroy()
     }
 
     companion object {
         private const val TAG = "PlaybackService"
+
+        /** Службы, пока она жива: нужна, чтобы восстановить очередь без воспроизведения. */
+        @Volatile
+        var instance: PlaybackService? = null
+            private set
+
+        /** Как часто обновлять снимок, пока играет музыка. */
+        private const val SNAPSHOT_EVERY_MS = 12_000L
+
+        private const val RESUME_CHANNEL = "plastinka_resume"
+        private const val RESUME_NOTIFICATION_ID = 2002
+        private const val RESUME_CHECK_TIMEOUT_MS = 15_000L
+        private const val SETTLE_DELAY_MS = 1_500L
+        private const val RESUME_SAFETY_MS = 40_000L
 
         /** Сколько следующих треков очереди готовим заранее (поиск копий). */
         private const val RELINK_AHEAD = 3
@@ -1524,6 +1889,17 @@ class PlaybackService : MediaSessionService() {
             Wave.dislikeSkip = true
             Wave.advanceOnAppend = waitForNext
             if (waitForNext) Wave.requestTopUp?.invoke()
+        }
+
+        /** Причина смены `playWhenReady` словами (для журнала). */
+        fun playWhenReadyReasonName(reason: Int): String = when (reason) {
+            Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST -> "пользователь"
+            Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> "потерян аудиофокус"
+            Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY -> "наушники отключены"
+            Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE -> "внешняя команда"
+            Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM -> "конец трека"
+            Player.PLAY_WHEN_READY_CHANGE_REASON_SUPPRESSED_TOO_LONG -> "приостановка слишком долгая"
+            else -> "код $reason"
         }
 
         fun mediaItemOf(track: Track): MediaItem =

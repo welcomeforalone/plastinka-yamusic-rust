@@ -1,6 +1,5 @@
 package ru.plastinka.data
 
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -9,7 +8,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonObject
 import okhttp3.Call
@@ -30,6 +28,7 @@ import kotlin.coroutines.resumeWithException
 enum class LyricsSource(val title: String) {
     Yandex("Яндекс"),
     LrcLib("LRCLib"),
+    Genius("Genius"),
 }
 
 /** Найденный текст: хотя бы одно из полей непусто. */
@@ -39,25 +38,36 @@ data class Lyrics(
     val synced: List<LyricLine>?,
     /** Обычный текст. */
     val plain: String?,
+    /** Адрес страницы песни (только Genius, для кнопки «Открыть»). */
+    val url: String? = null,
 )
 
 /** Чем кончился поиск текста (ошибки — исключением [LyricsException]). */
 sealed interface LyricsResult {
     data class Found(val lyrics: Lyrics) : LyricsResult
-    /** Трек без слов (LRCLib). */
+    /** Трек без слов (LRCLib, Genius). */
     data object Instrumental : LyricsResult
     /** Текста нет ни в одном источнике. */
     data object Missing : LyricsResult
 }
 
-/** Ошибка получения текста; `message` — готовый текст для экрана. */
-class LyricsException(message: String) : Exception(message)
+/**
+ * Ошибка получения текста; `message` — готовый текст для экрана. [relogin] — токен не принят
+ * (401): нужен повторный вход, Genius в этом случае не спрашиваем.
+ */
+class LyricsException(message: String, val relogin: Boolean = false) : Exception(message)
+
+/** Текст ошибки «войдите заново». */
+internal const val LYRICS_RELOGIN = "Войдите в аккаунт заново"
+
+/** Текст ошибки «сервис прислал не то». */
+internal const val LYRICS_BAD_ANSWER = "Сервис текстов прислал непонятный ответ"
 
 /**
- * Тексты песен: Яндекс и LRCLib. Только метаданные, звук не участвует.
+ * Тексты песен: Яндекс, LRCLib и Genius. Только метаданные, звук не участвует.
  * Кэш — только в памяти (последние [CACHE_SIZE] треков), на диск ничего не
- * пишется; ошибки не кэшируются. Токен уходит одному хосту — api.music.yandex.net;
- * ссылка на файл текста и LRCLib получают запрос без токена.
+ * пишется; в кэш идёт итог без единой ошибки. Токен уходит одному хосту — api.music.yandex.net;
+ * ссылка на файл текста, LRCLib и Genius получают запрос без токена пользователя.
  */
 class LyricsRepository(
     http: OkHttpClient,
@@ -66,102 +76,83 @@ class LyricsRepository(
     // Общий пул соединений, но свой общий потолок времени на запрос.
     private val http = http.newBuilder().callTimeout(20, TimeUnit.SECONDS).build()
     private val json = Json { ignoreUnknownKeys = true }
+    private val genius = GeniusSource(http, GENIUS_TOKEN, USER_AGENT)
 
-    private val cache = object : LinkedHashMap<String, LyricsResult>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LyricsResult>?): Boolean =
-            size > CACHE_SIZE
-    }
+    private val cache = LyricsCache(CACHE_SIZE)
 
-    /**
-     * Ключ кэша: результат зависит от того, ищем ли мы в LRCLib. Поэтому смена
-     * настройки не оставляет устаревший ответ: «нет текста» без LRCLib и
-     * найденное в LRCLib лежат под разными ключами.
-     */
-    private fun cacheKey(trackId: String, lrclib: Boolean): String = (if (lrclib) "L:" else "Y:") + trackId
-
-    /** Из памяти, если трек недавно искали (с нынешней настройкой LRCLib). */
-    fun cached(trackId: String): LyricsResult? =
-        synchronized(cache) { cache[cacheKey(trackId, Prefs.lyricsLrclib)] }
-
-    /**
-     * Ищет текст по источникам в порядке [SOURCE_ORDER]. Найден — отдаём
-     * сразу; иначе «без слов» важнее ошибки, ошибка важнее «текста нет»
-     * (чтобы сбой сети не выдавался за отсутствие текста).
-     */
-    suspend fun load(track: Track, yandexId: String = track.id): LyricsResult {
-        // Настройка читается один раз: ключ кэша и список источников согласованы.
+    /** Из памяти, если трек недавно искали (с нынешними настройками источников). */
+    fun cached(trackId: String): LyricsResult? {
         val lrclib = Prefs.lyricsLrclib
-        val key = cacheKey(track.id, lrclib)
-        synchronized(cache) { cache[key] }?.let { return it }
-        var error: LyricsException? = null
-        var instrumental = false
-        for (source in sources(lrclib)) {
-            try {
-                when (val result = fetch(source, track, yandexId)) {
-                    is LyricsResult.Found -> {
-                        put(key, result)
-                        return result
-                    }
-                    LyricsResult.Instrumental -> instrumental = true
-                    LyricsResult.Missing -> {}
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: LyricsException) {
-                if (error == null) error = e
-            }
-        }
-        if (instrumental) {
-            put(key, LyricsResult.Instrumental)
-            return LyricsResult.Instrumental
-        }
-        if (error != null) throw error
-        put(key, LyricsResult.Missing)
-        return LyricsResult.Missing
+        val genius = Prefs.lyricsGenius
+        return cache.get(lyricsCacheKey(lrclib, genius, trackId))
     }
 
-    private fun put(key: String, result: LyricsResult) {
-        synchronized(cache) { cache[key] = result }
+    /**
+     * Ищет текст по источникам (см. [resolve]). [yandexId] и [hint] — трек, текст которого
+     * спрашиваем у Яндекса: у недоступного трека это его копия и подсказка копии (не оригинала).
+     * LRCLib и Genius ищут по показанному [track].
+     */
+    suspend fun load(track: Track, yandexId: String = track.id, hint: LyricsHint? = track.lyrics): LyricsResult {
+        // Настройки читаются один раз: ключ кэша и список источников согласованы.
+        val lrclib = Prefs.lyricsLrclib
+        val genius = Prefs.lyricsGenius
+        return cache.load(lyricsCacheKey(lrclib, genius, track.id)) {
+            resolveRun(
+                hint, lrclib, genius,
+                fromYandex = { guard { fromYandex(yandexId, hint) } },
+                fromLrclib = { guard { fromLrcLib(track) } },
+                fromGenius = { guard { fromGenius(track) } },
+            )
+        }
     }
 
-    private suspend fun fetch(source: LyricsSource, track: Track, yandexId: String): LyricsResult =
+    /** Один источник в потоке ввода-вывода; сбои сети и разбора — [LyricsException]. */
+    private suspend fun guard(block: suspend () -> LyricsResult): LyricsResult =
         withContext(Dispatchers.IO) {
             try {
-                when (source) {
-                    LyricsSource.Yandex -> fromYandex(yandexId)
-                    LyricsSource.LrcLib -> fromLrcLib(track)
-                }
+                block()
             } catch (e: IOException) {
                 throw LyricsException("Не удалось загрузить текст. Проверьте соединение")
             } catch (e: IllegalArgumentException) {
                 // Ломаный JSON или адрес: сервис прислал не то.
-                throw LyricsException(BAD_ANSWER)
+                throw LyricsException(LYRICS_BAD_ANSWER)
             }
         }
 
     // ------------------------------------------------------------- Яндекс
 
-    /** Сначала с метками времени; нет меток — обычный текст. */
-    private suspend fun fromYandex(trackId: String): LyricsResult {
+    /**
+     * Форматы по подсказке: без подсказки спрашиваем оба. Сначала с метками времени; пришёл
+     * текст без меток — обычный. Как `yandex` на десктопе.
+     */
+    private suspend fun fromYandex(trackId: String, hint: LyricsHint?): LyricsResult {
         if (!YandexApi.isNumericId(trackId)) return LyricsResult.Missing
-        yandexText(trackId, "LRC")?.let { text ->
-            val lines = LrcParser.parse(text)
-            return if (lines.isNotEmpty()) {
-                LyricsResult.Found(Lyrics(LyricsSource.Yandex, lines, null))
-            } else {
-                // Пришёл текст без меток: показываем как обычный.
-                LyricsResult.Found(Lyrics(LyricsSource.Yandex, null, text))
+        val trySynced = hint?.synced ?: true
+        val tryPlain = hint?.text ?: true
+        if (trySynced) {
+            yandexText(trackId, "LRC")?.let { text ->
+                val lines = LrcParser.parse(text)
+                return if (lines.isNotEmpty()) {
+                    LyricsResult.Found(Lyrics(LyricsSource.Yandex, lines, null))
+                } else {
+                    // Пришёл текст без меток: показываем как обычный.
+                    LyricsResult.Found(Lyrics(LyricsSource.Yandex, null, text))
+                }
             }
         }
-        yandexText(trackId, "TEXT")?.let {
-            return LyricsResult.Found(Lyrics(LyricsSource.Yandex, null, it))
+        if (tryPlain) {
+            yandexText(trackId, "TEXT")?.let {
+                return LyricsResult.Found(Lyrics(LyricsSource.Yandex, null, it))
+            }
         }
         return LyricsResult.Missing
     }
 
+    // ------------------------------------------------------------- Яндекс (запросы)
+
     /** Текст в формате `format` (`LRC` или `TEXT`); `null` — текста нет. */
     private suspend fun yandexText(trackId: String, format: String): String? {
-        val token = tokenProvider() ?: throw LyricsException("Войдите в аккаунт заново")
+        val token = tokenProvider() ?: throw LyricsException(LYRICS_RELOGIN, relogin = true)
         val ts = System.currentTimeMillis() / 1000
         val url = "${YandexApi.API_BASE}/tracks/$trackId/lyrics?format=$format&timeStamp=$ts" +
             "&sign=${YandexApi.urlEncode(sign(trackId, ts))}"
@@ -172,7 +163,7 @@ class LyricsRepository(
             .build()
         val link = http.newCall(request).await().use { resp ->
             when {
-                resp.code == 401 -> throw LyricsException("Войдите в аккаунт заново")
+                resp.code == 401 -> throw LyricsException(LYRICS_RELOGIN, relogin = true)
                 // Нет текста или нет прав на него: не «токен не действует».
                 resp.code == 404 || resp.code == 403 -> return null
                 !resp.isSuccessful -> throw serverError(resp.code)
@@ -197,11 +188,11 @@ class LyricsRepository(
         val result = root["result"] as? JsonObject
         if (result == null) {
             if (root["error"] != null) return null
-            throw LyricsException(BAD_ANSWER)
+            throw LyricsException(LYRICS_BAD_ANSWER)
         }
         val link = (result["downloadUrl"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
         // Чужой хост или не https: такую ссылку не открываем.
-        if (!YandexApi.allowedUrl(link)) throw LyricsException(BAD_ANSWER)
+        if (!YandexApi.allowedUrl(link)) throw LyricsException(LYRICS_BAD_ANSWER)
         return link
     }
 
@@ -213,7 +204,7 @@ class LyricsRepository(
             }
             java.util.Base64.getEncoder().encodeToString(mac.doFinal("$trackId$ts".toByteArray()))
         } catch (e: GeneralSecurityException) {
-            throw LyricsException(BAD_ANSWER)
+            throw LyricsException(LYRICS_BAD_ANSWER)
         }
 
     // -------------------------------------------------------------- LRCLib
@@ -221,7 +212,8 @@ class LyricsRepository(
     /** Точное совпадение `/get`, при 404 — `/search`. Запрос без токена. */
     private suspend fun fromLrcLib(track: Track): LyricsResult {
         val title = track.title.trim()
-        val artist = track.artistNames.trim()
+        // LRCLib сверяет одного исполнителя: первого, как на десктопе.
+        val artist = track.artists.firstOrNull()?.name?.trim().orEmpty()
         if (title.isEmpty() || artist.isEmpty()) return LyricsResult.Missing
         val seconds = track.durationMs?.let { Math.round(it / 1000.0) }?.takeIf { it in 1..3600 }
 
@@ -280,7 +272,7 @@ class LyricsRepository(
             (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
         return Record(
             duration = (obj["duration"] as? JsonPrimitive)?.doubleOrNull,
-            instrumental = (obj["instrumental"] as? JsonPrimitive)?.booleanOrNull == true,
+            instrumental = obj["instrumental"].strictBoolean() == true,
             plain = text("plainLyrics"),
             synced = text("syncedLyrics"),
         )
@@ -320,6 +312,12 @@ class LyricsRepository(
         return LyricsResult.Found(Lyrics(LyricsSource.LrcLib, synced, record.plain))
     }
 
+    // -------------------------------------------------------------- Genius
+
+    /** Первый исполнитель и название показанного трека; запрос без токена пользователя. */
+    private suspend fun fromGenius(track: Track): LyricsResult =
+        genius.fetch(track.title.trim(), track.artists.firstOrNull()?.name?.trim().orEmpty())
+
     // ------------------------------------------------------------- общее
 
     private fun serverError(code: Int): LyricsException =
@@ -327,7 +325,7 @@ class LyricsRepository(
             if (code >= 500 || code == 429) {
                 "Сервис текстов временно недоступен. Повторите позже"
             } else {
-                BAD_ANSWER
+                LYRICS_BAD_ANSWER
             },
         )
 
@@ -335,25 +333,23 @@ class LyricsRepository(
     private fun readLimited(resp: Response, limit: Long = MAX_BYTES): String {
         val source = resp.body?.source() ?: return ""
         source.request(limit + 1)
-        if (source.buffer.size > limit) throw LyricsException(BAD_ANSWER)
+        if (source.buffer.size > limit) throw LyricsException(LYRICS_BAD_ANSWER)
         return source.buffer.readUtf8()
     }
 
     companion object {
-        /** Порядок источников: сначала Яндекс. */
-        val SOURCE_ORDER = listOf(LyricsSource.Yandex, LyricsSource.LrcLib)
-
-        /** Источники с учётом настройки: выключен LRCLib — к нему не обращаемся вовсе. */
-        fun sources(lrclib: Boolean): List<LyricsSource> =
-            SOURCE_ORDER.filter { lrclib || it != LyricsSource.LrcLib }
-
         const val CACHE_SIZE = 30
         private const val MAX_BYTES = 256L * 1024
         private const val LRCLIB_MAX_BYTES = 1024L * 1024
         private const val DURATION_TOLERANCE = 2.0
         private const val LRCLIB_BASE = "https://lrclib.net/api"
         private const val USER_AGENT = "Plastinka/0.1 Android"
-        private const val BAD_ANSWER = "Сервис текстов прислал непонятный ответ"
+
+        /**
+         * Токен приложения Genius (Client Access Token): публичное значение открытого приложения
+         * проекта, не секрет пользователя. Уходит только на api.genius.com, в логи и ошибки не пишется.
+         */
+        private const val GENIUS_TOKEN = "pNbjeiZgOP0vWf6enaiARsqOjuTafUkbQS1MuGwhG8FzB0UZ1pxidhtvU1K8lxJF"
 
         /** Текст файла: без BOM и `\r`, пустой — `null`. */
         fun cleanText(text: String): String? {
@@ -364,7 +360,7 @@ class LyricsRepository(
 }
 
 /** Выполнить вызов без блокировки потока: отмена корутины отменяет и запрос. */
-private suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
+internal suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
     cont.invokeOnCancellation { cancel() }
     enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {

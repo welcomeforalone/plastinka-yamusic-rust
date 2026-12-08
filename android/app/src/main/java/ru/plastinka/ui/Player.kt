@@ -1,6 +1,7 @@
 package ru.plastinka.ui
 
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
@@ -79,6 +80,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -397,6 +399,7 @@ internal fun PlayerControls(
     // В волне перемешивания нет, а повтор переключается «выкл ↔ трек».
     val sync by ru.plastinka.sync.SyncPlayBridge.ui.collectAsStateWithLifecycle()
     val shuffleOff = queue.isWave || (sync.role == ru.plastinka.sync.PlayRole.Slave && sync.wave)
+    val context = LocalContext.current
     val edge = 22.dp
     val touch = 44.dp
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -417,8 +420,14 @@ internal fun PlayerControls(
                     shuffle -> Pl.accent
                     else -> Pl.text2
                 },
-                enabled = !shuffleOff,
-                onClick = { player?.toggleShuffle() },
+                // В волне значок приглушён, но нажимается: нажатие только объясняет, почему так.
+                onClick = {
+                    if (shuffleOff) {
+                        Toast.makeText(context.applicationContext, WAVE_NO_SHUFFLE_HINT, Toast.LENGTH_SHORT).show()
+                    } else {
+                        player?.toggleShuffle()
+                    }
+                },
             )
             Spacer(Modifier.width(outer))
             ControlIcon(R.drawable.ic_previous_filled, skipSize, Pl.text, onClick = { player?.previous() })
@@ -492,7 +501,7 @@ private fun GlassIconButton(
 
 /** Значок качества потока, например «MP3 · 320»; нажатие открывает «Настройки звука». */
 @Composable
-private fun QualityBadge(label: String, onClick: () -> Unit) {
+internal fun QualityBadge(label: String, onClick: () -> Unit) {
     val shape = RoundedCornerShape(6.dp)
     Box(
         Modifier
@@ -672,6 +681,18 @@ fun FullPlayer(
                         MarqueeText(track.artistNames, PlType.headline, Color.White.copy(alpha = 0.7f), links.artists)
                     }
                     Spacer(Modifier.width(4.dp))
+                    // «Не нравится»: работает только в «Моей волне», вне её серая и без нажатия (как на десктопе).
+                    val inWave = queue.isWave
+                    Box(
+                        Modifier
+                            .offset(x = 4.dp)
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .then(if (inWave) Modifier.clickable { model.dislikeWaveTrack(player) } else Modifier),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        PlIcon(R.drawable.ic_dislike, 28.dp, if (inWave) Pl.text2 else Pl.textDisabled)
+                    }
                     // Зона нажатия 40 dp шире значка 28: сдвиг, чтобы значок встал у поля 28.
                     HeartButton(liked.contains(track.id), { model.toggleLike(track) }, 28.dp, Modifier.offset(x = 6.dp))
                 }
@@ -834,7 +855,7 @@ internal fun PlBottomSheet(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SoundSheet(onDismiss: () -> Unit) {
+internal fun SoundSheet(onDismiss: () -> Unit) {
     PlBottomSheet(onDismiss) {
         Column(
             Modifier
@@ -930,6 +951,7 @@ private fun QueueSheet(
         initialFirstVisibleItemIndex = if (recent.isEmpty()) 0 else recent.size + 2,
     )
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val context = LocalContext.current
 
     PlBottomSheet(onDismiss, rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Box(Modifier.fillMaxWidth().fillMaxHeight(0.88f)) {
@@ -971,16 +993,9 @@ private fun QueueSheet(
                                     item,
                                     current = false,
                                     soundOn = false,
-                                    enabled = item.playable,
-                                    onClick = {
-                                        // Есть в текущей очереди — играем с него, иначе очередь из одного трека.
-                                        val index = queue.tracks.indexOfFirst { it.id == item.id }
-                                        if (index >= 0) {
-                                            player?.seekTo(index, 0)
-                                        } else {
-                                            player?.playQueue(listOf(item), 0, "Недавно играли")
-                                        }
-                                    },
+                                    // Как на десктопе: есть в очереди — играем с него, иначе очередь из одного
+                                    // трека с источником «История»; недоступному — подсказка.
+                                    onClick = { player?.playFromHistory(context, item) },
                                     modifier = Modifier.alpha(0.6f),
                                 )
                             }
@@ -1038,15 +1053,15 @@ private fun QueueRow(
     soundOn: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    enabled: Boolean = true,
 ) {
     val link = trackLink(track)
+    val ai = rememberIsAi(track)
     val links = rememberTrackLinks(track)
     Row(
         modifier
             .fillMaxWidth()
             .height(64.dp)
-            .then(if (!current && enabled) Modifier.clickable(onClick = onClick) else Modifier)
+            .then(if (!current) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(start = if (current) 8.dp else 16.dp, end = if (current) 12.dp else 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1069,19 +1084,20 @@ private fun QueueRow(
                 if (current) PlType.bodyStrong else PlType.body,
                 when {
                     current -> Pl.accent
-                    enabled && link != RowLink.Gone -> Pl.text
+                    link != RowLink.Gone -> Pl.text
                     else -> Pl.textDisabled
                 },
                 maxLines = 1,
             )
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (track.explicit) ExplicitBadge()
+                if (ai) AiTag()
                 if (FckCensor.hasReplacement(track.id)) ReplacedTag()
                 LinkTag(link)
                 PlText(
                     track.artistNames,
                     PlType.secondary,
-                    if (enabled && link != RowLink.Gone) Pl.text2 else Pl.textDisabled,
+                    if (link != RowLink.Gone) Pl.text2 else Pl.textDisabled,
                     maxLines = 1,
                     modifier = Modifier.weight(1f, fill = false).then(links.artists),
                 )

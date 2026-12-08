@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import ru.plastinka.Diagnostics
 import ru.plastinka.PlastinkaApp
 import ru.plastinka.data.AccountInfo
 import ru.plastinka.data.DeviceCode
@@ -126,6 +127,9 @@ private const val KEYSTORE_UNAVAILABLE =
     "Хранилище ключей Android недоступно. Без него Plastinka не запомнит вход. Перезапустите телефон и повторите."
 
 /** Сообщение об ошибке поиска. */
+private const val PLAY_ALBUM_FAILED = "Не удалось включить альбом. Проверьте соединение."
+private const val PLAY_PLAYLIST_FAILED = "Не удалось включить плейлист. Проверьте соединение."
+private const val PLAY_ARTIST_FAILED = "Не удалось включить исполнителя. Проверьте соединение."
 private const val SEARCH_FAILED = "Не удалось выполнить поиск. Проверьте соединение."
 
 /** Состояние одной вкладки поиска. */
@@ -143,12 +147,14 @@ data class SearchSlot(
 )
 
 /** Следующая страница дописывается к списку без повторов (ключи элементов LazyColumn уникальны). */
-private fun ru.plastinka.data.SearchResult.append(next: ru.plastinka.data.SearchResult) = copy(
+internal fun ru.plastinka.data.SearchResult.append(next: ru.plastinka.data.SearchResult) = copy(
     tracks = tracks + next.tracks,
     albums = (albums + next.albums).distinctBy { it.id },
     artists = (artists + next.artists).distinctBy { it.id },
     playlists = (playlists + next.playlists).distinctBy { it.uid to it.kind },
     hasNext = next.hasNext,
+    // Исправление запроса берётся с первой страницы и при догрузке не теряется.
+    corrected = corrected ?: next.corrected,
 )
 
 /**
@@ -411,6 +417,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * Запустить «Мою волну»: сессия rotor с выбранными настройками + первая порция в
      * очередь. `restart` — смена настроек: прежний запуск (если ещё идёт) отменяется.
      */
+    @Suppress("UNUSED_PARAMETER") // контроллер берётся в момент вызова из PlayerHolder, не тот, что был при нажатии
     fun startWave(player: PlayerController?, restart: Boolean = false) {
         val token = plastinka.tokenStore.load() ?: return
         if (_waveStarting.value && !restart) return
@@ -422,11 +429,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         waveJob = viewModelScope.launch {
             try {
                 val batch = plastinka.api.startWave(token, seeds)
-                ru.plastinka.playback.PlaybackService.waveStarted(
-                    batch.session, batch.batchId, batch.from,
-                )
                 if (batch.tracks.isEmpty()) throw IllegalStateException("волна прислала 0 треков")
-                player?.playQueue(batch.tracks, 0, "Моя волна", isWave = true)
+                // Контроллер берём сейчас: за время запроса активность могла пересоздаться.
+                // Нет живого контроллера — состояние волны и очередь не трогаем.
+                val live = PlayerHolder.current?.takeIf { it.controller.isConnected }
+                if (live == null) {
+                    Diagnostics.event("волна: запуск без подключённого контроллера, очередь не меняется")
+                } else {
+                    ru.plastinka.playback.PlaybackService.waveStarted(
+                        batch.session, batch.batchId, batch.from,
+                    )
+                    live.playQueue(batch.tracks, 0, "Моя волна", isWave = true)
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -441,6 +455,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * Выбор в настройках волны (как на десктопе): сохраняется на устройстве, в аккаунт ничего
      * не пишется; любая смена сразу запускает новую волну. Тот же выбор — ничего не меняет.
      */
+    @Suppress("UNUSED_PARAMETER")
     fun changeWaveSettings(player: PlayerController?, next: WaveSettings) {
         if (next == Prefs.waveSettings) return
         Prefs.changeWaveSettings(next)
@@ -484,35 +499,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Кнопка Play у лучшего результата: трек — сам трек, остальное — его треки (у исполнителя популярные). */
+    @Suppress("UNUSED_PARAMETER") // контроллер берётся после сетевых запросов из PlayerHolder
     fun playSearchBest(player: PlayerController?, best: ru.plastinka.data.SearchBest) {
+        when (best) {
+            is ru.plastinka.data.SearchBest.TrackHit ->
+                PlayerHolder.current?.playQueue(listOf(best.track), 0, "Поиск")
+            is ru.plastinka.data.SearchBest.AlbumHit -> playAlbum(best.card)
+            is ru.plastinka.data.SearchBest.PlaylistHit -> playPlaylist(best.card)
+            is ru.plastinka.data.SearchBest.ArtistHit -> playLoaded(PLAY_ARTIST_FAILED) { token ->
+                val tracks = plastinka.api.artistBrief(token, best.card.id).popular
+                val ctx = ru.plastinka.data.HistoryContext.Artist(best.card.id, best.card.name)
+                PlayerHolder.current?.playList(tracks, best.card.name, ctx)
+            }
+        }
+    }
+
+    /** Включить альбом с начала (кнопка Play на карточке и у лучшего результата). */
+    fun playAlbum(card: ru.plastinka.data.AlbumCard) = playLoaded(PLAY_ALBUM_FAILED) { token ->
+        val tracks = albumDetails(token, card.id).tracks
+        val ctx = ru.plastinka.data.HistoryContext.Album(card.id, card.displayTitle)
+        PlayerHolder.current?.playList(tracks, card.displayTitle, ctx)
+    }
+
+    /** Включить плейлист с начала (кнопка Play на карточке и у лучшего результата). */
+    fun playPlaylist(card: ru.plastinka.data.PlaylistCard) = playLoaded(PLAY_PLAYLIST_FAILED) { token ->
+        val tracks = plastinka.api.playlistTracks(token, card.uid, card.kind)
+        val ctx = ru.plastinka.data.HistoryContext.Playlist(card.uid.toString(), card.kind.toString(), card.title)
+        PlayerHolder.current?.playList(tracks, card.title, ctx)
+    }
+
+    /** Загрузка и запуск списка; сбой сети — сообщение [failure], очередь остаётся прежней. */
+    private fun playLoaded(failure: String, action: suspend (String) -> Unit) {
         val token = plastinka.tokenStore.load() ?: return
         viewModelScope.launch {
             try {
-                val api = plastinka.api
-                when (best) {
-                    is ru.plastinka.data.SearchBest.TrackHit -> player?.playQueue(listOf(best.track), 0, "Поиск")
-                    is ru.plastinka.data.SearchBest.AlbumHit -> {
-                        val tracks = albumDetails(token, best.card.id).tracks
-                        val ctx = ru.plastinka.data.HistoryContext.Album(best.card.id, best.card.displayTitle)
-                        player?.playList(tracks, best.card.displayTitle, ctx)
-                    }
-                    is ru.plastinka.data.SearchBest.PlaylistHit -> {
-                        val tracks = api.playlistTracks(token, best.card.uid, best.card.kind)
-                        val ctx = ru.plastinka.data.HistoryContext.Playlist(
-                            best.card.uid.toString(), best.card.kind.toString(), best.card.title,
-                        )
-                        player?.playList(tracks, best.card.title, ctx)
-                    }
-                    is ru.plastinka.data.SearchBest.ArtistHit -> {
-                        val tracks = api.artistBrief(token, best.card.id).popular
-                        val ctx = ru.plastinka.data.HistoryContext.Artist(best.card.id, best.card.name)
-                        player?.playList(tracks, best.card.name, ctx)
-                    }
-                }
+                action(token)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
-                // Сбой сети: очередь остаётся прежней, экран не падает.
+                toast(failure)
             }
         }
     }
@@ -720,7 +745,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Треки плейлиста, альбом и исполнитель: у каждого свой загрузчик с ключом. */
-    val playlist = KeyedLoader<List<Track>>(
+    val playlist = KeyedLoader<ru.plastinka.data.PlaylistDetails>(
         viewModelScope, "Не удалось загрузить плейлист. Проверьте соединение.",
     )
     val album = KeyedLoader<ru.plastinka.data.AlbumDetails>(
@@ -732,7 +757,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun loadPlaylist(uid: Long, kind: Long, force: Boolean = false) {
         val token = plastinka.tokenStore.load() ?: return
-        playlist.load("$uid:$kind", force) { plastinka.api.playlistTracks(token, uid, kind) }
+        playlist.load("$uid:$kind", force) { plastinka.api.playlistDetails(token, uid, kind) }
     }
 
     fun loadAlbum(id: String, force: Boolean = false) {
@@ -861,6 +886,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 return@launch
             }
+            ru.plastinka.playback.ResumeGate.setPlus(status.hasPlus)
             if (!status.hasPlus) {
                 ru.plastinka.playback.AccountHolder.clear()
                 _library.value = LibraryUi(account = status)
@@ -939,6 +965,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun logout() {
         plastinka.tokenStore.clear()
+        ru.plastinka.playback.ResumeGate.forgetPlus()
         ru.plastinka.datasync.DeviceSyncHolder.onLogout()
         ru.plastinka.datasync.HistorySyncHolder.onLogout()
         resetSession(clearHistory = true)

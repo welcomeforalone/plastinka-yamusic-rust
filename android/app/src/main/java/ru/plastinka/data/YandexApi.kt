@@ -371,7 +371,20 @@ class YandexApi(private val http: OkHttpClient) {
                 .distinctBy { it.uid to it.kind },
             hasNext = kind != SearchKind.All && rawCount > 0 && perPage > 0 &&
                 (page + 1) * perPage < total && page < SEARCH_MAX_PAGE,
+            corrected = parseCorrected(result),
         )
+    }
+
+    /**
+     * Исправление запроса: `misspellCorrected` — настоящий `true` (не строка), `misspellResult`
+     * — непустая строка. Как `parse_search` на десктопе.
+     */
+    internal fun parseCorrected(result: JsonObject): String? {
+        val flag = result["misspellCorrected"] as? JsonPrimitive ?: return null
+        if (flag.isString || flag.content != "true") return null
+        val text = result["misspellResult"] as? JsonPrimitive ?: return null
+        if (!text.isString) return null
+        return text.content.trim().takeIf { it.isNotEmpty() }
     }
 
     // -------------------------------------------------------------- поток
@@ -723,12 +736,34 @@ class YandexApi(private val http: OkHttpClient) {
 
     /** Треки подборки: `GET /users/{uid}/playlists/{kind}`. */
     suspend fun playlistTracks(token: String, ownerUid: Long, kind: Long): List<Track> =
+        playlistDetails(token, ownerUid, kind).tracks
+
+    /** Плейлист целиком (карточка, описание, треки) одним запросом `GET /users/{uid}/playlists/{kind}`. */
+    suspend fun playlistDetails(token: String, ownerUid: Long, kind: Long): PlaylistDetails =
         withContext(Dispatchers.IO) {
             val obj = get(token, "$API_BASE/users/$ownerUid/playlists/$kind")
-            // Недоступные треки остаются в списке (серые), в очередь их отсеивает плеер.
-            ((obj["result"] as? JsonObject)?.get("tracks") as? JsonArray).orEmpty()
-                .mapNotNull { item -> (item as? JsonObject)?.get("track")?.let { parseTrackSafe(it) } }
+            parsePlaylistDetails(obj["result"] as? JsonObject, ownerUid, kind)
         }
+
+    /**
+     * Разбор плейлиста. Нет `result` или карточка не читается — карточка из аргументов
+     * (uid, kind) и того, что есть: страница не падает.
+     */
+    internal fun parsePlaylistDetails(result: JsonObject?, ownerUid: Long, kind: Long): PlaylistDetails {
+        // Недоступные треки остаются в списке (серые), в очередь их отсеивает плеер.
+        val tracks = (result?.get("tracks") as? JsonArray).orEmpty()
+            .mapNotNull { item -> (item as? JsonObject)?.get("track")?.let { parseTrackSafe(it) } }
+        val card = result?.let { parsePlaylistCard(it, liked = false) }
+            ?: PlaylistCard(
+                uid = ownerUid,
+                kind = kind,
+                title = result?.str("title")?.takeIf { it.isNotBlank() } ?: "Плейлист",
+                coverUri = null,
+                trackCount = tracks.size,
+            )
+        val description = result?.str("description")?.trim()?.takeIf { it.isNotEmpty() }
+        return PlaylistDetails(card, description, tracks)
+    }
 
     // ------------------------------------------------------------ коллекция
 
@@ -810,7 +845,14 @@ class YandexApi(private val http: OkHttpClient) {
             }
         }
         // На стыке страниц direct-albums альбом может повториться: ключи списка должны быть уникальны.
-        ArtistDetails(card, popular, albums.distinctBy { it.id })
+        ArtistDetails(card, popular, albums.distinctBy { it.id }, parseListeners(result))
+    }
+
+    /** `stats.lastMonthListeners`: только настоящее целое неотрицательное число (не строка, не дробь). */
+    internal fun parseListeners(result: JsonObject): Long? {
+        val p = (result["stats"] as? JsonObject)?.get("lastMonthListeners") as? JsonPrimitive ?: return null
+        if (p.isString) return null
+        return p.content.toLongOrNull()?.takeIf { it >= 0 }
     }
 
     /**
@@ -897,6 +939,7 @@ class YandexApi(private val http: OkHttpClient) {
             name = name,
             coverUri = (a.str("cover", "uri") ?: a.str("ogImage"))?.takeIf { it.contains("%%") },
             albumsCount = a.str("counts", "directAlbums")?.toIntOrNull() ?: 0,
+            tracksCount = a.str("counts", "tracks")?.toIntOrNull()?.takeIf { it >= 0 },
         )
     }
 
@@ -1074,6 +1117,8 @@ class YandexApi(private val http: OkHttpClient) {
             coverUri = coverUri,
             trackCount = pl.str("trackCount")?.toIntOrNull() ?: 0,
             liked = liked,
+            ownerName = (pl.str("owner", "name")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: pl.str("owner", "login")?.trim()?.takeIf { it.isNotEmpty() }),
         )
     }
 
@@ -1202,6 +1247,7 @@ class YandexApi(private val http: OkHttpClient) {
             explicit = (t["contentWarning"] as? JsonPrimitive)?.content == "explicit",
             clean = (t["contentWarning"] as? JsonPrimitive)?.content == "clean",
             version = (t["version"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() },
+            lyrics = LyricsHint.parse(t),
         )
     }
 

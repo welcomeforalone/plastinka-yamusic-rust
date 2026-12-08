@@ -72,6 +72,7 @@ object Prefs {
     private const val KEY_QUALITY = "audio_quality"
     private const val KEY_NORMALIZE = "normalize"
     private const val KEY_LRCLIB = "lyrics_lrclib"
+    private const val KEY_GENIUS = "lyrics_genius"
     private const val KEY_EQ = "equalizer"
     private const val KEY_FCKCENSOR = "plugin_fckcensor"
     private const val KEY_FCK_EXPLICIT = "plugin_fckcensor_explicit"
@@ -111,6 +112,8 @@ object Prefs {
     var normalize by mutableStateOf(false)
         private set
     var lyricsLrclib by mutableStateOf(true)
+        private set
+    var lyricsGenius by mutableStateOf(false)
         private set
 
     // Плагины: все выключены по умолчанию (автопропуск Slopless включён вместе с плагином, как на десктопе).
@@ -199,6 +202,7 @@ object Prefs {
         quality = AudioQuality.fromKey(all[KEY_QUALITY] as? String)
         normalize = bool(KEY_NORMALIZE, false)
         lyricsLrclib = bool(KEY_LRCLIB, true)
+        lyricsGenius = bool(KEY_GENIUS, false)
         eq = EqState.fromJson(all[KEY_EQ] as? String)
         fckCensor = bool(KEY_FCKCENSOR, false)
         fckExplicit = bool(KEY_FCK_EXPLICIT, true)
@@ -357,6 +361,11 @@ object Prefs {
         store?.edit()?.putBoolean(KEY_LRCLIB, on)?.apply()
     }
 
+    fun changeLyricsGenius(on: Boolean) {
+        lyricsGenius = on
+        store?.edit()?.putBoolean(KEY_GENIUS, on)?.apply()
+    }
+
     /**
      * Новое состояние эквалайзера. Звуковой поток получает параметры сразу
      * (слышно во время перетаскивания); на диск — только при [save], то есть
@@ -401,6 +410,7 @@ object Prefs {
         changeQuality(AudioQuality.Normal)
         changeNormalize(false)
         changeLyricsLrclib(true)
+        changeLyricsGenius(false)
         changeEq(EqState(custom = eq.custom), save = true)
         if (fckCensor) changeFckCensor(false)
         if (!fckExplicit) changeFckExplicit(true)

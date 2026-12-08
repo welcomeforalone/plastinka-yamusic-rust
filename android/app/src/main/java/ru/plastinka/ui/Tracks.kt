@@ -337,8 +337,10 @@ fun LazyListScope.trackItems(
     model: AppViewModel,
     queueTitle: String,
     source: ru.plastinka.data.HistoryContext? = null,
+    /** Сколько строк показать; очередь всё равно строится из всего [tracks] (популярные у исполнителя). */
+    shown: Int = tracks.size,
 ) {
-    items(tracks.size, key = { index -> "$index:${tracks.getOrNull(index)?.id}" }) { index ->
+    items(shown.coerceIn(0, tracks.size), key = { index -> "$index:${tracks.getOrNull(index)?.id}" }) { index ->
         val playFromList = rememberListPlayer(player)
         tracks.getOrNull(index)?.let { track ->
             TrackRow(

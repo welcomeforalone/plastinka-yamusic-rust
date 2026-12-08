@@ -67,11 +67,16 @@ import ru.plastinka.data.LyricLine
 import ru.plastinka.data.Lyrics
 import ru.plastinka.data.LyricsException
 import ru.plastinka.data.LyricsResult
+import ru.plastinka.data.LyricsSource
+import ru.plastinka.data.isGeniusPageUrl
 import ru.plastinka.data.Track
 import ru.plastinka.playback.QueueHolder
 
 /** Сколько ждать после того, как пользователь отпустил список, прежде чем вернуть автопрокрутку. */
 private const val RESUME_AFTER_TOUCH_MS = 3000L
+
+/** Как часто опрашиваем позицию плеера для якоря подсветки (как на десктопе). */
+private const val ANCHOR_POLL_MS = 200L
 
 /** Что показывает экран текста. */
 private sealed interface LyricsUi {
@@ -110,8 +115,11 @@ internal fun LyricsScreen(
         if (state !is LyricsUi.Loading) return@LaunchedEffect
         state = try {
             // У недоступного трека с копией текст Яндекса берётся у копии (как `lyrics_source` на десктопе).
-            val copyId = (context.applicationContext as PlastinkaApp).relink.playingCopy(track)?.id
-            LyricsUi.Loaded(repo.load(track, copyId ?: track.id))
+            // Подсказка тоже копии (у оригинала текст другой); копия не загружена в этом сеансе — «неизвестно».
+            val relink = (context.applicationContext as PlastinkaApp).relink
+            val copyId = relink.playingCopy(track)?.id
+            val hint = if (copyId != null) relink.copyTrack(copyId)?.lyrics else track.lyrics
+            LyricsUi.Loaded(repo.load(track, copyId ?: track.id, hint))
         } catch (e: CancellationException) {
             throw e
         } catch (e: LyricsException) {
@@ -170,7 +178,7 @@ internal fun LyricsScreen(
                             val lyrics = result.lyrics
                             val synced = lyrics.synced
                             if (synced != null) {
-                                SyncedLyrics(synced, progress.positionMs) { ms -> player?.seekTo(ms) }
+                                SyncedLyrics(synced, player) { ms -> player?.seekTo(ms) }
                             } else {
                                 PlainLyrics(lyrics.plain.orEmpty())
                             }
@@ -185,8 +193,21 @@ internal fun LyricsScreen(
             Column(Modifier.padding(horizontal = 28.dp)) {
                 // Строка подписи держит высоту всегда: вёрстка не прыгает при загрузке.
                 // 24 dp до зоны перемотки: дорожка ниже подписи на 32 по макету.
-                Box(Modifier.height(24.dp), contentAlignment = Alignment.TopStart) {
-                    found?.let { PlText(sourceLabel(it), PlType.caption, Color.White.copy(alpha = 0.5f)) }
+                Row(Modifier.height(24.dp), verticalAlignment = Alignment.Top) {
+                    found?.let { lyrics ->
+                        PlText(sourceLabel(lyrics), PlType.caption, Color.White.copy(alpha = 0.5f))
+                        // Ссылка на страницу песни (только Genius); адрес проверяется ещё раз.
+                        val page = lyrics.url?.takeIf { lyrics.source == LyricsSource.Genius && isGeniusPageUrl(it) }
+                        if (page != null) {
+                            Spacer(Modifier.width(8.dp))
+                            PlText(
+                                "Открыть",
+                                PlType.caption,
+                                Pl.accent,
+                                Modifier.clickable { openUrl(context, page) },
+                            )
+                        }
+                    }
                 }
                 SeekSection(progress, player)
             }
@@ -260,12 +281,34 @@ private fun PlainLyrics(text: String) {
  * прерывает листание, но возврат уже идёт к новой строке.
  */
 @Composable
-private fun SyncedLyrics(lines: List<LyricLine>, positionMs: Long, onSeek: (Long) -> Unit) {
+private fun SyncedLyrics(lines: List<LyricLine>, player: PlayerController?, onSeek: (Long) -> Unit) {
     val listState = rememberLazyListState()
     var viewport by remember { mutableIntStateOf(0) }
     var touching by remember { mutableStateOf(false) }
     var touchEnd by remember { mutableLongStateOf(0L) }
-    val active = LrcParser.activeLine(lines, positionMs) ?: -1
+    // Якорь по часам: позиция плеера раз в 200 мс; между опросами строку ведёт таймер.
+    var anchor by remember(lines) { mutableStateOf(LyricsAnchor(0, SystemClock.elapsedRealtime(), false)) }
+    LaunchedEffect(lines, player) {
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            val playing = player != null && player.isPlaying.value && !player.buffering.value
+            val position = player?.positionMs ?: 0L
+            // Якорь меняем при смене «играет» или расхождении с прогнозом: таймер не сбрасывается зря.
+            if (anchorStale(anchor, now, position, playing)) anchor = LyricsAnchor(position, now, playing)
+            delay(ANCHOR_POLL_MS)
+        }
+    }
+    var active by remember(lines) { mutableIntStateOf(-1) }
+    LaunchedEffect(lines, anchor) {
+        while (true) {
+            val pos = positionAt(anchor, SystemClock.elapsedRealtime())
+            active = LrcParser.activeLine(lines, pos) ?: -1
+            if (!anchor.playing) return@LaunchedEffect
+            val wait = untilNextMs(lines, pos) ?: return@LaunchedEffect
+            // Ровно до начала следующей строки.
+            delay(wait.coerceAtLeast(1))
+        }
+    }
 
     LaunchedEffect(active, touching, touchEnd, viewport) {
         if (viewport <= 0 || active < 0 || touching) return@LaunchedEffect
@@ -325,6 +368,12 @@ private fun SyncedLyrics(lines: List<LyricLine>, positionMs: Long, onSeek: (Long
                             // Явный выбор строки: автопрокрутка не ждёт паузы после касания.
                             touchEnd = 0L
                             onSeek(line.timeMs)
+                            // Строка загорается сразу, не дожидаясь опроса.
+                            anchor = LyricsAnchor(
+                                line.timeMs,
+                                SystemClock.elapsedRealtime(),
+                                player != null && player.isPlaying.value && !player.buffering.value,
+                            )
                         },
                 )
             }

@@ -23,6 +23,26 @@ object QueueHolder {
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state
 
+    /**
+     * Догрузка волны для строки «Далее» (как `wave.waiting` и `wave.blocked` на десктопе).
+     * `waiting` — очередь кончилась, ждём порцию. `blocked` — следующего трека нет и новых волна
+     * не нашла. Пишет сервис с любого потока; читает экран волны.
+     */
+    data class WaveLoad(val waiting: Boolean = false, val blocked: Boolean = false)
+
+    private val _waveLoad = MutableStateFlow(WaveLoad())
+    val waveLoad: StateFlow<WaveLoad> = _waveLoad
+
+    /** Ждём порцию (или перестали): ожидание снимает отметку «ничего не нашлось». */
+    fun setWaveWaiting(waiting: Boolean) {
+        _waveLoad.update { if (waiting) WaveLoad(waiting = true) else it.copy(waiting = false) }
+    }
+
+    /** Волна не нашла новых треков: ждать порцию дальше бесполезно. */
+    fun setWaveBlocked() {
+        _waveLoad.value = WaveLoad(blocked = true)
+    }
+
     /** Сколько треков помним в «Недавно играли» (как на десктопе). */
     const val RECENT_LIMIT = 20
 
@@ -53,11 +73,25 @@ object QueueHolder {
         // Источник не назван: волна или просто подпись очереди.
         val context = source ?: if (isWave) HistoryContext.Wave else HistoryContext.Other(title)
         _state.value = State(tracks, startIndex, title, isWave, context)
+        // Новая очередь: прежние ожидание и отметка «ничего не нашлось» не относятся к ней.
+        _waveLoad.value = WaveLoad()
     }
 
     /** Добавить догруженную порцию волны в конец очереди. */
     fun append(tracks: List<Track>) {
         _state.value = _state.value.copy(tracks = _state.value.tracks + tracks)
+        // Порция пришла: следующий трек появился.
+        if (_waveLoad.value.blocked) _waveLoad.value = WaveLoad(waiting = _waveLoad.value.waiting)
+    }
+
+    /**
+     * Очередь и ожидание волны сбрасываются вместе со службой: у новой службы плеер пуст, и прежний
+     * трек в интерфейсе означал бы очередь, которой в плеере нет. История сеанса и лайки остаются.
+     */
+    fun clear() {
+        _state.value = State()
+        _waveLoad.value = WaveLoad()
+        chosenId = null
     }
 
     fun setCurrent(index: Int) {
@@ -100,6 +134,42 @@ object QueueHolder {
     fun currentTrack(): Track? = _state.value.tracks.getOrNull(_state.value.current)
 }
 
+/**
+ * Индекс в очереди приложения для элемента, который сейчас в плеере. `playerIndex` — индекс окна
+ * плеера, `playerMediaId` — id его элемента. Совпал с очередью — он же. Не совпал — ближайший к
+ * `playerIndex` трек очереди с тем же id (очередь и плеер разошлись по порядку). Такого трека нет —
+ * `null`: вызывающий оставляет прежний индекс и пишет расхождение в журнал.
+ */
+fun reconcileIndex(tracks: List<Track>, playerIndex: Int, playerMediaId: String?): Int? {
+    if (playerMediaId == null) return playerIndex
+    if (tracks.getOrNull(playerIndex)?.id == playerMediaId) return playerIndex
+    var best: Int? = null
+    tracks.forEachIndexed { i, t ->
+        if (t.id == playerMediaId) {
+            val nearest = best?.let { kotlin.math.abs(it - playerIndex) } ?: Int.MAX_VALUE
+            if (kotlin.math.abs(i - playerIndex) < nearest) best = i
+        }
+    }
+    return best
+}
+
+/**
+ * Строка для журнала: что показывает интерфейс и что в плеере (только номера, без названий).
+ * Разные id — пометка «РАСХОЖДЕНИЕ».
+ */
+fun queueSnapshot(
+    shown: Track?,
+    shownIndex: Int,
+    queueSize: Int,
+    playerId: String?,
+    playerIndex: Int,
+    playerCount: Int,
+): String {
+    val diverged = shown != null && playerId != null && shown.id != playerId
+    return "UI id ${shown?.id ?: "-"} ($shownIndex из $queueSize), плеер id ${playerId ?: "-"} " +
+        "($playerIndex из $playerCount)" + if (diverged) " РАСХОЖДЕНИЕ" else ""
+}
+
 /** Трек состояния очереди. */
 fun QueueHolder.State.currentTrack(): Track? = tracks.getOrNull(current)
 
@@ -129,3 +199,10 @@ fun mergeRecent(
     out.reverse()
     return out
 }
+
+/**
+ * Заголовок очереди ведомого «Слушать вместе» (как `together_launch` на десктопе): «Слушаю с {имя}»
+ * или, пока имя ведущего неизвестно, «Слушаю вместе». Он же — подпись источника на экране волны.
+ */
+fun togetherQueueTitle(peerName: String?): String =
+    if (peerName.isNullOrBlank()) "Слушаю вместе" else "Слушаю с $peerName"

@@ -15,6 +15,12 @@ enum class SettingsPage(val title: String) {
     ListenStats("Статистика"),
 }
 
+/** Подпись строки «Текст песни» на главном экране настроек: порядок источников. */
+internal fun lyricsSummary(lrclib: Boolean, genius: Boolean): String {
+    val parts = listOfNotNull("Яндекс", "LRCLib".takeIf { lrclib }, "Genius".takeIf { genius })
+    return if (parts.size == 1) "Только Яндекс" else parts.joinToString(", затем ")
+}
+
 /**
  * Запись для поиска по настройкам: одна строка настройки и то, по чему её ищут.
  * Список записей живёт здесь, без Compose, чтобы сопоставление проверялось отдельно.
@@ -101,8 +107,14 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
     ),
     SettingsEntry(
         SettingsPage.Lyrics, "Искать текст в LRCLib",
-        "Если у Яндекса текста нет. В lrclib.net уходят название и исполнитель трека",
+        "Если у Яндекса текста нет или он без меток времени. В lrclib.net уходят название и исполнитель трека",
         "текст песни слова lrclib lrc субтитры караоке запасной источник",
+    ),
+    SettingsEntry(
+        SettingsPage.Lyrics, "Искать текст в Genius",
+        "Если ни у Яндекса, ни в LRCLib текста нет. Обычный текст без меток времени. " +
+            "В genius.com уходят название и исполнитель трека",
+        "текст песни слова genius генус запасной источник",
     ),
     SettingsEntry(
         SettingsPage.Plugins, "FckCensor",

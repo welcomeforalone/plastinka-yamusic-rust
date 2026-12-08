@@ -49,16 +49,24 @@ fun SoundSettingsContent() {
     SettingsNote("Действует, когда сервис сообщил громкость трека; для остальных звук не меняется.")
 }
 
-/** «Текст песни»: запасной источник LRCLib. */
+/** «Текст песни»: запасные источники LRCLib и Genius. */
 @Composable
 fun LyricsSettingsScreen(onBack: () -> Unit) {
     SettingsPageScaffold("Текст песни", onBack) {
         GroupCard {
             ToggleRow(
                 title = "Искать текст в LRCLib",
-                subtitle = "Если у Яндекса текста нет. В lrclib.net уходят название и исполнитель трека",
+                subtitle = "Если у Яндекса текста нет или он без меток времени. " +
+                    "В lrclib.net уходят название и исполнитель трека",
                 checked = Prefs.lyricsLrclib,
                 onChange = Prefs::changeLyricsLrclib,
+            )
+            ToggleRow(
+                title = "Искать текст в Genius",
+                subtitle = "Если ни у Яндекса, ни в LRCLib текста нет. Обычный текст без меток времени. " +
+                    "В genius.com уходят название и исполнитель трека",
+                checked = Prefs.lyricsGenius,
+                onChange = Prefs::changeLyricsGenius,
             )
         }
     }

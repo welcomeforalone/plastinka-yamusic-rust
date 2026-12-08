@@ -184,7 +184,7 @@ fun CollectionTab(
                 )
                 is CollectionRoute.Playlist, is CollectionRoute.Album, is CollectionRoute.Artist,
                 is CollectionRoute.ArtistTracks ->
-                    DetailRouteScreen(top, model, player, onBack = pop, push = push)
+                    DetailRouteScreen(top, model, player, onBack = pop, push = push, below = stack.getOrNull(stack.lastIndex - 1))
                 CollectionRoute.Albums -> AlbumsScreen(
                     model = model,
                     onBack = pop,
@@ -217,6 +217,8 @@ internal fun DetailRouteScreen(
     player: PlayerController?,
     onBack: () -> Unit,
     push: (CollectionRoute) -> Unit,
+    /** Маршрут прямо под этим в стеке: «Все треки» не кладут дубль страницы исполнителя. */
+    below: CollectionRoute? = null,
 ) {
     when (route) {
         is CollectionRoute.Playlist -> PlaylistScreen(
@@ -235,10 +237,7 @@ internal fun DetailRouteScreen(
             model = model,
             player = player,
             onBack = onBack,
-            onOpenArtist = { artist ->
-                artist.id?.takeIf { ru.plastinka.data.YandexApi.isNumericId(it) }
-                    ?.let { push(CollectionRoute.Artist(it, artist.name, null)) }
-            },
+            onOpenRoute = push,
         )
         is CollectionRoute.Artist -> ArtistScreen(
             id = route.id,
@@ -256,6 +255,11 @@ internal fun DetailRouteScreen(
             model = model,
             player = player,
             onBack = onBack,
+            onOpenArtist = {
+                val artist = CollectionRoute.Artist(route.id, route.name, null)
+                // Обычный путь «Исполнитель → Все треки»: страница уже под нами, просто назад.
+                if (sameRouteTarget(below, artist)) onBack() else push(artist)
+            },
         )
         else -> Unit
     }
@@ -474,7 +478,7 @@ private fun PlaylistsScreen(model: AppViewModel, onBack: () -> Unit, onOpen: (Pl
                             shown.getOrNull(index)?.let { card ->
                                 MediaRow(
                                     card.coverUrl("100x100"), "${card.uid}:${card.kind}", 8.dp,
-                                    card.title, tracksCount(card.trackCount),
+                                    card.title, playlistCaption(card).ifEmpty { null },
                                     onClick = { onOpen(card) },
                                 )
                             }
@@ -507,7 +511,7 @@ private fun AlbumsScreen(model: AppViewModel, onBack: () -> Unit, onOpen: (Album
                     if (releases.isNotEmpty()) {
                         CardShelf("Новые релизы", releases, columns = 2, rows = 2) { card, modifier ->
                             MediaTile(
-                                card.coverUrl("300x300"), card.id, card.displayTitle, albumSubtitle(card),
+                                card.coverUrl("300x300"), card.id, card.displayTitle, albumCaption(card, withArtists = true),
                                 modifier, onClick = { onOpen(card) },
                             )
                         }
@@ -529,7 +533,7 @@ private fun AlbumsScreen(model: AppViewModel, onBack: () -> Unit, onOpen: (Album
                     ) {
                         for (card in pair) {
                             MediaTile(
-                                card.coverUrl("300x300"), card.id, card.displayTitle, albumSubtitle(card),
+                                card.coverUrl("300x300"), card.id, card.displayTitle, albumCaption(card, withArtists = true),
                                 Modifier.weight(1f), onClick = { onOpen(card) },
                             )
                         }
@@ -546,10 +550,6 @@ private fun AlbumsScreen(model: AppViewModel, onBack: () -> Unit, onOpen: (Album
 private fun EmptyNote(text: String) {
     PlText(text, PlType.body, Pl.text2, Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
 }
-
-/** Подпись плитки альбома: «Исполнитель · год». */
-internal fun albumSubtitle(card: AlbumCard): String =
-    listOfNotNull(card.artistNames.takeIf { it.isNotEmpty() }, card.year?.toString()).joinToString(" · ")
 
 @Composable
 private fun ArtistsScreen(
@@ -598,7 +598,7 @@ private fun ArtistsScreen(
                 items(artists.size, key = { index -> artists.getOrNull(index)?.id ?: index.toString() }) { index ->
                     artists.getOrNull(index)?.let { card ->
                         MediaRow(
-                            card.coverUrl("100x100"), card.id, 24.dp, card.name, null,
+                            card.coverUrl("100x100"), card.id, 24.dp, card.name, artistNote(card),
                             onClick = { onOpen(card) },
                         )
                     }

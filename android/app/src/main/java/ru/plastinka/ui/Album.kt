@@ -3,17 +3,20 @@ package ru.plastinka.ui
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import ru.plastinka.data.ArtistRef
+import ru.plastinka.data.AlbumCard
+import ru.plastinka.data.YandexApi
 
 /** Экран альбома: шапка с исполнителем, «Слушать»/«Перемешать» и треки по порядку. */
 @Composable
@@ -24,7 +27,7 @@ fun AlbumScreen(
     model: AppViewModel,
     player: PlayerController?,
     onBack: () -> Unit,
-    onOpenArtist: (ArtistRef) -> Unit,
+    onOpenRoute: (CollectionRoute) -> Unit,
 ) {
     val loaded by model.album.state.collectAsStateWithLifecycle()
     val playing = rememberPlayingState(player)
@@ -53,7 +56,7 @@ fun AlbumScreen(
                         onPlay = { player?.playList(tracks, shownTitle, source) },
                         onShuffle = { player?.playList(tracks, shownTitle, source, shuffle = true) },
                         subtitleContent = card?.let { c ->
-                            { AlbumSubtitle(c.artists, c.year, tracks.size, tracks.sumOf { it.durationMs ?: 0L }, onOpenArtist) }
+                            { AlbumSubtitle(c, tracks.size, tracks.sumOf { it.durationMs ?: 0L }, onOpenRoute) }
                         },
                     )
                 }
@@ -70,34 +73,48 @@ fun AlbumScreen(
     }
 }
 
-/** «Исполнитель · год · N треков · длительность»; имя исполнителя нажимается, если есть id. */
+/**
+ * Две строки под названием: исполнители («secondaryStrong», нажимаются, если у кого-то есть id)
+ * и «Альбом · год · N треков · длительность». Один исполнитель с id открывается сразу,
+ * несколько — через лист «Исполнители», как у строки трека.
+ */
 @Composable
 private fun AlbumSubtitle(
-    artists: List<ArtistRef>,
-    year: Int?,
+    card: AlbumCard,
     count: Int,
     totalMs: Long,
-    onOpenArtist: (ArtistRef) -> Unit,
+    onOpenRoute: (CollectionRoute) -> Unit,
 ) {
-    val first = artists.firstOrNull()
-    val tail = listOfNotNull(
-        year?.toString(),
-        tracksCount(count).takeIf { count > 0 },
-        durationText(totalMs).takeIf { count > 0 },
-    ).joinToString(" · ")
-    val style = PlType.secondary.copy(fontFeatureSettings = "tnum")
-    Row {
-        if (first != null) {
-            val clickable = if (first.id != null) Modifier.clickable { onOpenArtist(first) } else Modifier
+    var sheet by remember { mutableStateOf(false) }
+    val linkable = card.artists.filter { it.id?.let(YandexApi::isNumericId) == true }
+    if (sheet) {
+        ArtistsSheet(linkable, onDismiss = { sheet = false }) { route ->
+            sheet = false
+            onOpenRoute(route)
+        }
+    }
+    Column {
+        if (card.artists.isNotEmpty()) {
             PlText(
-                artists.joinToString(", ") { it.name },
+                card.artistNames,
                 PlType.secondaryStrong,
-                if (first.id != null) Pl.text else Pl.text2,
-                clickable.weight(1f, fill = false),
+                if (linkable.isNotEmpty()) Pl.text else Pl.text2,
+                if (linkable.isEmpty()) {
+                    Modifier
+                } else {
+                    Modifier.clickable {
+                        val only = linkable.singleOrNull()?.let(::artistRouteOf)
+                        if (only != null) onOpenRoute(only) else sheet = true
+                    }
+                },
                 maxLines = 1,
             )
-            if (tail.isNotEmpty()) PlText(" · ", style, Pl.text2)
         }
-        if (tail.isNotEmpty()) PlText(tail, style, Pl.text2, maxLines = 1)
+        PlText(
+            albumHeaderCaption(card.kind, card.year, count, totalMs),
+            PlType.secondary.copy(fontFeatureSettings = "tnum"),
+            Pl.text2,
+            maxLines = 1,
+        )
     }
 }

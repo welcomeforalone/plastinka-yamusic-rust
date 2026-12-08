@@ -1,6 +1,9 @@
 package ru.plastinka.data
 
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 
 /**
  * Трек каталога. Парсится мягко: поля нет — значение по умолчанию.
@@ -30,6 +33,8 @@ data class Track(
     val clean: Boolean = false,
     /** Версия трека (`version`: «Live», «Remastered»); `null` — версии нет. */
     val version: String? = null,
+    /** Подсказка Яндекса, какие тексты есть у трека; `null` — неизвестно (спрашиваем всё). */
+    val lyrics: LyricsHint? = null,
 ) {
     /**
      * Трек можно включить: он доступен, FckCensor даёт ему звук из списка или найдена копия в
@@ -99,6 +104,8 @@ data class PlaylistCard(
     val liked: Boolean = false,
     /** Описание подборки «Собираем для вас» («Звучит по-вашему каждый день»); у обычных плейлистов нет. */
     val note: String? = null,
+    /** Автор: `owner.name`, иначе `owner.login`; нет — `null`. */
+    val ownerName: String? = null,
 ) {
     fun coverUrl(size: String = "200x200"): String? =
         coverUri?.takeIf { it.contains("%%") }?.let { "https://${it.replace("%%", size)}" }
@@ -149,6 +156,8 @@ data class ArtistCard(
     val name: String,
     val coverUri: String?,
     val albumsCount: Int,
+    /** `counts.tracks`; нет поля — `null` (0 у Яндекса бывает настоящим, поэтому не 0). */
+    val tracksCount: Int? = null,
 ) {
     fun coverUrl(size: String = "300x300"): String? =
         coverUri?.takeIf { it.contains("%%") }?.let { "https://${it.replace("%%", size)}" }
@@ -188,11 +197,16 @@ data class MonthTop(
 /** Альбом с треками (диски склеены по порядку). */
 data class AlbumDetails(val card: AlbumCard, val tracks: List<Track>)
 
+/** Плейлист с треками и описанием (`result.description`; пустое — `null`). */
+data class PlaylistDetails(val card: PlaylistCard, val description: String?, val tracks: List<Track>)
+
 /** Страница исполнителя: шапка, популярные треки, альбомы. */
 data class ArtistDetails(
     val card: ArtistCard,
     val popular: List<Track>,
     val albums: List<AlbumCard>,
+    /** Слушателей за месяц (`stats.lastMonthListeners`); нет или не число — `null`. */
+    val listeners: Long? = null,
 )
 
 data class ArtistRef(val id: String?, val name: String)
@@ -273,6 +287,37 @@ data class SearchResult(
     val playlists: List<PlaylistCard> = emptyList(),
     /** Есть следующая страница (только для одного типа). */
     val hasNext: Boolean = false,
+    /** Запрос, по которому Яндекс исправил опечатку и показал результаты (`misspellResult`). */
+    val corrected: String? = null,
 ) {
     val isEmpty: Boolean get() = tracks.isEmpty() && albums.isEmpty() && artists.isEmpty() && playlists.isEmpty()
+}
+
+/**
+ * Что Яндекс сообщил о текстах трека (`lyricsInfo`, `lyricsAvailable`): есть ли текст с метками
+ * времени и обычный. Как `LyricsInfo` на десктопе (`src/api/tracks.rs`).
+ */
+data class LyricsHint(val synced: Boolean, val text: Boolean) {
+    /** «Точно нет»: Яндекс про текст не спрашиваем. */
+    val isEmpty: Boolean get() = !synced && !text
+
+    companion object {
+        /** Мягкий разбор объекта трека: ничего не роняет, непонятное — `null` («неизвестно»). */
+        fun parse(track: JsonObject): LyricsHint? {
+            val info = track["lyricsInfo"] as? JsonObject
+            if (info != null) {
+                val synced = info["hasAvailableSyncLyrics"].strictBoolean()
+                val text = info["hasAvailableTextLyrics"].strictBoolean()
+                if (synced != null || text != null) return LyricsHint(synced ?: false, text ?: false)
+            }
+            // Вида не знаем, но текст есть. `false` уверенного «нет» не даёт.
+            return if (track["lyricsAvailable"].strictBoolean() == true) LyricsHint(true, true) else null
+        }
+    }
+}
+
+/** Настоящее `true`/`false` JSON: строка `"true"` не считается (в отличие от `booleanOrNull`). */
+internal fun JsonElement?.strictBoolean(): Boolean? {
+    val primitive = this as? JsonPrimitive ?: return null
+    return if (primitive.isString) null else primitive.booleanOrNull
 }

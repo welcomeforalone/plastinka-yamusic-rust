@@ -37,7 +37,7 @@ object Diagnostics {
     private const val PREF_LAST_EXIT = "lastExitTime"
 
     private const val MAX_CRASH_CHARS = 64 * 1024
-    private const val MAX_EVENTS = 50
+    private const val MAX_EVENTS = 150
     private const val MAX_EVENT_CHARS = 300
     private const val MAX_EXITS = 5
     private const val MAX_TRACE_LINES = 200

@@ -30,6 +30,8 @@ object AccountHolder {
     /** Выход или потеря подписки: отправка запрещена, незавершённые отправки отменены. */
     fun clear() {
         uid = null
+        // Без подтверждённой подписки снимок очереди не нужен (правило 2): выход и потеря Плюса его удаляют.
+        QueueSnapshotStore.deleteAsync()
         while (true) {
             jobs.poll()?.cancel() ?: break
         }

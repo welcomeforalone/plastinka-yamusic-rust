@@ -139,7 +139,7 @@ private fun SettingsMain(
             SettingsRow(
                 R.drawable.ic_lyrics,
                 "Текст песни",
-                if (Prefs.lyricsLrclib) "Яндекс, затем LRCLib" else "Только Яндекс",
+                lyricsSummary(Prefs.lyricsLrclib, Prefs.lyricsGenius),
             ) { onOpen(SettingsPage.Lyrics) }
         }
         Spacer(Modifier.height(12.dp))

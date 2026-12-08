@@ -58,10 +58,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import ru.plastinka.Diagnostics
 import ru.plastinka.R
 import ru.plastinka.data.Prefs
+import ru.plastinka.playback.PlaybackService
 import ru.plastinka.playback.QueueHolder
 import ru.plastinka.playback.currentTrack
+import ru.plastinka.playback.shouldRestoreOnOpen
 
 /**
  * Корневой экран. Порядок строгий: вход, затем ворота подписки (правило 2),
@@ -112,6 +115,23 @@ fun RootScreen(
     }
 }
 
+/**
+ * Обычное открытие приложения: последний трек встаёт в плеер на паузе (без звука), Play продолжит с
+ * той же секунды. Контроллер подключён, значит служба уже создана и `instance` задан. Подписку
+ * проверил экран входа, поэтому повторного запроса статуса нет (правило 2). Главный поток.
+ */
+private fun restoreLastTrackOnOpen(built: PlayerController) {
+    val queueEmpty = QueueHolder.state.value.tracks.isEmpty()
+    val slave = ru.plastinka.sync.SyncPlayBridge.ui.value.role == ru.plastinka.sync.PlayRole.Slave
+    if (!shouldRestoreOnOpen(built.controller.mediaItemCount, queueEmpty, slave)) return
+    val service = PlaybackService.instance
+    if (service == null) {
+        Diagnostics.event("восстановление при открытии: служба недоступна")
+        return
+    }
+    service.restoreLastQueue(play = false)
+}
+
 /** Основной интерфейс: создаётся только при подтверждённом Плюсе. */
 @Composable
 private fun MainScreen(library: LibraryUi, model: AppViewModel) {
@@ -124,6 +144,7 @@ private fun MainScreen(library: LibraryUi, model: AppViewModel) {
         PlayerController.build(context) { built ->
             if (alive[0]) {
                 player = built
+                if (built != null) restoreLastTrackOnOpen(built)
             } else {
                 built?.stopAndRelease()
             }

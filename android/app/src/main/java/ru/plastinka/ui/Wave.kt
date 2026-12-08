@@ -1,11 +1,13 @@
 package ru.plastinka.ui
 
+import android.widget.Toast
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -36,12 +38,16 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import ru.plastinka.R
+import ru.plastinka.data.FckCensor
 import ru.plastinka.data.HistoryContext
+import ru.plastinka.data.Track
+import ru.plastinka.playback.QualityHolder
 import ru.plastinka.playback.QueueHolder
 import ru.plastinka.playback.currentTrack
 
@@ -84,6 +90,29 @@ internal fun queueSourceLabel(queue: QueueHolder.State): String = when (val c = 
     HistoryContext.Wave -> "Моя волна"
     HistoryContext.History -> "История"
     is HistoryContext.Other -> c.title.ifBlank { "Очередь" }
+}
+
+/** Подсказка при нажатии на перемешивание в волне (текст десктопа, `ui/library.rs`). */
+internal const val WAVE_NO_SHUFFLE_HINT = "В «Моей волне» перемешивания нет"
+
+/**
+ * «Назад» доступна, если есть куда: в волне — не на первом треке (как на десктопе, там нечего
+ * вернуть), у чужой очереди — всегда (перемотка к началу трека).
+ */
+internal fun canGoPrevious(foreign: Boolean, current: Int): Boolean = foreign || current > 0
+
+/** Строка «Далее» экрана волны: текст и идёт ли ожидание порции (тогда рядом индикатор). */
+internal data class WaveNext(val text: String, val loading: Boolean)
+
+/**
+ * Что писать в строке «Далее» (как `wave.rs` на десктопе): ждём порцию — «Загружаем волну…»;
+ * есть следующий трек — он; нет, а волна не нашла новых — «пока неизвестно»; иначе «загружаем…».
+ */
+internal fun waveNextLabel(next: Track?, load: QueueHolder.WaveLoad): WaveNext = when {
+    load.waiting -> WaveNext("Загружаем волну…", loading = true)
+    next != null -> WaveNext("Далее: ${next.displayTitle} — ${next.artistNames}", loading = false)
+    load.blocked -> WaveNext("Далее: пока неизвестно", loading = false)
+    else -> WaveNext("Далее: загружаем…", loading = false)
 }
 
 /** Заголовок «Моя волна» и аватар справа (макеты 03 и 04): по центру одной строки, поля 20. */
@@ -234,6 +263,11 @@ private fun WavePlaying(
     val progress by rememberProgress(player, track)
     var preview by remember { mutableStateOf<Float?>(null) }
     val next = queue.tracks.getOrNull(queue.current + 1)
+    val waveLoad by QueueHolder.waveLoad.collectAsStateWithLifecycle()
+    val qualities by QualityHolder.state.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    var showSound by remember { mutableStateOf(false) }
+    val canPrevious = canGoPrevious(foreign, queue.current)
     // Свайп по обложке: влево — следующий (в волне тот же пропуск, что у кнопки), вправо — предыдущий.
     val coverSwipe = rememberSwipeOffset()
     // Повтор и перемешивание — режимы плеера: те же, что у кнопок в полноэкранном плеере.
@@ -268,7 +302,7 @@ private fun WavePlaying(
                         Modifier
                             .trackSwipe(
                                 coverSwipe,
-                                canPrevious = player != null,
+                                canPrevious = player != null && canPrevious,
                                 canNext = player != null,
                                 onPrevious = { player?.previous() },
                                 onNext = { player?.next() },
@@ -309,7 +343,19 @@ private fun WavePlaying(
                         textAlign = TextAlign.Center,
                     )
                 }
-                Spacer(Modifier.height(12.dp))
+                // Метки: качество потока, «ИИ», «Замена». Высота ряда занята всегда, чтобы вёрстка
+                // не прыгала, пока качество неизвестно (как в полноэкранном плеере).
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    Modifier.fillMaxWidth().height(22.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    qualities[track.id]?.label?.let { QualityBadge(it) { showSound = true } }
+                    if (rememberIsAi(track)) AiTag(color = Pl.text)
+                    if (FckCensor.hasReplacement(track.id)) ReplacedTag()
+                }
+                Spacer(Modifier.height(6.dp))
                 Column(Modifier.padding(horizontal = 32.dp)) {
                     // VibeColorizer красит фон, кольцо и ореол; перемотка и кнопки — акцент.
                     SeekBar(
@@ -345,12 +391,18 @@ private fun WavePlaying(
                             PlIcon(R.drawable.ic_dislike, 26.dp, if (foreign) Pl.textDisabled else Pl.text2)
                         }
                         Spacer(Modifier.weight(1f))
-                        // В волне перемешивания нет: значок приглушён и не нажимается (как на десктопе).
+                        // В волне перемешивания нет: значок приглушён, нажатие только говорит об этом.
                         Box(
                             Modifier
                                 .size(40.dp)
                                 .clip(CircleShape)
-                                .then(if (foreign) Modifier.clickable { player?.toggleShuffle() } else Modifier),
+                                .clickable {
+                                    if (foreign) {
+                                        player?.toggleShuffle()
+                                    } else {
+                                        Toast.makeText(context.applicationContext, WAVE_NO_SHUFFLE_HINT, Toast.LENGTH_SHORT).show()
+                                    }
+                                },
                             Alignment.Center,
                         ) {
                             PlIcon(
@@ -364,8 +416,15 @@ private fun WavePlaying(
                             )
                         }
                         Spacer(Modifier.weight(1f))
-                        Box(Modifier.size(40.dp).clip(CircleShape).clickable { player?.previous() }, Alignment.Center) {
-                            PlIcon(R.drawable.ic_previous_filled, 32.dp, Pl.text)
+                        // На первом треке волны «Назад» неактивна: серая и без нажатия.
+                        Box(
+                            Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .then(if (canPrevious) Modifier.clickable { player?.previous() } else Modifier),
+                            Alignment.Center,
+                        ) {
+                            PlIcon(R.drawable.ic_previous_filled, 32.dp, if (canPrevious) Pl.text else Pl.textDisabled)
                         }
                         Spacer(Modifier.width(6.dp))
                     }
@@ -399,15 +458,25 @@ private fun WavePlaying(
                 Spacer(Modifier.height(24.dp))
                 Box(Modifier.fillMaxWidth().height(16.dp), contentAlignment = Alignment.Center) {
                     // У чужой очереди строки «Далее» нет (как на десктопе): порядок зависит от перемешивания.
-                    next?.takeIf { !foreign }?.let {
-                        PlText(
-                            "Далее: ${it.displayTitle} — ${it.artistNames}",
-                            PlType.caption,
-                            Pl.text3,
-                            Modifier.fillMaxWidth().padding(horizontal = 24.dp),
-                            textAlign = TextAlign.Center,
-                            maxLines = 1,
-                        )
+                    if (!foreign) {
+                        val label = waveNextLabel(next, waveLoad)
+                        Row(
+                            Modifier.padding(horizontal = 24.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (label.loading) {
+                                CircularProgressIndicator(Modifier.size(12.dp), color = Pl.text3, strokeWidth = 1.5.dp)
+                            }
+                            PlText(
+                                label.text,
+                                PlType.caption,
+                                Pl.text3,
+                                Modifier.weight(1f, fill = false),
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
                 // Кнопка «Моя волна» (макет 04: 640). Чипа «Повторять трек» из макета нет: повтор
@@ -434,4 +503,5 @@ private fun WavePlaying(
             }
         }
     }
+    if (showSound) SoundSheet(onDismiss = { showSound = false })
 }
