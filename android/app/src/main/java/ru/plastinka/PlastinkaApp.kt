@@ -75,6 +75,8 @@ class PlastinkaApp : Application() {
         // Обновления: чистка остатков загрузки. Автопроверка — при открытии окна (MainActivity),
         // а не при подъёме процесса службой от кнопки наушников.
         ru.plastinka.data.UpdateHolder.init(this, http)
+        // Скачивание треков: очередь живёт вне экрана; без Плюса и после выхода отменяется.
+        ru.plastinka.download.platform.DownloadHolder.init(this)
         sync = ru.plastinka.sync.SyncRuntime(this).also { it.attach() }
         ru.plastinka.data.PlayLog.init(this)
         // Учёт времени прослушивания: настройки уже загружены.

@@ -5,6 +5,7 @@ enum class SettingsPage(val title: String) {
     Main("Настройки"),
     Appearance("Оформление"),
     Sound("Звук"),
+    Downloads("Скачивание"),
     Equalizer("Эквалайзер"),
     Lyrics("Текст песни"),
     Plugins("Плагины"),
@@ -80,6 +81,15 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
     SettingsEntry(
         SettingsPage.Sound, "Нормализация громкости", "Выравнивает громкость треков",
         "громкость уровень replaygain",
+    ),
+    SettingsEntry(
+        SettingsPage.Downloads, "Папка для скачивания",
+        "Куда сохраняются скачанные треки. Выбрать папку предложат при первом «Скачать»",
+        "скачать загрузка папка каталог сохранить",
+    ),
+    SettingsEntry(
+        SettingsPage.Downloads, "Скачивание треков", DOWNLOAD_HINT,
+        "скачать загрузка трек альбом плейлист теги обложка flac mp3",
     ),
     SettingsEntry(
         SettingsPage.Equalizer, "Эквалайзер", "Меняет звук на лету, на качество потока не влияет",

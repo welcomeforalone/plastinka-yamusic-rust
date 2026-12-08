@@ -142,14 +142,34 @@ class FckCensor(
      * [playingOf]. Следующий трек плеер открывает заранее, поэтому поиск идёт до его начала.
      */
     fun resolveSound(api: YandexApi, token: String, id: String, track: Track?): FckSound {
-        explicit.ensureLoaded()
-        replacements.ensureLoaded()
-        val sound = decideQuick(id, track)
-            ?: track?.let { findExplicit(api, token, it) }
-            ?: FckSound.Yandex(id)
+        val sound = soundFor(api, token, id, track)
         val other = (sound as? FckSound.Yandex)?.id?.takeIf { it != id }
         remember(id, FckPlaying(sound, other?.let { loudnessOfTrack(api, token, it) }))
         return sound
+    }
+
+    /**
+     * Звук трека для скачивания: решает так же, как [resolveSound], но ничего не запоминает
+     * (ни [playingOf], ни громкость): «что играет» скачивание не трогает. Кэш найденных
+     * explicit-версий (только номера) обновляется, как и при игре. Блокирует до
+     * [SEARCH_TIMEOUT_MS]: звать не на главном потоке.
+     */
+    fun soundForDownload(api: YandexApi, token: String, id: String, track: Track?): FckSound =
+        soundFor(api, token, id, track)
+
+    /** Звук трека заменён своим файлом пользователя: такой трек не скачивается (файл не копируем). Блокирует чтение списка замен. */
+    fun hasFileReplacement(id: String): Boolean {
+        if (!enabled) return false
+        replacements.ensureLoaded()
+        return replacements.get(id) is Replacement.LocalFile
+    }
+
+    private fun soundFor(api: YandexApi, token: String, id: String, track: Track?): FckSound {
+        explicit.ensureLoaded()
+        replacements.ensureLoaded()
+        return decideQuick(id, track)
+            ?: track?.let { findExplicit(api, token, it) }
+            ?: FckSound.Yandex(id)
     }
 
     /**

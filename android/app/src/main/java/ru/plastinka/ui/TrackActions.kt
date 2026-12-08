@@ -43,6 +43,8 @@ import ru.plastinka.data.FckCensor
 import ru.plastinka.data.ReplaceOutcome
 import ru.plastinka.data.Prefs
 import ru.plastinka.data.Track
+import ru.plastinka.download.platform.DownloadHolder
+import ru.plastinka.playback.AccountHolder
 
 /**
  * Что действие меню может сделать: контекст, открыть страницу (альбом, исполнитель),
@@ -92,7 +94,10 @@ internal fun artistMenuEntry(track: Track): ArtistMenuEntry {
  * интерфейс перерисовывается сам.
  */
 fun trackActions(track: Track, canNavigate: Boolean): List<TrackAction> = buildList {
-    // «Скачать» — этап 7 плана «Android догоняет ПК»; первым пунктом, как на десктопе.
+    // «Скачать» — первым пунктом, как на десктопе; только с подтверждённым Плюсом (правило 2).
+    if (AccountHolder.uid != null) {
+        add(TrackAction(R.drawable.ic_download, "Скачать") { _ -> DownloadHolder.request(listOf(track)) })
+    }
     if (Prefs.copyName) {
         add(TrackAction(R.drawable.ic_copy, "Скопировать название") { host -> copyTrackName(host.context, track) })
     }

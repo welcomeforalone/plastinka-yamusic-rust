@@ -30,6 +30,8 @@ object AccountHolder {
     /** Выход или потеря подписки: отправка запрещена, незавершённые отправки отменены. */
     fun clear() {
         uid = null
+        // Выход или потеря Плюса: скачивание отменяется (правило 2).
+        ru.plastinka.download.platform.DownloadHolder.onAccountCleared()
         // Без подтверждённой подписки снимок очереди не нужен (правило 2): выход и потеря Плюса его удаляют.
         QueueSnapshotStore.deleteAsync()
         while (true) {

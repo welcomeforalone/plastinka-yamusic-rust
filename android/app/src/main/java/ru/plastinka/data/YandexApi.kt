@@ -15,6 +15,7 @@ import okhttp3.OkHttpClient
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Request
+import ru.plastinka.download.TrackMeta
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
@@ -278,6 +279,29 @@ class YandexApi(private val http: OkHttpClient) {
         available = false,
         sourceCoverUri = null,
     )
+
+    /**
+     * Год выхода и номер трека в альбоме для тегов скачанного файла (как `fetch_track_meta`
+     * на десктопе, `docs/api/android-download.md`, 1.2). Чего сервис не сказал или непохожий id —
+     * пустые поля. 401/403 — [UnauthorizedException], прочие коды и сбои сети — исключением.
+     */
+    suspend fun trackMeta(token: String, trackId: String): TrackMeta = withContext(Dispatchers.IO) {
+        if (!plausibleId(trackId)) return@withContext TrackMeta(null, null)
+        val text = postTracks(token, listOf(trackId)) ?: return@withContext TrackMeta(null, null)
+        parseTrackMeta(json.parseToJsonElement(text) as? JsonObject)
+    }
+
+    internal fun parseTrackMeta(root: JsonObject?): TrackMeta {
+        val album = ((root?.get("result") as? JsonArray)?.firstOrNull() as? JsonObject)
+            ?.get("albums").let { it as? JsonArray }?.firstOrNull() as? JsonObject
+        fun number(vararg keys: String): Int? = album?.str(*keys)?.trim()?.toLongOrNull()
+            ?.takeIf { it in 1..Int.MAX_VALUE }?.toInt()
+        return TrackMeta(
+            // Годы вне разумных границ в тег не пишем.
+            year = number("year")?.takeIf { it in 1000..9999 },
+            number = number("trackPosition", "index"),
+        )
+    }
 
     /** Тело ответа `/tracks`; `null` — сервис ответил 400 (плохой id в пачке). */
     private fun postTracks(token: String, batch: List<String>): String? {

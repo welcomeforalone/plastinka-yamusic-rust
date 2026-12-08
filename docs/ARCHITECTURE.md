@@ -26,7 +26,7 @@
 | `assets/icons` | Иконки Lucide (ISC, `LICENSE-lucide.txt`) и свои в том же стиле, встроены в бинарник |
 | `assets/app` | Иконка приложения: исходник SVG, PNG для окна и Linux, ICO для exe, скрипт `make_icon.py` |
 | `build.rs` | Вшивает иконку и сведения о версии в `Plastinka.exe` (Windows) |
-| `android` | Клиент для Android: данные и API (`data`), сервис воспроизведения, эквалайзер, нормализация и спектр (`playback`), экраны на Compose (`ui`) |
+| `android` | Клиент для Android: данные и API (`data`), сервис воспроизведения, эквалайзер, нормализация и спектр (`playback`), экраны на Compose (`ui`), скачивание: чистое ядро без `android.*` — форматы, теги, имена, очередь, исполнитель задания (`download`), и SAF, OkHttp, держатель очереди и служба с уведомлением (`download/platform`) |
 | `packaging` | Ярлык `.desktop` и `install.sh` для Linux-архива, `Info.plist` для `Plastinka.app` в macOS |
 | `.github/workflows` | Сборки по push в `main` (`build-windows.yml`, `build-linux.yml`, `build-macos.yml`, `build-android.yml`) и выпуск релиза по тегу (`release.yml`, см. [RELEASING.md](RELEASING.md)) |
 

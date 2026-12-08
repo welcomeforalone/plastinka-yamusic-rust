@@ -71,6 +71,8 @@ class MainActivity : ComponentActivity() {
                     avatarUrl = avatarUrl,
                     model = model,
                 )
+                // Системные диалоги скачивания: выбор папки и разрешение на уведомления.
+                ru.plastinka.ui.DownloadHost()
             }
         }
     }

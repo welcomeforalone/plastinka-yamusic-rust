@@ -68,6 +68,7 @@ fun SettingsScreen(library: LibraryUi, model: AppViewModel) {
             )
             SettingsPage.Appearance -> AppearanceScreen(onBack = back)
             SettingsPage.Sound -> SoundScreen(onBack = back)
+            SettingsPage.Downloads -> DownloadsScreen(onBack = back)
             SettingsPage.Equalizer -> EqualizerScreen(onBack = back)
             SettingsPage.Lyrics -> LyricsSettingsScreen(onBack = back)
             SettingsPage.Plugins -> PluginsScreen(onBack = back, onOpenStats = { page = SettingsPage.ListenStats })
@@ -138,6 +139,9 @@ private fun SettingsMain(
             }
             SettingsRow(R.drawable.ic_volume, "Звук", "Качество потока и громкость") {
                 onOpen(SettingsPage.Sound)
+            }
+            SettingsRow(R.drawable.ic_download, "Скачивание", rememberDownloadFolderLabel() ?: "Папка не выбрана") {
+                onOpen(SettingsPage.Downloads)
             }
             SettingsRow(R.drawable.ic_equalizer, "Эквалайзер", "Десять полос, пресеты и предусилитель") {
                 onOpen(SettingsPage.Equalizer)

@@ -1,6 +1,14 @@
 package ru.plastinka.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import ru.plastinka.download.platform.DownloadHolder
+import ru.plastinka.playback.AccountHolder
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Box
@@ -71,6 +79,8 @@ fun LikesTab(library: LibraryUi, model: AppViewModel, player: PlayerController?,
                     count = tracks.size,
                     onPlay = { player?.playList(tracks, "Мне нравится", HistoryContext.Liked) },
                     onShuffle = { player?.playList(tracks, "Мне нравится", HistoryContext.Liked, shuffle = true) },
+                    // Весь список «Мне нравится», а не результат поиска по нему (на ПК так же для ListKey::Liked).
+                    onDownload = downloadAllAction(tracks),
                 )
             }
             if (tracks.isEmpty()) {
@@ -218,6 +228,8 @@ fun TracksHeader(
     subtitleContent: (@Composable () -> Unit)? = null,
     /** Кнопка справа от заголовка (сердце исполнителя); `null` — без неё. */
     titleAction: (@Composable () -> Unit)? = null,
+    /** «Скачать всё» третьей кнопкой справа; `null` — без неё (исполнитель, нет Плюса). */
+    onDownload: (() -> Unit)? = null,
 ) {
     Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 14.dp)) {
         cover()
@@ -260,7 +272,28 @@ fun TracksHeader(
                     icon = R.drawable.ic_shuffle,
                     onClick = onShuffle,
                 )
+                if (onDownload != null) DownloadAllButton(onDownload)
             }
         }
     }
 }
+
+/** Круглая кнопка «Скачать всё»: стиль [PillKind.Outline], ширина равна высоте [Pill] (48 dp). */
+@Composable
+private fun DownloadAllButton(onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(48.dp)
+            .clip(CircleShape)
+            .border(1.dp, Pl.outline, CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = "Скачать всё" },
+        contentAlignment = Alignment.Center,
+    ) {
+        PlIcon(R.drawable.ic_download, 18.dp, Pl.text)
+    }
+}
+
+/** «Скачать всё» для списка: только с подтверждённым Плюсом (правило 2) и непустым списком. */
+internal fun downloadAllAction(tracks: List<ru.plastinka.data.Track>): (() -> Unit)? =
+    if (AccountHolder.uid != null && tracks.isNotEmpty()) ({ DownloadHolder.request(tracks) }) else null

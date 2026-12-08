@@ -52,6 +52,7 @@ fun PlaylistScreen(
                         count = tracks.size,
                         onPlay = { player?.playList(tracks, shownTitle, source) },
                         onShuffle = { player?.playList(tracks, shownTitle, source, shuffle = true) },
+                        onDownload = downloadAllAction(tracks),
                         subtitleContent = details?.let { d ->
                             { PlaylistSubtitle(d, tracks.size, tracks.sumOf { it.durationMs ?: 0L }) }
                         },

@@ -89,6 +89,8 @@ object Prefs {
     private const val KEY_UPDATE_CHECKED = "update_checked_at"
     private const val KEY_UPDATE_TOASTED = "update_toasted_version"
     private const val KEY_HISTORY_SYNC = "history_sync"
+    private const val KEY_DOWNLOAD_TREE = "download_tree"
+    private const val KEY_DOWNLOAD_NOTIF_ASKED = "download_notif_asked"
     private const val KEY_WAVE_ACTIVITY = "wave_activity"
     private const val KEY_WAVE_ACTIVITY_NAME = "wave_activity_name"
     private const val KEY_WAVE_DIVERSITY = "wave_diversity"
@@ -154,6 +156,17 @@ object Prefs {
 
     /** Когда в последний раз начиналась автопроверка (мс, часы устройства); 0 — не было. */
     var updateCheckedAt: Long = 0
+        private set
+
+    /**
+     * Папка скачивания: адрес дерева SAF (`content://…/tree/…`); `null` — не выбрана. «Сбросить всё»
+     * её не трогает, как ПК не трогает `download_dir`.
+     */
+    var downloadTree: String? by mutableStateOf(null)
+        private set
+
+    /** Разрешение на уведомления уже просили при первом скачивании (спрашиваем один раз). */
+    var downloadNotifAsked: Boolean = false
         private set
 
     /** Версия, о которой уже сказали тостом: на одну версию один тост. */
@@ -243,6 +256,8 @@ object Prefs {
         autoUpdate = bool(KEY_AUTO_UPDATE, false)
         updateCheckedAt = (all[KEY_UPDATE_CHECKED] as? Long) ?: 0L
         updateToasted = (all[KEY_UPDATE_TOASTED] as? String).orEmpty()
+        downloadTree = (all[KEY_DOWNLOAD_TREE] as? String)?.takeIf { it.isNotBlank() }
+        downloadNotifAsked = bool(KEY_DOWNLOAD_NOTIF_ASKED, false)
         historySync = bool(KEY_HISTORY_SYNC, true)
         copyFormat = CopyName.sanitize(all[KEY_COPY_FORMAT] as? String)
         waveSettings = WaveSettings.fromStored(
@@ -480,6 +495,16 @@ object Prefs {
     fun markUpdateChecked(nowMs: Long) {
         updateCheckedAt = nowMs
         store?.edit()?.putLong(KEY_UPDATE_CHECKED, nowMs)?.apply()
+    }
+
+    fun changeDownloadTree(tree: String?) {
+        downloadTree = tree
+        store?.edit()?.putOrRemove(KEY_DOWNLOAD_TREE, tree)?.apply()
+    }
+
+    fun markDownloadNotifAsked() {
+        downloadNotifAsked = true
+        store?.edit()?.putBoolean(KEY_DOWNLOAD_NOTIF_ASKED, true)?.apply()
     }
 
     fun markUpdateToasted(version: String) {
