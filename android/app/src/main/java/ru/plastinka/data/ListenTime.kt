@@ -323,3 +323,48 @@ fun decodeListen(text: String): ListenStats? {
     }
     return stats
 }
+
+// ------------------------------------------------------------------- копия статистики
+
+/** Копия статистики больше этого размера — не наша (как `MAX_BACKUP` на десктопе). */
+const val LISTEN_BACKUP_MAX = 4L * 1024 * 1024
+
+/** Итог разбора выбранного файла «Восстановить из файла». */
+sealed interface BackupParse {
+    data class Ok(val stats: ListenStats) : BackupParse
+    data object TooBig : BackupParse
+    data object NotOurs : BackupParse
+}
+
+/** Разбор файла копии; `null` вместо [bytes] — файл оказался больше лимита. */
+fun parseBackup(bytes: ByteArray?): BackupParse {
+    if (bytes == null || bytes.size > LISTEN_BACKUP_MAX) return BackupParse.TooBig
+    val text = String(bytes, Charsets.UTF_8).removePrefix("﻿")
+    return decodeListen(text)?.let { BackupParse.Ok(it) } ?: BackupParse.NotOurs
+}
+
+/** Читает не больше [LISTEN_BACKUP_MAX] байт; больше — `null`. */
+fun readBackupBytes(stream: java.io.InputStream): ByteArray? {
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(16 * 1024)
+    while (true) {
+        val n = stream.read(buffer)
+        if (n < 0) break
+        if (out.size() + n > LISTEN_BACKUP_MAX) return null
+        out.write(buffer, 0, n)
+    }
+    return out.toByteArray()
+}
+
+/** Имя файла экспорта по умолчанию. */
+fun exportFileName(today: LocalDate): String = "plastinka-listen-time-${dateText(today)}.json"
+
+/** Текст диалога подтверждения восстановления. */
+fun restoreConfirmText(copy: ListenStats, today: LocalDate): String =
+    "Текущие данные заменятся данными из файла: всего ${formatLong(copy.totals(today).total)}, " +
+        "серия ${daysText(copy.streak.count)}, рекорд ${daysText(copy.streak.best)}. Отменить нельзя."
+
+/** Тост при старте, если данные подняты из резервной копии. */
+fun restoredFromText(day: LocalDate): String =
+    "Статистика восстановлена из резервной копии от " +
+        String.format(Locale.ROOT, "%02d.%02d.%04d", day.dayOfMonth, day.monthValue, day.year)

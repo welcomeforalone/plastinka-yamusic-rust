@@ -1,6 +1,7 @@
 package ru.plastinka.playback
 
 import android.content.Context
+import android.widget.Toast
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -14,6 +15,8 @@ import ru.plastinka.data.ListenSnapshot
 import ru.plastinka.data.ListenStats
 import ru.plastinka.data.ListenTimeStore
 import ru.plastinka.data.ListenTracker
+import ru.plastinka.data.encodeListen
+import ru.plastinka.data.restoredFromText
 import ru.plastinka.data.todayLocal
 import java.io.File
 
@@ -39,6 +42,7 @@ object ListenTimeHolder {
     private val lock = Any()
     private val tracker = ListenTracker()
     private var store: ListenTimeStore? = null
+    private var appContext: Context? = null
     private var sounding = false
     private var loadStarted = false
 
@@ -70,6 +74,7 @@ object ListenTimeHolder {
         val dir = context.applicationContext.filesDir
         synchronized(lock) {
             if (store != null) return
+            appContext = context.applicationContext
             store = ListenTimeStore(
                 File(dir, ListenTimeStore.FILE_NAME),
                 File(dir, "listen_time_backup"),
@@ -105,6 +110,8 @@ object ListenTimeHolder {
                 tracker.visit(todayLocal())
                 publish()
             }
+            // Данные подняты из резервной копии: один раз сообщаем, как на десктопе.
+            loaded.restoredFrom?.let { toast(restoredFromText(it)) }
             // Статистика прочитана: можно синхронизировать с другими устройствами.
             ru.plastinka.datasync.DeviceSyncHolder.onStatsLoaded()
         }
@@ -201,6 +208,41 @@ object ListenTimeHolder {
         // Сброс явный: свои дни в базе синхронизации удаляются, а не восстанавливаются.
         ru.plastinka.datasync.DeviceSyncHolder.noteReset()
         job?.let { (stats, serial) -> write(stats, serial) }
+    }
+
+    /** Тост на главном потоке. */
+    fun toast(text: String) {
+        val context = appContext ?: return
+        main.post { Toast.makeText(context, text, Toast.LENGTH_SHORT).show() }
+    }
+
+    /**
+     * Содержимое «Экспортировать»: переносит живые секунды и отдаёт только свои данные
+     * (без других устройств) в формате `listen_time.json`. `null` — статистика не загружена.
+     */
+    fun exportBytes(): ByteArray? = synchronized(lock) {
+        if (!tracker.loaded) return null
+        tracker.fold(nowMs(), todayLocal())
+        publish()
+        encodeListen(tracker.persistSnapshot()).toByteArray(Charsets.UTF_8)
+    }
+
+    /**
+     * «Восстановить из файла»: данные заменяются копией и сразу пишутся в файл и копии.
+     * Как на десктопе, база синхронизации не помечается (`noteReset` не вызывается).
+     * `false` — статистика не загружена.
+     */
+    fun restore(copy: ListenStats): Boolean {
+        val now = nowMs()
+        val job: Pair<ListenStats, Long>?
+        synchronized(lock) {
+            if (!tracker.loaded) return false
+            tracker.restore(copy, now, todayLocal())
+            job = if (tracker.takeNow(now)) tracker.persistSnapshot() to ++nextSerial else null
+            publish()
+        }
+        job?.let { (stats, serial) -> write(stats, serial) }
+        return true
     }
 
     /** Свои дни из резервной копии (шаг 2: синхронизация) поднимают локальную статистику. */

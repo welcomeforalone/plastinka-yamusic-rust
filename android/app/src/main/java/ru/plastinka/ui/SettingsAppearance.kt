@@ -142,12 +142,6 @@ fun AppearanceScreen(onBack: () -> Unit) {
                 }
             }
             ToggleRow(
-                title = "Цвет волны под обложку",
-                subtitle = "Цвет «Моей волны» и спектра под обложку",
-                checked = Prefs.vibeColorizer,
-                onChange = Prefs::changeVibeColorizer,
-            )
-            ToggleRow(
                 title = "Размытая обложка в плеере",
                 subtitle = "Фон полноэкранного плеера",
                 checked = Prefs.blurCover,

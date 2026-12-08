@@ -84,20 +84,7 @@ class YandexApi(private val http: OkHttpClient) {
         // Ответ завёрнут в `result`: result.account.uid, result.plus/subscription.
         val result = get(token, "$API_BASE/account/status")["result"]?.jsonObject
             ?: throw IllegalStateException("нет result у статуса")
-        val account = result["account"]?.jsonObject
-            ?: throw IllegalStateException("нет account у статуса")
-        val uid = account["uid"]?.jsonPrimitive?.content?.toLongOrNull()
-            ?: throw UnauthorizedException()
-        val hasPlusFlag = { node: kotlinx.serialization.json.JsonElement? ->
-            (node as? kotlinx.serialization.json.JsonObject)
-                ?.get("hasPlus")?.jsonPrimitive?.content == "true"
-        }
-        AccountInfo(
-            uid = uid,
-            displayName = account["displayName"]?.jsonPrimitive?.content
-                ?: account["login"]?.jsonPrimitive?.content ?: "",
-            hasPlus = hasPlusFlag(result["plus"]) || hasPlusFlag(result["subscription"]),
-        )
+        parseAccountInfo(result)
     }
 
     // ------------------------------------------------------------- аватар

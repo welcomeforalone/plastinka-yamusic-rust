@@ -215,6 +215,8 @@ data class AccountInfo(
     val uid: Long,
     val displayName: String,
     val hasPlus: Boolean,
+    /** Срок и вид подписки только для показа; на допуск не влияет. */
+    val plus: PlusDetails = PlusDetails(),
 )
 
 data class DeviceCode(

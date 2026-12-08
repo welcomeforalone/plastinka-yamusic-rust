@@ -72,6 +72,9 @@ class PlastinkaApp : Application() {
         )
         Thread { relink.ensureLoaded() }.apply { isDaemon = true }.start()
         removeLegacyAudio()
+        // Обновления: чистка остатков загрузки. Автопроверка — при открытии окна (MainActivity),
+        // а не при подъёме процесса службой от кнопки наушников.
+        ru.plastinka.data.UpdateHolder.init(this, http)
         sync = ru.plastinka.sync.SyncRuntime(this).also { it.attach() }
         ru.plastinka.data.PlayLog.init(this)
         // Учёт времени прослушивания: настройки уже загружены.

@@ -1,6 +1,14 @@
 package ru.plastinka.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -25,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,9 +44,18 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ru.plastinka.R
+import ru.plastinka.data.BackupParse
+import ru.plastinka.data.ListenStats
 import ru.plastinka.data.Prefs
+import ru.plastinka.data.exportFileName
+import ru.plastinka.data.parseBackup
+import ru.plastinka.data.readBackupBytes
+import ru.plastinka.data.restoreConfirmText
 import ru.plastinka.data.Streak
 import ru.plastinka.data.StatsView
 import ru.plastinka.data.daysText
@@ -74,7 +92,28 @@ fun ListenStatsScreen(onBack: () -> Unit, devices: (@Composable ColumnScope.() -
         }
     }
     var confirmReset by remember { mutableStateOf(false) }
+    // Разобранная копия ждёт подтверждения в диалоге; отмена её выбрасывает.
+    var pendingRestore by remember { mutableStateOf<ListenStats?>(null) }
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) scope.launch { exportTo(context, uri) }
+    }
+    val restoreLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                when (val parsed = readBackup(context, uri)) {
+                    is BackupParse.Ok -> pendingRestore = parsed.stats
+                    BackupParse.TooBig -> toast(context, "Файл больше 4 МБ: это не копия статистики")
+                    BackupParse.NotOurs -> toast(
+                        context,
+                        "Файл не похож на копию статистики Plastinka. Текущие данные не изменены",
+                    )
+                    null -> {}
+                }
+            }
+        }
+    }
     val sync by DeviceSyncHolder.ui.collectAsStateWithLifecycle()
     // Открыли «Статистику»: обновить данные других устройств, если давно не обновляли.
     LaunchedEffect(Unit) { DeviceSyncHolder.request(SyncReason.OpenStats) }
@@ -128,11 +167,25 @@ fun ListenStatsScreen(onBack: () -> Unit, devices: (@Composable ColumnScope.() -
                     Modifier.padding(horizontal = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    PairRow(
+                        { Pill("Поделиться", it, kind = PillKind.Tonal, fillWidth = true, onClick = { share(context, data) }) },
+                        { Pill("Скопировать", it, kind = PillKind.Tonal, fillWidth = true, onClick = { copyStats(context, data) }) },
+                    )
                     Pill(
-                        "Поделиться",
+                        "Экспортировать",
                         kind = PillKind.Tonal,
                         fillWidth = true,
-                        onClick = { share(context, data) },
+                        onClick = { launchPicker(context) { exportLauncher.launch(exportFileName(todayLocal())) } },
+                    )
+                    Pill(
+                        "Восстановить из файла",
+                        kind = PillKind.Tonal,
+                        fillWidth = true,
+                        onClick = {
+                            launchPicker(context) {
+                                restoreLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream"))
+                            }
+                        },
                     )
                     Pill(
                         "Сбросить время",
@@ -143,6 +196,26 @@ fun ListenStatsScreen(onBack: () -> Unit, devices: (@Composable ColumnScope.() -
                 }
             }
         }
+    }
+
+    pendingRestore?.let { copy ->
+        AlertDialog(
+            onDismissRequest = { pendingRestore = null },
+            containerColor = Pl.surface2,
+            title = { PlText("Восстановить статистику из копии?", PlType.headline) },
+            text = { PlText(restoreConfirmText(copy, todayLocal()), PlType.secondary, Pl.text2) },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRestore = null
+                    if (ListenTimeHolder.restore(copy)) toast(context, "Статистика восстановлена")
+                }) { PlText("Восстановить", PlType.secondaryStrong, Pl.accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRestore = null }) {
+                    PlText("Отмена", PlType.secondaryStrong, Pl.text2)
+                }
+            },
+        )
     }
 
     if (confirmReset) {
@@ -181,7 +254,7 @@ fun ListenStatsScreen(onBack: () -> Unit, devices: (@Composable ColumnScope.() -
 fun HeaderStreak(onOpen: (() -> Unit)?) {
     val snapshot by ListenTimeHolder.state.collectAsStateWithLifecycle()
     val sync by DeviceSyncHolder.ui.collectAsStateWithLifecycle()
-    if (onOpen == null || !Prefs.listenTime || !snapshot.loaded) return
+    if (onOpen == null || !Prefs.listenTime || !Prefs.listenStreak || !snapshot.loaded) return
     val days = remember(snapshot.rev, sync.others, Prefs.listenSync, Prefs.syncDeviceId) {
         shownStats(snapshot.stats, true, Prefs.listenSync, Prefs.syncDeviceId, sync.others).streak.count
     }
@@ -321,6 +394,86 @@ private fun WeekCard(data: StatsView) {
             Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
+}
+
+private fun toast(context: Context, text: String) {
+    Toast.makeText(context.applicationContext, text, Toast.LENGTH_SHORT).show()
+}
+
+/** Запуск системного выбора файла; нет приложения для выбора — сообщение, а не сбой. */
+private fun launchPicker(context: Context, launch: () -> Unit) {
+    try {
+        launch()
+    } catch (_: Exception) {
+        toast(context, "На устройстве нет приложения для выбора файлов")
+    }
+}
+
+/** «Скопировать»: тот же текст, что у «Поделиться», в буфер обмена. */
+private fun copyStats(context: Context, data: StatsView) {
+    val text = shareText(data.totals, data.week, Streak(data.streak, data.best))
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    try {
+        clipboard?.setPrimaryClip(ClipData.newPlainText("Статистика Plastinka", text)) ?: run {
+            toast(context, "Не удалось скопировать")
+            return
+        }
+    } catch (_: Exception) {
+        toast(context, "Не удалось скопировать")
+        return
+    }
+    toast(context, "Статистика скопирована")
+}
+
+/** Причина сбоя ввода-вывода по-русски; [writing] — запись или чтение. */
+private fun ioReason(e: Exception, writing: Boolean): String = when {
+    e is java.io.FileNotFoundException -> "папка или файл не найдены"
+    e is SecurityException -> "нет доступа"
+    e is java.io.IOException && e.message?.contains("ENOSPC") == true -> "нет места на устройстве"
+    writing -> "ошибка записи"
+    else -> "ошибка чтения"
+}
+
+private fun displayName(context: Context, uri: Uri): String? = try {
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) c.getString(0) else null
+    }
+} catch (_: Exception) {
+    null
+}
+
+/** Запись копии в выбранный файл. Данные берутся в момент записи, только свои. */
+private suspend fun exportTo(context: Context, uri: Uri) {
+    val message = withContext(Dispatchers.IO) {
+        val bytes = ListenTimeHolder.exportBytes()
+            ?: return@withContext "Статистика ещё не загружена"
+        try {
+            // "wt": обрезать старое содержимое, иначе у части провайдеров останется «хвост».
+            val out = context.contentResolver.openOutputStream(uri, "wt")
+                ?: return@withContext "Не удалось сохранить копию: ошибка записи"
+            out.use { it.write(bytes) }
+            displayName(context, uri)?.let { "Копия сохранена: $it" } ?: "Копия сохранена"
+        } catch (e: Exception) {
+            "Не удалось сохранить копию: ${ioReason(e, true)}"
+        }
+    }
+    toast(context, message)
+}
+
+/** Чтение и разбор выбранного файла. `null` — ошибка чтения, сообщение уже показано. */
+private suspend fun readBackup(context: Context, uri: Uri): BackupParse? = withContext(Dispatchers.IO) {
+    val bytes: ByteArray? = try {
+        val stream = context.contentResolver.openInputStream(uri)
+        if (stream == null) {
+            withContext(Dispatchers.Main) { toast(context, "Не удалось прочитать файл: ошибка чтения") }
+            return@withContext null
+        }
+        stream.use { readBackupBytes(it) }
+    } catch (e: Exception) {
+        withContext(Dispatchers.Main) { toast(context, "Не удалось прочитать файл: ${ioReason(e, false)}") }
+        return@withContext null
+    }
+    parseBackup(bytes)
 }
 
 /** «Поделиться»: системное окно выбора с текстом статистики. */

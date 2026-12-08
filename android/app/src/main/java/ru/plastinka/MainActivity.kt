@@ -44,6 +44,8 @@ class MainActivity : ComponentActivity() {
         Pip.setInPip(isInPictureInPictureMode)
         // Поворот экрана не перезапускает загрузку: библиотека уже есть или грузится.
         if (model.loggedIn) model.ensureLibrary()
+        // Автопроверка обновлений (если включена, не чаще раза в 6 часов): только когда окно открыто.
+        ru.plastinka.data.UpdateHolder.autoCheckIfDue()
         setContent {
             // Значки системных панелей: тёмные на светлой теме, светлые на тёмной и поверх
             // тёмных областей (полноэкранный плеер). Меняются сразу вместе с темой.

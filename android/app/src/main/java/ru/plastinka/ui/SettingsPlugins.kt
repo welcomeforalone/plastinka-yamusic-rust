@@ -50,7 +50,7 @@ import ru.plastinka.datasync.rowText
 import ru.plastinka.playback.QueueHolder
 import ru.plastinka.playback.currentTrack
 
-/** «Плагины»: FckCensor, Slopless, CopyTrackName, YandexMusicTime. Все выключены по умолчанию. */
+/** «Плагины»: FckCensor, Slopless, CopyTrackName, VibeColorizer, YandexMusicTime. FckCensor включён по умолчанию, остальные выключены. */
 @Composable
 fun PluginsScreen(onBack: () -> Unit, onOpenStats: () -> Unit = {}) {
     SettingsPageScaffold("Плагины", onBack) {
@@ -60,7 +60,23 @@ fun PluginsScreen(onBack: () -> Unit, onOpenStats: () -> Unit = {}) {
         Spacer(Modifier.height(12.dp))
         CopyNameCard()
         Spacer(Modifier.height(12.dp))
+        VibeCard()
+        Spacer(Modifier.height(12.dp))
         ListenTimeCard(onOpenStats)
+    }
+}
+
+// ----------------------------------------------------------------- VibeColorizer
+
+@Composable
+private fun VibeCard() {
+    GroupCard {
+        ToggleRow(
+            title = "VibeColorizer",
+            subtitle = "Цвет «Моей волны» и спектра под обложку играющего трека",
+            checked = Prefs.vibeColorizer,
+            onChange = Prefs::changeVibeColorizer,
+        )
     }
 }
 
@@ -76,11 +92,29 @@ private fun ListenTimeCard(onOpenStats: () -> Unit) {
             onChange = Prefs::changeListenTime,
         )
         if (Prefs.listenTime) {
+            ToggleRow(
+                title = "Серия дней подряд",
+                subtitle = "Огонёк с числом дней рядом с аватаркой. Пропущенный день обнуляет серию; " +
+                    "если скрыть огонёк, счёт не сбрасывается",
+                checked = Prefs.listenStreak,
+                onChange = Prefs::changeListenStreak,
+            )
+            ToggleRow(
+                title = "Пункт «Статистика» в меню",
+                subtitle = "Строка в «Коллекции» с временем по периодам и серией",
+                checked = Prefs.listenMenu,
+                onChange = Prefs::changeListenMenu,
+            )
             StatusRow(
-                "Статистика",
-                "Сегодня, неделя, месяц, год, серия и рекорд",
+                "Экран статистики",
+                "Открывается и при скрытой строке в «Коллекции»",
                 "Открыть",
                 onOpenStats,
+            )
+            StatusRow(
+                "Резервные копии",
+                "Каждый день, последние 30 копий. Если файл статистики пропадёт или испортится, " +
+                    "Plastinka восстановит его сама",
             )
             ToggleRow(
                 title = "Синхронизировать между устройствами",
@@ -103,7 +137,7 @@ private fun ListenTimeCard(onOpenStats: () -> Unit) {
 
 /** Строка состояния плагина: текст и, если нужно, небольшая кнопка справа. */
 @Composable
-private fun StatusRow(title: String, text: String, action: String? = null, onAction: () -> Unit = {}) {
+internal fun StatusRow(title: String, text: String, action: String? = null, onAction: () -> Unit = {}) {
     Row(
         Modifier.fillMaxWidth().padding(start = 14.dp, end = 16.dp, top = 6.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,

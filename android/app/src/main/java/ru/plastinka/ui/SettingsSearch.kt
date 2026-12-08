@@ -9,6 +9,7 @@ enum class SettingsPage(val title: String) {
     Lyrics("Текст песни"),
     Plugins("Плагины"),
     SyncTogether("Слушать вместе"),
+    Updates("Обновления"),
     About("О программе"),
 
     /** Подэкран плагина YandexMusicTime; «назад» ведёт в «Плагины». */
@@ -63,10 +64,6 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
     SettingsEntry(
         SettingsPage.Appearance, "Визуализатор", "Спектр звука в плеере",
         "спектр анимация эффекты плеер",
-    ),
-    SettingsEntry(
-        SettingsPage.Appearance, "Цвет волны под обложку", "Цвет «Моей волны» и спектра под обложку",
-        "vibecolorizer vibe colorizer вайб колорайзер моя волна",
     ),
     SettingsEntry(
         SettingsPage.Appearance, "Размытая обложка в плеере", "Фон полноэкранного плеера",
@@ -145,8 +142,26 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
         "копировать название формат artist title album буфер обмена плагин",
     ),
     SettingsEntry(
+        SettingsPage.Plugins, "VibeColorizer", "Цвет «Моей волны» и спектра под обложку играющего трека",
+        "vibecolorizer vibe colorizer вайб колорайзер моя волна цвет обложка спектр плагин",
+    ),
+    SettingsEntry(
         SettingsPage.Plugins, "YandexMusicTime", "Время прослушивания по дням и серия дней подряд",
         "статистика время прослушивания серия дней огонёк рекорд неделя плагин",
+    ),
+    SettingsEntry(
+        SettingsPage.Plugins, "Серия дней подряд",
+        "Огонёк с числом дней рядом с аватаркой. Пропущенный день обнуляет серию; если скрыть огонёк, счёт не сбрасывается",
+        "огонёк стрик серия дни подряд статистика yandexmusictime скрыть",
+    ),
+    SettingsEntry(
+        SettingsPage.Plugins, "Пункт «Статистика» в меню", "Строка в «Коллекции» с временем по периодам и серией",
+        "статистика меню коллекция строка yandexmusictime скрыть",
+    ),
+    SettingsEntry(
+        SettingsPage.Plugins, "Резервные копии",
+        "Каждый день, последние 30 копий. Если файл статистики пропадёт или испортится, Plastinka восстановит его сама",
+        "копия копии резервная восстановить статистика файл yandexmusictime",
     ),
     SettingsEntry(
         SettingsPage.Plugins, "Синхронизировать между устройствами",
@@ -164,6 +179,15 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
     SettingsEntry(
         SettingsPage.SyncTogether, "Подключение по адресу", "Если устройства не видят друг друга",
         "ip адрес брандмауэр wi-fi сеть вручную",
+    ),
+    SettingsEntry(
+        SettingsPage.Updates, "Проверять обновления автоматически",
+        "При запуске, не чаще раза в 6 часов. Скачивается только с GitHub проекта, файл сверяется по SHA-256",
+        "обновление обновить версия автообновление автопроверка github релиз apk",
+    ),
+    SettingsEntry(
+        SettingsPage.Updates, "Проверка обновлений", "Проверить, скачать и установить новую версию",
+        "обновление обновить версия установить скачать apk релиз github проверить",
     ),
     SettingsEntry(
         SettingsPage.About, "О программе", "Версия, лицензии, отчёт о сбое",

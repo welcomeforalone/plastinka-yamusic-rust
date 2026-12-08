@@ -56,8 +56,8 @@ enum class AudioQuality(
  * Настройки приложения: SharedPreferences `plastinka`, только метаданные
  * (ничего про звук и токен). Поля — состояние Compose: смена сразу видна в
  * интерфейсе; сервис воспроизведения живёт в том же процессе и читает те же
- * поля. Значения по умолчанию — как на десктопе (src/ui/mod.rs), кроме
- * цвета волны: он выключен, как все плагины.
+ * поля. Значения по умолчанию — как на десктопе (src/ui/mod.rs,
+ * src/plugins/mod.rs): FckCensor включён, остальные плагины выключены.
  */
 object Prefs {
     private const val FILE = "plastinka"
@@ -83,6 +83,11 @@ object Prefs {
     private const val KEY_COPY_FORMAT = "plugin_copy_name_format"
     private const val KEY_LISTEN_TIME = "plugin_listen_time"
     private const val KEY_LISTEN_SYNC = "plugin_listen_time_sync"
+    private const val KEY_LISTEN_STREAK = "plugin_listen_streak"
+    private const val KEY_LISTEN_MENU = "plugin_listen_menu"
+    private const val KEY_AUTO_UPDATE = "auto_update"
+    private const val KEY_UPDATE_CHECKED = "update_checked_at"
+    private const val KEY_UPDATE_TOASTED = "update_toasted_version"
     private const val KEY_HISTORY_SYNC = "history_sync"
     private const val KEY_WAVE_ACTIVITY = "wave_activity"
     private const val KEY_WAVE_ACTIVITY_NAME = "wave_activity_name"
@@ -116,8 +121,9 @@ object Prefs {
     var lyricsGenius by mutableStateOf(false)
         private set
 
-    // Плагины: все выключены по умолчанию (автопропуск Slopless включён вместе с плагином, как на десктопе).
-    var fckCensor by mutableStateOf(false)
+    // Плагины: FckCensor включён по умолчанию (ключа нет — включён), остальные выключены
+    // (автопропуск Slopless включён вместе с плагином, как на десктопе).
+    var fckCensor by mutableStateOf(true)
         private set
 
     /** FckCensor: искать на Яндексе explicit-версию цензурного трека (включено по умолчанию, как на десктопе). */
@@ -140,6 +146,26 @@ object Prefs {
 
     /** YandexMusicTime: синхронизировать статистику между устройствами через DataSync (включено по умолчанию, как на десктопе). */
     var listenSync by mutableStateOf(true)
+        private set
+
+    /** Автопроверка обновлений на GitHub при запуске, не чаще раза в 6 часов (по умолчанию выключена, как на десктопе). */
+    var autoUpdate by mutableStateOf(false)
+        private set
+
+    /** Когда в последний раз начиналась автопроверка (мс, часы устройства); 0 — не было. */
+    var updateCheckedAt: Long = 0
+        private set
+
+    /** Версия, о которой уже сказали тостом: на одну версию один тост. */
+    var updateToasted: String = ""
+        private set
+
+    /** YandexMusicTime: огонёк серии в заголовках (включено по умолчанию, как на десктопе); счёт серии идёт и при скрытом огоньке. */
+    var listenStreak by mutableStateOf(true)
+        private set
+
+    /** YandexMusicTime: строка «Статистика» в «Коллекции» (включено по умолчанию, как на десктопе). */
+    var listenMenu by mutableStateOf(true)
         private set
 
     /** «История с других устройств»: общий журнал прослушиваний через DataSync (включено по умолчанию, не зависит от плагина). */
@@ -204,7 +230,7 @@ object Prefs {
         lyricsLrclib = bool(KEY_LRCLIB, true)
         lyricsGenius = bool(KEY_GENIUS, false)
         eq = EqState.fromJson(all[KEY_EQ] as? String)
-        fckCensor = bool(KEY_FCKCENSOR, false)
+        fckCensor = bool(KEY_FCKCENSOR, true)
         fckExplicit = bool(KEY_FCK_EXPLICIT, true)
         slopless = bool(KEY_SLOPLESS, false)
         slopAutoskip = bool(KEY_SLOP_AUTOSKIP, true)
@@ -212,6 +238,11 @@ object Prefs {
         copyName = bool(KEY_COPY_NAME, false)
         listenTime = bool(KEY_LISTEN_TIME, false)
         listenSync = bool(KEY_LISTEN_SYNC, true)
+        listenStreak = bool(KEY_LISTEN_STREAK, true)
+        listenMenu = bool(KEY_LISTEN_MENU, true)
+        autoUpdate = bool(KEY_AUTO_UPDATE, false)
+        updateCheckedAt = (all[KEY_UPDATE_CHECKED] as? Long) ?: 0L
+        updateToasted = (all[KEY_UPDATE_TOASTED] as? String).orEmpty()
         historySync = bool(KEY_HISTORY_SYNC, true)
         copyFormat = CopyName.sanitize(all[KEY_COPY_FORMAT] as? String)
         waveSettings = WaveSettings.fromStored(
@@ -396,7 +427,7 @@ object Prefs {
 
     /**
      * «Сбросить всё»: звук, оформление (акцент и тему возвращают `AccentState` и `ThemeState`, см. экран настроек), текст
-     * песни, эквалайзер и плагины возвращаются к значениям по умолчанию. Остаются
+     * песни, эквалайзер и плагины возвращаются к значениям по умолчанию (FckCensor — во «включён»). Остаются
      * свои пресеты эквалайзера и настройки «Моей волны» (как на десктопе). Согласие на
      * «Не нравится» Slopless сбрасывается вместе с плагином. Каждое значение меняется
      * тем же методом, что при ручной смене, поэтому плеер, спектр, нормализатор и
@@ -412,7 +443,7 @@ object Prefs {
         changeLyricsLrclib(true)
         changeLyricsGenius(false)
         changeEq(EqState(custom = eq.custom), save = true)
-        if (fckCensor) changeFckCensor(false)
+        if (!fckCensor) changeFckCensor(true)
         if (!fckExplicit) changeFckExplicit(true)
         if (slopless) changeSlopless(false)
         if (!slopAutoskip) changeSlopAutoskip(true)
@@ -422,6 +453,10 @@ object Prefs {
         // Выключение сохраняет накопленное; сама статистика остаётся (как на десктопе).
         if (listenTime) changeListenTime(false)
         if (!listenSync) changeListenSync(true)
+        if (!listenStreak) changeListenStreak(true)
+        if (!listenMenu) changeListenMenu(true)
+        // Метка последней проверки остаётся: это не настройка.
+        if (autoUpdate) changeAutoUpdate(false)
         if (!historySync) changeHistorySync(true)
         if (syncEnabled) changeSyncEnabled(false)
         changeSyncDelay(0)
@@ -431,6 +466,31 @@ object Prefs {
         if (value == null) remove(key) else putString(key, value)
 
     // ------------------------------------------------------------ плагины
+
+    fun changeListenStreak(on: Boolean) {
+        listenStreak = on
+        store?.edit()?.putBoolean(KEY_LISTEN_STREAK, on)?.apply()
+    }
+
+    fun changeAutoUpdate(on: Boolean) {
+        autoUpdate = on
+        store?.edit()?.putBoolean(KEY_AUTO_UPDATE, on)?.apply()
+    }
+
+    fun markUpdateChecked(nowMs: Long) {
+        updateCheckedAt = nowMs
+        store?.edit()?.putLong(KEY_UPDATE_CHECKED, nowMs)?.apply()
+    }
+
+    fun markUpdateToasted(version: String) {
+        updateToasted = version
+        store?.edit()?.putString(KEY_UPDATE_TOASTED, version)?.apply()
+    }
+
+    fun changeListenMenu(on: Boolean) {
+        listenMenu = on
+        store?.edit()?.putBoolean(KEY_LISTEN_MENU, on)?.apply()
+    }
 
     fun changeFckCensor(on: Boolean) {
         fckCensor = on

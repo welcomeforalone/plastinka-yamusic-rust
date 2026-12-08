@@ -309,7 +309,7 @@ private fun CollectionHub(
             onOpen(CollectionRoute.Artists)
         }
         HubRow(R.drawable.ic_history, "История", null) { onOpen(CollectionRoute.History) }
-        if (Prefs.listenTime) {
+        if (Prefs.listenTime && Prefs.listenMenu) {
             HubRow(R.drawable.ic_chart, "Статистика", null) { onOpen(CollectionRoute.ListenStats) }
         }
         val topArtists = collection.top.orEmpty()

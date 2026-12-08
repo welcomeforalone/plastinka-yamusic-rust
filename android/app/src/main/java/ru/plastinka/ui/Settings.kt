@@ -30,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -43,7 +44,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.plastinka.Diagnostics
 import ru.plastinka.R
+import ru.plastinka.data.PlusDetails
 import ru.plastinka.data.Prefs
+import ru.plastinka.data.UpdateHolder
+import ru.plastinka.data.summary
+import ru.plastinka.data.plusLine
 
 private const val UNOFFICIAL = "Неофициальный клиент, не связан с ООО «Яндекс»"
 
@@ -68,6 +73,7 @@ fun SettingsScreen(library: LibraryUi, model: AppViewModel) {
             SettingsPage.Plugins -> PluginsScreen(onBack = back, onOpenStats = { page = SettingsPage.ListenStats })
             SettingsPage.ListenStats -> ListenStatsScreen(onBack = back)
             SettingsPage.SyncTogether -> SyncSettingsScreen(onBack = back)
+            SettingsPage.Updates -> UpdatesScreen(onBack = back)
             SettingsPage.About -> AboutScreen(onBack = back)
         }
     }
@@ -118,7 +124,7 @@ private fun SettingsMain(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(8.dp).background(Pl.growth, CircleShape))
                         Spacer(Modifier.width(6.dp))
-                        PlText("Плюс активен", PlType.caption, Pl.text2)
+                        PlText(plusLine(library.account?.plus ?: PlusDetails()), PlType.caption, Pl.text2, maxLines = 2)
                     }
                 }
                 Spacer(Modifier.width(14.dp))
@@ -155,8 +161,12 @@ private fun SettingsMain(
             SettingsRow(R.drawable.ic_devices, "Слушать вместе", if (Prefs.syncEnabled) "Включено" else "Одна музыка на двух устройствах") {
                 onOpen(SettingsPage.SyncTogether)
             }
-            SettingsRow(R.drawable.ic_plug, "Плагины", "FckCensor, Slopless, CopyTrackName") {
+            SettingsRow(R.drawable.ic_plug, "Плагины", "FckCensor, Slopless, YandexMusicTime и другие") {
                 onOpen(SettingsPage.Plugins)
+            }
+            val updateState by UpdateHolder.state.collectAsStateWithLifecycle()
+            SettingsRow(R.drawable.ic_retry, "Обновления", updateState.summary(UpdateHolder.installedVersion)) {
+                onOpen(SettingsPage.Updates)
             }
             SettingsRow(R.drawable.ic_about, "О программе", "Версия, лицензии, отчёт о сбое") {
                 onOpen(SettingsPage.About)
