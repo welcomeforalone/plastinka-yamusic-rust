@@ -5,15 +5,22 @@
 //! отрисовку только при нулевом размере, поэтому свёрнутое окно продолжало
 //! бы перерисовываться: спектр, спиннеры, бегущая строка и анимации сами
 //! просят следующую перерисовку на каждом `RedrawRequested`. Обёртка пока
-//! `paused` не передаёт детям это событие, и никто не просит следующий кадр.
-//! Всё остальное (остальные события, раскладка, состояние, оверлеи) идёт
-//! содержимому как обычно, поэтому прокрутка и фокус не теряются.
+//! `paused` передаёт детям это событие «тихо» (см. [`quiet_redraw`]), и никто
+//! не просит следующий кадр. Всё остальное (остальные события, раскладка,
+//! состояние, оверлеи) идёт содержимому как обычно, поэтому прокрутка и фокус
+//! не теряются.
 //!
 //! Та же обёртка работает и для окна без фокуса ([`idle`]): декоративные
 //! виджеты (столбики «играет», бегущая строка, курсор поля ввода) сами просят
 //! кадр на каждой перерисовке и без неё бы рисовали окно бесконечно. Но
 //! пока пользователь водит мышью по окну без фокуса, отклик на наведение
 //! нужен, поэтому после последнего ввода перерисовки идут ещё [`GRACE`].
+//!
+//! Почему не прятать перерисовку совсем. Кнопки, поля и переключатели iced
+//! запоминают своё состояние (наведение, нажатие) только на `RedrawRequested`,
+//! а без него рисуются как недоступные. Каждая смена вида создаёт их заново,
+//! поэтому в окне без фокуса после первой же смены (при игре — раз в секунду)
+//! все кнопки становились серыми.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
@@ -27,7 +34,7 @@ use iced::{Element, Event, Length, Rectangle, Size, Theme, Vector, mouse, window
 /// ещё перерисовывается как обычно: хватает на плавное наведение.
 const GRACE: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// Обёртка: пока `paused`, дети не получают `RedrawRequested`.
+/// Обёртка: пока `paused`, дети получают `RedrawRequested` только тихо.
 pub fn pause<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     paused: bool,
@@ -39,8 +46,8 @@ pub fn pause<'a, Message: 'a>(
     })
 }
 
-/// Обёртка для окна без фокуса: пока `idle`, дети не получают
-/// `RedrawRequested`, кроме [`GRACE`] после ввода. В счётчик кадров не входит.
+/// Обёртка для окна без фокуса: пока `idle`, дети получают `RedrawRequested`
+/// только тихо, кроме [`GRACE`] после ввода. В счётчик кадров не входит.
 pub fn idle<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     idle: bool,
@@ -59,10 +66,12 @@ struct Pause<'a, Message> {
     grace: bool,
 }
 
-/// Состояние обёртки: когда в последний раз был ввод.
+/// Состояние обёртки: когда в последний раз был ввод и время последней
+/// перерисовки, которую дети получили как есть.
 #[derive(Default)]
 struct State {
     last_input: Option<Instant>,
+    delivered: Option<Instant>,
 }
 
 /// Нужно ли скрыть событие от детей. `recent` — ввод был не раньше [`GRACE`]
@@ -71,6 +80,20 @@ fn swallows(paused: bool, grace: bool, recent: bool, event: &Event) -> bool {
     paused
         && !(grace && recent)
         && matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+}
+
+/// Что дети получают вместо спрятанной перерисовки: ту же перерисовку, но со
+/// временем последней настоящей (`delivered`; если её не было — с временем
+/// события). Кнопки так узнают своё состояние, а то, что движется по времени
+/// (бегущая строка, текст песни, переходы), стоит на месте. Ответ детей
+/// (просьбы о кадре, сообщения) обёртка отбрасывает. `None` — не перерисовка.
+fn quiet_redraw(delivered: Option<Instant>, event: &Event) -> Option<Event> {
+    match event {
+        Event::Window(window::Event::RedrawRequested(now)) => Some(Event::Window(
+            window::Event::RedrawRequested(delivered.unwrap_or(*now)),
+        )),
+        _ => None,
+    }
 }
 
 /// Ввод, после которого окно без фокуса перерисовывается как обычно.
@@ -140,14 +163,25 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Pause<'_, Message> {
         let recent = state
             .last_input
             .is_some_and(|at| Instant::now().saturating_duration_since(at) < GRACE);
+        let Some(child) = tree.children.first_mut() else {
+            return;
+        };
         if swallows(self.paused, self.grace, recent, event) {
+            if let Some(quiet) = quiet_redraw(state.delivered, event) {
+                let mut dropped = Vec::new();
+                let mut muted = Shell::new(&mut dropped);
+                self.content.as_widget_mut().update(
+                    child, &quiet, layout, cursor, renderer, clipboard, &mut muted, viewport,
+                );
+            }
             return;
         }
-        if let Some(child) = tree.children.first_mut() {
-            self.content.as_widget_mut().update(
-                child, event, layout, cursor, renderer, clipboard, shell, viewport,
-            );
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            state.delivered = Some(*now);
         }
+        self.content.as_widget_mut().update(
+            child, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
     }
 
     fn draw(
@@ -242,5 +276,22 @@ mod tests {
         assert!(swallows(true, false, true, &redraw));
         assert!(is_input(&Event::Mouse(mouse::Event::CursorLeft)));
         assert!(!is_input(&redraw));
+    }
+
+    #[test]
+    fn quiet_redraw_keeps_time_of_last_real_one() {
+        let earlier = Instant::now();
+        let now = earlier + std::time::Duration::from_secs(3);
+        let redraw = Event::Window(window::Event::RedrawRequested(now));
+        // Время стоит на последней настоящей перерисовке.
+        assert_eq!(
+            quiet_redraw(Some(earlier), &redraw),
+            Some(Event::Window(window::Event::RedrawRequested(earlier)))
+        );
+        // Настоящих ещё не было: время самого события.
+        assert_eq!(quiet_redraw(None, &redraw), Some(redraw.clone()));
+        // Остальные события тихими не бывают.
+        let resized = Event::Window(window::Event::Resized(Size::new(10.0, 10.0)));
+        assert_eq!(quiet_redraw(Some(earlier), &resized), None);
     }
 }

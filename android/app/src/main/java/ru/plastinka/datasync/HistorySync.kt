@@ -19,7 +19,6 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneId
 import java.util.TreeMap
 import java.util.UUID
@@ -208,7 +207,9 @@ fun mergeShared(
     for (device in remote) {
         for (play in device.plays) {
             val track = models[play.trackId]?.takeIf { it.title.isNotBlank() } ?: continue
-            val date = LocalDate.ofInstant(Instant.ofEpochSecond(play.at), zone)
+            // Не `LocalDate.ofInstant`: он есть только с Android 14 (API 34),
+            // на Android 8–13 экран «История» падал бы.
+            val date = Instant.ofEpochSecond(play.at).atZone(zone).toLocalDate()
             shared += LocalPlay(track, play.context, date, play.at * 1000, device.info.name)
         }
     }
