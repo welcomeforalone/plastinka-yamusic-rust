@@ -339,7 +339,7 @@ sealed interface BackupParse {
 /** Разбор файла копии; `null` вместо [bytes] — файл оказался больше лимита. */
 fun parseBackup(bytes: ByteArray?): BackupParse {
     if (bytes == null || bytes.size > LISTEN_BACKUP_MAX) return BackupParse.TooBig
-    val text = String(bytes, Charsets.UTF_8).removePrefix("﻿")
+    val text = String(bytes, Charsets.UTF_8).removePrefix("\uFEFF")
     return decodeListen(text)?.let { BackupParse.Ok(it) } ?: BackupParse.NotOurs
 }
 

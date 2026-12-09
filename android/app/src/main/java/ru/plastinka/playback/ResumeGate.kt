@@ -3,6 +3,8 @@ package ru.plastinka.playback
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaButtonReceiver
 
 /** Итог проверки статуса аккаунта при продолжении с наушников. */
@@ -120,7 +122,9 @@ object ResumeGate {
  * Приёмник кнопки наушников (MEDIA_BUTTON). Служба поднимается как служба переднего плана, только если
  * есть что продолжать; иначе нажатие не заставит систему ждать уведомления, которого не будет.
  */
+@OptIn(UnstableApi::class)
 class PlastinkaMediaButtonReceiver : MediaButtonReceiver() {
+    @OptIn(UnstableApi::class)
     override fun shouldStartForegroundService(intent: Intent): Boolean {
         val start = ResumeGate.shouldStartNow()
         ResumeGate.foregroundRequested = start

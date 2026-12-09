@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +34,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -43,6 +47,15 @@ import ru.plastinka.R
 import ru.plastinka.data.AccountInfo
 
 private val SCREEN_PADDING = 24.dp
+
+/** Ширина колонки входа: на планшете и в альбомной ориентации кнопки не растягиваются на весь экран. */
+private val LOGIN_MAX_WIDTH = 440.dp
+
+/** Ниже этой высоты экран входа сжимается: пластинка и отступы меньше, подпись уходит в прокрутку. */
+private val LOGIN_COMPACT_HEIGHT = 640.dp
+
+/** Шире этого и шире, чем высота, — альбомная раскладка в две колонки. */
+private val LOGIN_LANDSCAPE_WIDTH = 560.dp
 
 /** Общая подложка ворот: чёрный фон и свечение акцентом сверху (glowTop — верх круга от края экрана). */
 @Composable
@@ -70,39 +83,98 @@ private fun Spinner(size: Int = 18) {
 
 // ------------------------------------------------------------------ вход
 
+/**
+ * Экран входа. В альбомной ориентации — две колонки (пластинка с заголовком и код с кнопками),
+ * на низком экране или с крупным шрифтом всё компактнее, а затемнение у нижнего края
+ * показывает, что ниже есть ещё (код и кнопки не теряются за краем).
+ */
 @Composable
 fun LoginScreen(login: LoginUi, onLogin: () -> Unit, onRetrySave: () -> Unit) {
     GateBackground(glowAlpha = 0.5f) {
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-            Column(
-                Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = SCREEN_PADDING)
-                    .padding(top = 56.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Vinyl(112.dp)
-                Spacer(Modifier.height(28.dp))
-                PlText("Вход в Plastinka", PlType.display, textAlign = TextAlign.Center)
-                Spacer(Modifier.height(10.dp))
-                login.notice?.let {
-                    PlText(it, PlType.secondary, Pl.text2, textAlign = TextAlign.Center)
-                    Spacer(Modifier.height(10.dp))
+        BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+            val landscape = maxWidth > maxHeight && maxWidth >= LOGIN_LANDSCAPE_WIDTH
+            val compact = landscape || maxHeight < LOGIN_COMPACT_HEIGHT
+            val scroll = rememberScrollState()
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .verticalScroll(scroll)
+                            .padding(horizontal = SCREEN_PADDING)
+                            .padding(top = if (compact) 16.dp else 56.dp, bottom = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        if (landscape) {
+                            Row(
+                                Modifier.widthIn(max = LOGIN_MAX_WIDTH * 2).fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(32.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    LoginHeader(login, vinyl = 72.dp, gap = 16.dp)
+                                }
+                                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    LoginBody(login, onLogin, onRetrySave)
+                                }
+                            }
+                        } else {
+                            Column(
+                                Modifier.widthIn(max = LOGIN_MAX_WIDTH).fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                if (compact) {
+                                    LoginHeader(login, vinyl = 72.dp, gap = 16.dp)
+                                } else {
+                                    LoginHeader(login, vinyl = 112.dp, gap = 28.dp)
+                                }
+                                LoginBody(login, onLogin, onRetrySave)
+                            }
+                        }
+                        if (compact) LoginFooter(Modifier.padding(top = 8.dp))
+                    }
+                    if (scroll.canScrollForward) {
+                        Box(
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(40.dp)
+                                .background(Brush.verticalGradient(listOf(Color.Transparent, Pl.bg))),
+                        )
+                    }
                 }
-                LoginBody(login, onLogin, onRetrySave)
+                if (!compact) {
+                    LoginFooter(Modifier.padding(horizontal = SCREEN_PADDING, vertical = 16.dp))
+                }
             }
-            PlText(
-                "Пароль вводится только на странице Яндекса.\n" +
-                    "Неофициальный клиент, не связан с ООО «Яндекс».",
-                PlType.caption,
-                Pl.text3,
-                Modifier.fillMaxWidth().padding(horizontal = SCREEN_PADDING, vertical = 16.dp),
-                textAlign = TextAlign.Center,
-            )
         }
     }
+}
+
+/** Пластинка, заголовок и пояснение над кодом. */
+@Composable
+private fun LoginHeader(login: LoginUi, vinyl: Dp, gap: Dp) {
+    Vinyl(vinyl)
+    Spacer(Modifier.height(gap))
+    PlText("Вход в Plastinka", PlType.display, textAlign = TextAlign.Center)
+    Spacer(Modifier.height(10.dp))
+    login.notice?.let {
+        PlText(it, PlType.secondary, Pl.text2, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(10.dp))
+    }
+}
+
+/** Подпись внизу экрана входа. */
+@Composable
+private fun LoginFooter(modifier: Modifier) {
+    PlText(
+        "Пароль вводится только на странице Яндекса.\n" +
+            "Неофициальный клиент, не связан с ООО «Яндекс».",
+        PlType.caption,
+        Pl.text3,
+        modifier.fillMaxWidth(),
+        textAlign = TextAlign.Center,
+    )
 }
 
 @Composable

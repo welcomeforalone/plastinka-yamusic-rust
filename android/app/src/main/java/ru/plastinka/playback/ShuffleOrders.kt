@@ -1,5 +1,7 @@
 package ru.plastinka.playback
 
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ShuffleOrder
 import java.util.Random
@@ -18,7 +20,11 @@ internal fun shuffleOrderWithFirst(length: Int, first: Int, seed: Long): IntArra
     return (head + rest).toIntArray()
 }
 
-/** Порядок перемешивания плеера: [first] первым, остальные вперемешку. Пустой плейлист не трогаем. */
+/**
+ * Порядок перемешивания плеера: [first] первым, остальные вперемешку. Пустой плейлист не трогаем.
+ * `setShuffleOrder` в Media3 помечен нестабильным API: им пользуемся осознанно.
+ */
+@OptIn(UnstableApi::class)
 internal fun ExoPlayer.setShuffleFirst(first: Int) {
     val count = mediaItemCount
     if (count <= 0) return

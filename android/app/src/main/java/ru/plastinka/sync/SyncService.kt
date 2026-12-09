@@ -1,6 +1,7 @@
 package ru.plastinka.sync
 
 import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -263,6 +264,33 @@ class SyncService(
 
     // ---- Приём ----
 
+    /**
+     * Входящие соединения, которые ещё не прошли рукопожатие: всего и с одного
+     * адреса (как на ПК). Лишние закрываются сразу, иначе любой в сети мог бы
+     * открыть тысячи соединений, и каждое держало бы корутину и сокет до
+     * таймаута кадра.
+     */
+    private val pendingByAddr = HashMap<InetAddress, Int>()
+    private var pendingTotal = 0
+
+    private fun admitPending(addr: InetAddress): Boolean {
+        synchronized(pendingByAddr) {
+            val fromAddr = pendingByAddr[addr] ?: 0
+            if (pendingTotal >= PENDING_MAX || fromAddr >= PENDING_PER_ADDR) return false
+            pendingTotal++
+            pendingByAddr[addr] = fromAddr + 1
+            return true
+        }
+    }
+
+    private fun releasePending(addr: InetAddress) {
+        synchronized(pendingByAddr) {
+            pendingTotal = (pendingTotal - 1).coerceAtLeast(0)
+            val left = (pendingByAddr[addr] ?: 0) - 1
+            if (left > 0) pendingByAddr[addr] = left else pendingByAddr.remove(addr)
+        }
+    }
+
     private suspend fun acceptLoop(srv: ServerSocket) {
         while (running) {
             val socket = try {
@@ -270,16 +298,30 @@ class SyncService(
             } catch (_: IOException) {
                 return
             }
+            val addr: InetAddress? = socket.inetAddress
+            if (addr == null || !admitPending(addr)) {
+                closeQuietly(socket)
+                continue
+            }
+            val released = AtomicBoolean(false)
+            val release = { if (released.compareAndSet(false, true)) releasePending(addr) }
             try {
                 socket.tcpNoDelay = true
                 socket.keepAlive = true
             } catch (_: IOException) {
             }
-            scope.launch(Dispatchers.IO) { guard { handleIncoming(socket) } }
+            scope.launch(Dispatchers.IO) {
+                try {
+                    guard { handleIncoming(socket, release) }
+                } finally {
+                    release()
+                }
+            }
         }
     }
 
-    private suspend fun handleIncoming(socket: Socket) {
+    /** `release` освобождает место в очереди входящих, когда рукопожатие позади. */
+    private suspend fun handleIncoming(socket: Socket, release: () -> Unit) {
         val me = self
         val transport = try {
             transportOf(socket)
@@ -307,6 +349,7 @@ class SyncService(
                 peerName = p.name
                 onMode(p, m, Role.Responder, auto = false)
             }
+            release()
             val s = mySlot ?: throw SyncException(SyncErrorCode.Protocol, "Нет слота связи")
             establish(res, s, null, join = false)
             established = true
@@ -763,5 +806,9 @@ class SyncService(
     private companion object {
         val ID_RE = Regex("[0-9a-f]{32}")
         val OS_RE = Regex("[a-z0-9]{1,16}")
+
+        /** Сколько входящих соединений одновременно ждут рукопожатия: всего и с одного адреса. */
+        const val PENDING_MAX = 8
+        const val PENDING_PER_ADDR = 2
     }
 }
