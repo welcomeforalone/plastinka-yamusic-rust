@@ -234,7 +234,9 @@ impl Library {
             ListKey::Wave => HistoryContext::Wave,
             ListKey::History => HistoryContext::History,
             ListKey::TopTracks(_) => HistoryContext::Other("Топ месяца".to_owned()),
-            ListKey::SearchTracks(_) => HistoryContext::Other("Поиск".to_owned()),
+            ListKey::SearchTracks(_) | ListKey::SearchAll(_) | ListKey::SearchBest(_) => {
+                HistoryContext::Other("Поиск".to_owned())
+            }
             ListKey::Album(serial)
             | ListKey::Playlist(serial)
             | ListKey::ArtistPopular(serial)

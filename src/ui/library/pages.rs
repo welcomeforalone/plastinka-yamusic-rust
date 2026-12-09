@@ -15,7 +15,8 @@ use iced::time::Instant;
 
 use super::{Effect, Library, Message, Section, plugins};
 use crate::api::{
-    self, AlbumCard, ArtistCard, Found, PlaylistCard, SEARCH_LAST_PAGE, SearchKind, Track,
+    self, AlbumCard, AllFound, ArtistCard, Best, Found, PlaylistCard, SEARCH_LAST_PAGE, SearchKind,
+    Track,
 };
 use crate::ui::queue::{ListKey, Queue};
 use crate::ui::{Failure, FailureKind};
@@ -248,6 +249,8 @@ pub struct SearchState {
     pub tab: SearchKind,
     /// Сервис исправил опечатку: по какому запросу показаны результаты.
     pub corrected: Option<String>,
+    /// Вкладка «Всё»: один ответ без страниц.
+    pub all: Option<Load<AllFound>>,
     pub tracks: Option<Load<Paged<Track>>>,
     pub albums: Option<Load<Paged<AlbumCard>>>,
     pub artists: Option<Load<Paged<ArtistCard>>>,
@@ -261,8 +264,9 @@ impl SearchState {
             query: String::new(),
             edit: 0,
             generation: 0,
-            tab: SearchKind::Tracks,
+            tab: SearchKind::All,
             corrected: None,
+            all: None,
             tracks: None,
             albums: None,
             artists: None,
@@ -272,6 +276,7 @@ impl SearchState {
 
     fn clear_results(&mut self) {
         self.corrected = None;
+        self.all = None;
         self.tracks = None;
         self.albums = None;
         self.artists = None;
@@ -281,6 +286,7 @@ impl SearchState {
     /// Вкладка ещё не запрашивалась для текущего запроса.
     fn untouched(&self, kind: SearchKind) -> bool {
         match kind {
+            SearchKind::All => self.all.is_none(),
             SearchKind::Tracks => self.tracks.is_none(),
             SearchKind::Albums => self.albums.is_none(),
             SearchKind::Artists => self.artists.is_none(),
@@ -290,6 +296,7 @@ impl SearchState {
 
     fn set_loading(&mut self, kind: SearchKind, now: Instant) {
         match kind {
+            SearchKind::All => self.all = Some(Load::Loading(now)),
             SearchKind::Tracks => self.tracks = Some(Load::Loading(now)),
             SearchKind::Albums => self.albums = Some(Load::Loading(now)),
             SearchKind::Artists => self.artists = Some(Load::Loading(now)),
@@ -300,6 +307,7 @@ impl SearchState {
     /// Идёт ли загрузка первой страницы текущей вкладки.
     pub fn loading(&self) -> bool {
         match self.tab {
+            SearchKind::All => self.all.as_ref().is_some_and(Load::is_loading),
             SearchKind::Tracks => self.tracks.as_ref().is_some_and(Load::is_loading),
             SearchKind::Albums => self.albums.as_ref().is_some_and(Load::is_loading),
             SearchKind::Artists => self.artists.as_ref().is_some_and(Load::is_loading),
@@ -926,6 +934,18 @@ impl Library {
             return Task::none();
         }
         let ready = match tab {
+            // У «Всё» нет страниц: готовый ответ повторять нечего.
+            SearchKind::All => {
+                if self
+                    .search
+                    .all
+                    .as_ref()
+                    .is_some_and(|all| all.ready().is_some())
+                {
+                    return Task::none();
+                }
+                false
+            }
             SearchKind::Tracks => forgive(&mut self.search.tracks),
             SearchKind::Albums => forgive(&mut self.search.albums),
             SearchKind::Artists => forgive(&mut self.search.artists),
@@ -992,6 +1012,15 @@ impl Library {
         let found = result.map(|found| found.found);
         // Ответ не той вкладки (так не бывает) — пустая страница.
         let failure = match kind {
+            SearchKind::All => {
+                self.search.all = Some(match found {
+                    Ok(Found::All(all)) => Load::Ready(*all),
+                    // Ответ не той вкладки (так не бывает) — пустой.
+                    Ok(_) => Load::Ready(AllFound::default()),
+                    Err(failure) => Load::Failed(failure),
+                });
+                None
+            }
             SearchKind::Tracks => {
                 let failure = store(
                     &mut self.search.tracks,
@@ -1074,12 +1103,17 @@ impl Library {
             return Task::none();
         }
         let tab = self.search.tab;
+        // «Всё» не листается.
+        if tab == SearchKind::All {
+            return Task::none();
+        }
         // В сетке строка — это ряд карточек: переводим в число карточек.
         let shown_items = match tab {
-            SearchKind::Tracks => shown,
+            SearchKind::All | SearchKind::Tracks => shown,
             _ => shown.saturating_add(1).saturating_mul(self.grid_columns()),
         };
         let next = match tab {
+            SearchKind::All => None,
             SearchKind::Tracks => wants_more(self.search.tracks.as_mut(), shown_items),
             SearchKind::Albums => wants_more(self.search.albums.as_mut(), shown_items),
             SearchKind::Artists => wants_more(self.search.artists.as_mut(), shown_items),
@@ -1122,6 +1156,19 @@ impl Library {
             | ListKey::ArtistTracks(serial)
             | ListKey::TopTracks(serial) => page_tracks(*serial),
             ListKey::Detached | ListKey::History | ListKey::Wave | ListKey::Remote => None,
+            ListKey::SearchAll(generation) => match &self.search.all {
+                Some(Load::Ready(all)) if *generation == self.search.generation => {
+                    Some(all.tracks.clone())
+                }
+                _ => None,
+            },
+            ListKey::SearchBest(generation) => match &self.search.all {
+                Some(Load::Ready(AllFound {
+                    best: Some(Best::Track(track)),
+                    ..
+                })) if *generation == self.search.generation => Some(Arc::new(vec![track.clone()])),
+                _ => None,
+            },
             ListKey::SearchTracks(generation) => match &self.search.tracks {
                 Some(Load::Ready(paged)) if *generation == self.search.generation => {
                     Some(paged.items.clone())
@@ -1294,6 +1341,22 @@ pub(super) fn no_network() -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_starts_on_all_and_tracks_each_tab() {
+        let mut search = SearchState::new();
+        assert_eq!(search.tab, SearchKind::All);
+        assert!(search.untouched(SearchKind::All));
+        assert!(!search.loading());
+        search.set_loading(SearchKind::All, Instant::now());
+        assert!(search.loading());
+        assert!(!search.untouched(SearchKind::All));
+        // Другие вкладки не затронуты: у каждой свой кэш.
+        assert!(search.untouched(SearchKind::Tracks));
+        search.all = Some(Load::Ready(AllFound::default()));
+        search.clear_results();
+        assert!(search.untouched(SearchKind::All));
+    }
 
     #[test]
     fn paged_stops_at_total_last_page_and_error() {

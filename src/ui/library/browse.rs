@@ -22,8 +22,8 @@ use super::{
     ROW, Section, list_header, skeleton, state_block,
 };
 use crate::api::{
-    self, AlbumCard, AlbumKind, ArtistCard, ArtistRef, MonthTop, PlaylistCard, SearchKind,
-    TopArtist, Track, Trend,
+    self, AlbumCard, AlbumKind, AllFound, ArtistCard, ArtistRef, Best, MonthTop, PlaylistCard,
+    SearchKind, TopArtist, Track, Trend,
 };
 use crate::texts::{self, plural, sentence};
 use crate::ui::FailureKind;
@@ -73,6 +73,11 @@ const EMPTY_NOTE: f32 = 28.0;
 const NOTE_LINE: f32 = 18.0;
 /// Строка «Показаны результаты по запросу …».
 const SEARCH_NOTE: f32 = 32.0;
+/// Строк треков в разделе «Треки» вкладки «Всё».
+const ALL_TRACKS: usize = 5;
+/// Карточка «Лучший результат»: обложка 72 и отступы по 12.
+const BEST_COVER: f32 = 72.0;
+const BEST_CARD: f32 = BEST_COVER + 24.0;
 /// Поле поиска по каталогу.
 const SEARCH_FIELD: f32 = 48.0;
 /// Через сколько показывать скелетон страницы.
@@ -209,6 +214,48 @@ fn artist_top(artist: Option<&ArtistView>) -> f32 {
     top
 }
 
+/// Сколько показать в «Всё»: строки треков и карточки одного ряда сетки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AllCounts {
+    best: bool,
+    tracks: usize,
+    albums: usize,
+    artists: usize,
+    playlists: usize,
+}
+
+/// Что из ответа `all` помещается на экран: до [`ALL_TRACKS`] строк треков и
+/// один ряд (`columns` карточек) альбомов, исполнителей и плейлистов.
+fn all_counts(all: &AllFound, columns: usize) -> AllCounts {
+    AllCounts {
+        best: all.best.is_some(),
+        tracks: all.tracks.len().min(ALL_TRACKS),
+        albums: all.albums.len().min(columns),
+        artists: all.artists.len().min(columns),
+        playlists: all.playlists.len().min(columns),
+    }
+}
+
+/// Высота блока «Всё» над списком: подпись об исправлении, лучший результат
+/// и разделы с промежутками между ними. `card_row` — высота ряда карточек.
+fn all_top(counts: AllCounts, note: bool, card_row: f32) -> f32 {
+    let mut blocks = Vec::new();
+    if counts.best {
+        blocks.push(SECTION_TITLE + 8.0 + BEST_CARD);
+    }
+    if counts.tracks > 0 {
+        blocks.push(SECTION_TITLE + 8.0 + span_of(counts.tracks, ROW));
+    }
+    for shown in [counts.albums, counts.artists, counts.playlists] {
+        if shown > 0 {
+            blocks.push(SECTION_TITLE + 16.0 + card_row);
+        }
+    }
+    let gaps = blocks.len().saturating_sub(1);
+    let note = if note { SEARCH_NOTE } else { 0.0 };
+    note + blocks.iter().sum::<f32>() + span_of(gaps, SECTION_GAP)
+}
+
 const DETAIL_TOP: f32 = TOP_PAD + BACK_ROW + BACK_GAP + HEADER + HEADER_GAP + LIST_HEADER;
 const TRACKS_TOP: f32 = TOP_PAD + BACK_ROW + BACK_GAP + TRACKS_HEADER + HEADER_GAP + LIST_HEADER;
 const COLLECTION_TOP: f32 = TOP_PAD + COLLECTION_HEADER + HEADER_GAP;
@@ -233,6 +280,19 @@ impl Library {
             top,
             rows: grid_rows(items, columns),
             row: side + CARD_TEXT + GRID_ROW_GAP,
+        }
+    }
+
+    /// Высота блока вкладки «Всё»: пока ответа нет, только подпись.
+    fn search_all_top(&self) -> f32 {
+        let (columns, side) = grid(self.panel_width);
+        match self.search.all.as_ref().and_then(Load::ready) {
+            Some(all) => all_top(
+                all_counts(all, columns),
+                self.search.corrected.is_some(),
+                side + CARD_TEXT,
+            ),
+            None => 0.0,
         }
     }
 
@@ -281,6 +341,11 @@ impl Library {
                     0.0
                 };
                 match self.search.tab {
+                    SearchKind::All => Body {
+                        top: self.search_all_top(),
+                        rows: 0,
+                        row: ROW,
+                    },
                     SearchKind::Tracks => Body {
                         top: note + LIST_HEADER,
                         rows: ready_paged(self.search.tracks.as_ref()).map_or(0, paged_rows),
@@ -354,6 +419,7 @@ impl Library {
             Section::Search => {
                 self.search.loading()
                     || match self.search.tab {
+                        SearchKind::All => false,
                         SearchKind::Tracks => fetching(ready_paged(self.search.tracks.as_ref())),
                         SearchKind::Albums => {
                             ready_paged(self.search.albums.as_ref()).is_some_and(|p| p.fetching)
@@ -464,6 +530,39 @@ impl Library {
                 );
             }
             Section::Search => match self.search.tab {
+                SearchKind::All => {
+                    if let Some(all) = self.search.all.as_ref().and_then(Load::ready) {
+                        let counts = all_counts(all, columns);
+                        uris.extend(match &all.best {
+                            Some(Best::Track(track)) => {
+                                medium(self.art_track(track).cover_uri.as_deref())
+                            }
+                            Some(Best::Album(card)) => medium(self.album_cover(card)),
+                            Some(Best::Artist(card)) => medium(card.cover_uri.as_deref()),
+                            Some(Best::Playlist(card)) => medium(card.cover_uri.as_deref()),
+                            None => None,
+                        });
+                        uris.extend(self.small(&all.tracks, 0..counts.tracks));
+                        uris.extend(
+                            all.albums
+                                .iter()
+                                .take(counts.albums)
+                                .filter_map(|card| medium(self.album_cover(card))),
+                        );
+                        uris.extend(
+                            all.artists
+                                .iter()
+                                .take(counts.artists)
+                                .filter_map(|card| medium(card.cover_uri.as_deref())),
+                        );
+                        uris.extend(
+                            all.playlists
+                                .iter()
+                                .take(counts.playlists)
+                                .filter_map(|card| medium(card.cover_uri.as_deref())),
+                        );
+                    }
+                }
                 SearchKind::Tracks => {
                     if let Some(paged) = ready_paged(self.search.tracks.as_ref()) {
                         uris.extend(self.small(&paged.items, first..last));
@@ -604,6 +703,14 @@ impl Library {
             Section::Search if self.search.tab == SearchKind::Tracks => {
                 if let Some(paged) = ready_paged(self.search.tracks.as_ref()) {
                     out.extend(paged.items.iter().skip(first).take(rows));
+                }
+            }
+            Section::Search if self.search.tab == SearchKind::All => {
+                if let Some(all) = self.search.all.as_ref().and_then(Load::ready) {
+                    if let Some(Best::Track(track)) = &all.best {
+                        out.push(track);
+                    }
+                    out.extend(all.tracks.iter().take(ALL_TRACKS));
                 }
             }
             _ => {}
@@ -1513,8 +1620,18 @@ impl Library {
         let (columns, side) = grid(self.panel_width);
         let retry = Message::RetrySearch;
         match search.tab {
+            SearchKind::All => {
+                let all =
+                    match self.search_state(search.all.as_ref(), now, turn, AllFound::is_empty) {
+                        Ok(all) => all,
+                        Err(element) => return element,
+                    };
+                self.all_results(all, note, covers)
+            }
             SearchKind::Tracks => {
-                let paged = match self.search_state(search.tracks.as_ref(), now, turn) {
+                let paged = match self.search_state(search.tracks.as_ref(), now, turn, |paged| {
+                    paged.items.is_empty()
+                }) {
                     Ok(paged) => paged,
                     Err(element) => return element,
                 };
@@ -1530,7 +1647,9 @@ impl Library {
                 })
             }
             SearchKind::Albums => {
-                let paged = match self.search_state(search.albums.as_ref(), now, turn) {
+                let paged = match self.search_state(search.albums.as_ref(), now, turn, |paged| {
+                    paged.items.is_empty()
+                }) {
                     Ok(paged) => paged,
                     Err(element) => return element,
                 };
@@ -1546,7 +1665,9 @@ impl Library {
                 })
             }
             SearchKind::Artists => {
-                let paged = match self.search_state(search.artists.as_ref(), now, turn) {
+                let paged = match self.search_state(search.artists.as_ref(), now, turn, |paged| {
+                    paged.items.is_empty()
+                }) {
                     Ok(paged) => paged,
                     Err(element) => return element,
                 };
@@ -1562,7 +1683,9 @@ impl Library {
                 })
             }
             SearchKind::Playlists => {
-                let paged = match self.search_state(search.playlists.as_ref(), now, turn) {
+                let paged = match self.search_state(search.playlists.as_ref(), now, turn, |paged| {
+                    paged.items.is_empty()
+                }) {
                     Ok(paged) => paged,
                     Err(element) => return element,
                 };
@@ -1580,13 +1703,198 @@ impl Library {
         }
     }
 
+    /// Вкладка «Всё»: лучший результат, до пяти треков и по одному ряду
+    /// карточек альбомов, исполнителей и плейлистов. Заголовок раздела
+    /// ведёт на его вкладку. Высота блока считается в [`all_top`].
+    fn all_results<'a>(
+        &'a self,
+        all: &'a AllFound,
+        note: Option<Element<'a, App>>,
+        covers: &'a Covers,
+    ) -> Element<'a, App> {
+        let (columns, side) = grid(self.panel_width);
+        let counts = all_counts(all, columns);
+        let card_row = side + CARD_TEXT;
+        let more = |kind: SearchKind| Some(("Все", Lib(Message::SearchTab(kind))));
+        let mut top = column![].extend(note);
+        let mut first = true;
+        if let Some(best) = &all.best {
+            first = false;
+            top = top
+                .push(section_title("Лучший результат", None))
+                .push(Space::new().height(8))
+                .push(self.best_card(best, covers));
+        }
+        if counts.tracks > 0 {
+            if !first {
+                top = top.push(Space::new().height(SECTION_GAP));
+            }
+            first = false;
+            top = top
+                .push(section_title("Треки", more(SearchKind::Tracks)))
+                .push(Space::new().height(8));
+            let key = ListKey::SearchAll(self.search.generation);
+            for (index, track) in all.tracks.iter().enumerate().take(counts.tracks) {
+                top = top.push(self.track_row(&key, index, index + 1, track, covers));
+            }
+        }
+        let rows: [(&str, SearchKind, usize, Element<'a, App>); 3] = [
+            (
+                "Альбомы",
+                SearchKind::Albums,
+                counts.albums,
+                cards_row(0, columns, side, &all.albums, |card| {
+                    album_card(self, covers, card, side)
+                }),
+            ),
+            (
+                "Исполнители",
+                SearchKind::Artists,
+                counts.artists,
+                cards_row(0, columns, side, &all.artists, |card| {
+                    artist_card(covers, card, side)
+                }),
+            ),
+            (
+                "Плейлисты",
+                SearchKind::Playlists,
+                counts.playlists,
+                cards_row(0, columns, side, &all.playlists, |card| {
+                    playlist_card(covers, card, side)
+                }),
+            ),
+        ];
+        for (title, kind, shown, cards) in rows {
+            if shown == 0 {
+                continue;
+            }
+            if !first {
+                top = top.push(Space::new().height(SECTION_GAP));
+            }
+            first = false;
+            top = top
+                .push(section_title(title, more(kind)))
+                .push(Space::new().height(16))
+                .push(container(cards).height(card_row).clip(true));
+        }
+        self.scroller(self.body(), Some(top.into()), |_| None)
+    }
+
+    /// Карточка «Лучший результат»: обложка, название, вид и кнопка Play.
+    /// Нажатие: трек включается, остальное открывается; Play включает.
+    fn best_card<'a>(&'a self, best: &'a Best, covers: &'a Covers) -> Element<'a, App> {
+        let generation = self.search.generation;
+        let (cover, title, kind, open, play, enabled) = match best {
+            Best::Track(track) => {
+                let playable = self.track_playable(track);
+                let shown = self.shown(track);
+                let uri = self.art_track(track).cover_uri.as_deref();
+                let start = Lib(Message::PlayFrom(ListKey::SearchBest(generation), 0));
+                (
+                    widgets::cover(art(covers, Grade::Medium, uri, &track.id), BEST_COVER, 12.0),
+                    shown.display_title(),
+                    format!("Трек · {}", shown.artists_text()),
+                    start.clone(),
+                    start,
+                    playable,
+                )
+            }
+            Best::Album(card) => {
+                let target = Target::Album(card.id.clone());
+                let artists = self.album_artists(card);
+                let kind = if artists.is_empty() {
+                    "Альбом".to_owned()
+                } else {
+                    format!("Альбом · {}", api::artists_text(artists))
+                };
+                (
+                    widgets::cover(
+                        art(covers, Grade::Medium, self.album_cover(card), &card.id),
+                        BEST_COVER,
+                        12.0,
+                    ),
+                    self.album_title(card),
+                    kind,
+                    Lib(Message::Open(target.clone())),
+                    Lib(Message::PlayCard(target)),
+                    true,
+                )
+            }
+            Best::Artist(card) => {
+                let target = Target::Artist(card.id.clone());
+                (
+                    widgets::cover(
+                        art(covers, Grade::Medium, card.cover_uri.as_deref(), &card.id),
+                        BEST_COVER,
+                        BEST_COVER / 2.0,
+                    ),
+                    card.name.clone(),
+                    "Исполнитель".to_owned(),
+                    Lib(Message::Open(target.clone())),
+                    Lib(Message::PlayCard(target)),
+                    true,
+                )
+            }
+            Best::Playlist(card) => {
+                let target = Target::Playlist {
+                    owner: card.owner.clone(),
+                    kind: card.kind.clone(),
+                };
+                let seed = format!("{}:{}", card.owner, card.kind);
+                (
+                    widgets::cover(
+                        art(covers, Grade::Medium, card.cover_uri.as_deref(), &seed),
+                        BEST_COVER,
+                        12.0,
+                    ),
+                    card.title.clone(),
+                    "Плейлист".to_owned(),
+                    Lib(Message::Open(target.clone())),
+                    Lib(Message::PlayCard(target)),
+                    true,
+                )
+            }
+        };
+        let (title_color, kind_color) = if enabled {
+            (theme::text_primary(), theme::text_secondary())
+        } else {
+            (theme::text_disabled(), theme::text_disabled())
+        };
+        let text = column![
+            theme::line(title, Style::Headline, title_color),
+            theme::line(kind, Style::Secondary, kind_color),
+        ]
+        .spacing(2)
+        .width(Length::Fill)
+        .clip(true);
+        let content = row![cover, text, play_fab(enabled.then_some(play))]
+            .spacing(14)
+            .align_y(Alignment::Center);
+        let card = anim::hover_fill(
+            container(content)
+                .padding(12)
+                .height(BEST_CARD)
+                .width(Length::Fill),
+            theme::surface_1(),
+            theme::surface_2(),
+            widgets::RADIUS_XL,
+        );
+        // Недоступный трек тоже нажимается, как строка списка: плеер ищет
+        // копию, иначе показывает «Трек недоступен…». Play у него выключена.
+        mouse_area(card)
+            .interaction(mouse::Interaction::Pointer)
+            .on_press(open)
+            .into()
+    }
+
     /// Вкладка поиска: готовые результаты или то, что показать вместо них.
     fn search_state<'a, T>(
         &self,
-        load: Option<&'a Load<Paged<T>>>,
+        load: Option<&'a Load<T>>,
         now: Instant,
         turn: f32,
-    ) -> Result<&'a Paged<T>, Element<'a, App>> {
+        is_empty: impl Fn(&T) -> bool,
+    ) -> Result<&'a T, Element<'a, App>> {
         match load {
             None => Err(Space::new().into()),
             Some(Load::Loading(since)) => Err(if elapsed(*since, now) >= SKELETON_AFTER {
@@ -1599,17 +1907,13 @@ impl Library {
                 failure,
                 Some(Lib(Message::RetrySearch)),
             )),
-            Some(Load::Ready(paged)) if paged.items.is_empty() => Err(state_block(
+            Some(Load::Ready(found)) if is_empty(found) => Err(state_block(
                 widgets::badge(Icon::Search, theme::text_secondary(), theme::surface_2()),
                 "Ничего не нашлось",
-                format!(
-                    "По запросу «{}» нет: {}.",
-                    self.search.query,
-                    self.search.tab.title().to_lowercase()
-                ),
+                empty_search_text(&self.search.query, self.search.tab),
                 Space::new().into(),
             )),
-            Some(Load::Ready(paged)) => Ok(paged),
+            Some(Load::Ready(found)) => Ok(found),
         }
     }
 }
@@ -1840,11 +2144,13 @@ fn track_cells<'a>(
         ));
     }
     let name = name.push(theme::line(track.display_title(), Style::Body, title_color));
-    let title = column![
-        name,
-        artist_links(&track.artists, Style::Secondary, other_color),
-    ]
-    .spacing(2);
+    // «E» стоит перед исполнителями.
+    let mut artists = row![].spacing(6).align_y(Alignment::Center);
+    if super::plugins::is_explicit(track) {
+        artists = artists.push(super::plugins::explicit_badge());
+    }
+    let artists = artists.push(artist_links(&track.artists, Style::Secondary, other_color));
+    let title = column![name, artists].spacing(2);
     // Сердце: у лайкнутого трека видно всегда, у остальных — при наведении
     // на строку. Лайк ставится настоящему треку, а не подмене FckCensor.
     let like: Element<'a, App> = if flags.liked || flags.hovered {
@@ -1986,6 +2292,43 @@ fn section_title<'a>(title: &'a str, link: Option<(&'a str, App)>) -> Element<'a
         .height(SECTION_TITLE)
         .center_y(SECTION_TITLE)
         .into()
+}
+
+/// Круглая кнопка Play 44 px; без сообщения — недоступна.
+fn play_fab<'a>(message: Option<App>) -> Element<'a, App> {
+    let enabled = message.is_some();
+    let color = if enabled {
+        theme::on_accent()
+    } else {
+        theme::text_disabled()
+    };
+    let play = button(center(icon(Icon::PlayFilled, 20.0, color)))
+        .width(44)
+        .height(44)
+        .padding(0)
+        .style(|_, status| button::Style {
+            background: Some(
+                match status {
+                    button::Status::Hovered => theme::accent_hover(),
+                    button::Status::Pressed => theme::accent_pressed(),
+                    button::Status::Disabled => theme::surface_3(),
+                    button::Status::Active => theme::accent(),
+                }
+                .into(),
+            ),
+            border: Border::default().rounded(widgets::ROUND),
+            ..button::Style::default()
+        })
+        .on_press_maybe(message);
+    widgets::with_tooltip(play, "Слушать", tooltip::Position::Top)
+}
+
+/// Что написать, когда поиск ничего не нашёл.
+fn empty_search_text(query: &str, tab: SearchKind) -> String {
+    match tab {
+        SearchKind::All => format!("По запросу «{query}» ничего не найдено."),
+        _ => format!("По запросу «{query}» нет: {}.", tab.title().to_lowercase()),
+    }
 }
 
 /// Вкладка поиска — «таблетка».
@@ -2376,6 +2719,93 @@ mod tests {
         assert_eq!(rows_at(-100.0, ROW), 0);
         assert_eq!(rows_at(100.0, 0.0), 0);
         assert_eq!(rows_at(ROW * 3.5, ROW), 3);
+    }
+
+    fn all_sample(tracks: usize, albums: usize, best: bool) -> AllFound {
+        let track = |index: usize| Track {
+            id: index.to_string(),
+            title: None,
+            version: None,
+            artists: Vec::new(),
+            album_id: None,
+            album_title: None,
+            duration: None,
+            available: true,
+            cover_uri: None,
+            warning: api::Warning::None,
+            loudness: None,
+            lyrics: None,
+        };
+        let album = |index: usize| AlbumCard {
+            id: index.to_string(),
+            title: "Альбом".to_owned(),
+            version: None,
+            year: None,
+            kind: AlbumKind::Album,
+            artists: Vec::new(),
+            cover_uri: None,
+            track_count: None,
+            available: true,
+        };
+        AllFound {
+            best: best.then(|| {
+                Best::Artist(ArtistCard {
+                    id: "1".to_owned(),
+                    name: "Исполнитель".to_owned(),
+                    cover_uri: None,
+                    tracks: None,
+                    albums: None,
+                })
+            }),
+            tracks: std::sync::Arc::new((0..tracks).map(track).collect()),
+            albums: (0..albums).map(album).collect(),
+            ..AllFound::default()
+        }
+    }
+
+    #[test]
+    fn all_shows_five_tracks_and_one_row_of_cards() {
+        let all = all_sample(20, 10, true);
+        let counts = all_counts(&all, 5);
+        assert_eq!(counts.tracks, ALL_TRACKS);
+        assert_eq!(counts.albums, 5, "один ряд сетки");
+        assert_eq!(counts.artists, 0);
+        assert!(counts.best);
+        // Мало данных — показываем сколько есть.
+        let few = all_counts(&all_sample(2, 3, false), 5);
+        assert_eq!((few.tracks, few.albums, few.best), (2, 3, false));
+    }
+
+    #[test]
+    fn all_top_adds_up_blocks_and_gaps() {
+        let counts = all_counts(&all_sample(20, 10, true), 5);
+        let card_row = 200.0;
+        let best = SECTION_TITLE + 8.0 + BEST_CARD;
+        let tracks = SECTION_TITLE + 8.0 + span_of(ALL_TRACKS, ROW);
+        let albums = SECTION_TITLE + 16.0 + card_row;
+        let expected = best + tracks + albums + 2.0 * SECTION_GAP;
+        assert!((all_top(counts, false, card_row) - expected).abs() < 0.01);
+        assert!(
+            (all_top(counts, true, card_row) - expected - SEARCH_NOTE).abs() < 0.01,
+            "подпись об исправлении добавляет свою высоту"
+        );
+        // Один блок — без промежутков; пусто — ноль.
+        let only = all_counts(&all_sample(0, 0, true), 5);
+        assert!((all_top(only, false, card_row) - best).abs() < 0.01);
+        let nothing = all_counts(&all_sample(0, 0, false), 5);
+        assert_eq!(all_top(nothing, false, card_row), 0.0);
+    }
+
+    #[test]
+    fn empty_search_text_names_the_tab() {
+        assert_eq!(
+            empty_search_text("тест", SearchKind::All),
+            "По запросу «тест» ничего не найдено."
+        );
+        assert_eq!(
+            empty_search_text("тест", SearchKind::Albums),
+            "По запросу «тест» нет: альбомы."
+        );
     }
 
     #[test]

@@ -224,23 +224,25 @@ impl Library {
         let name = name.push(
             container(theme::line(track.display_title(), Style::Body, title_color)).clip(true),
         );
+        // «E» и исполнители-ссылки; исполнители без id — просто текст.
+        let mut artists = row![].spacing(6).align_y(Alignment::Center);
+        if plugins::is_explicit(track) {
+            artists = artists.push(plugins::explicit_badge());
+        }
+        let artists = artists.push(super::browse::artist_links(
+            &track.artists,
+            Style::Secondary,
+            other_color,
+        ));
         let content = row![
             widgets::cover(
                 cover_art(covers, self.art_track(original)),
                 COVER,
                 widgets::RADIUS_S
             ),
-            column![
-                name,
-                container(theme::line(
-                    track.artists_text(),
-                    Style::Secondary,
-                    other_color
-                ))
-                .clip(true),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
+            column![name, container(artists).clip(true)]
+                .spacing(2)
+                .width(Length::Fill),
             theme::line(
                 track.duration_text(),
                 Style::Caption,

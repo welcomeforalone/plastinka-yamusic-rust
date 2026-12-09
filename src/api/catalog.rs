@@ -215,6 +215,9 @@ pub struct Page<T> {
 /// Вкладка поиска.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SearchKind {
+    /// «Всё»: один запрос `type=all` — лучший результат и по несколько
+    /// элементов каждого вида.
+    All,
     Tracks,
     Albums,
     Artists,
@@ -222,10 +225,17 @@ pub enum SearchKind {
 }
 
 impl SearchKind {
-    pub const ALL: [Self; 4] = [Self::Tracks, Self::Albums, Self::Artists, Self::Playlists];
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Tracks,
+        Self::Albums,
+        Self::Artists,
+        Self::Playlists,
+    ];
 
     fn key(self) -> &'static str {
         match self {
+            Self::All => "all",
             Self::Tracks => "track",
             Self::Albums => "album",
             Self::Artists => "artist",
@@ -236,6 +246,8 @@ impl SearchKind {
     /// Раздел в ответе сервиса.
     fn section(self) -> &'static str {
         match self {
+            // У «Всё» нет одного раздела: ответ разбирается отдельно.
+            Self::All => "all",
             Self::Tracks => "tracks",
             Self::Albums => "albums",
             Self::Artists => "artists",
@@ -245,6 +257,7 @@ impl SearchKind {
 
     pub fn title(self) -> &'static str {
         match self {
+            Self::All => "Всё",
             Self::Tracks => "Треки",
             Self::Albums => "Альбомы",
             Self::Artists => "Исполнители",
@@ -256,10 +269,45 @@ impl SearchKind {
 /// Найденное на одной странице одной вкладки.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
+    /// В коробке: «Всё» заметно больше остальных вкладок.
+    All(Box<AllFound>),
     Tracks(Page<Track>),
     Albums(Page<AlbumCard>),
     Artists(Page<ArtistCard>),
     Playlists(Page<PlaylistCard>),
+}
+
+/// Лучший результат поиска «Всё». Другие виды (подкаст, видео, пользователь)
+/// не поддерживаются: блока «Лучший результат» тогда нет.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Best {
+    Track(Track),
+    Album(AlbumCard),
+    Artist(ArtistCard),
+    Playlist(PlaylistCard),
+}
+
+/// Ответ `type=all`: лучший результат и первые элементы каждого вида. Листания
+/// нет, `total` не нужен.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllFound {
+    pub best: Option<Best>,
+    /// Общий список: очередь из раздела «Треки» делит его с экраном.
+    pub tracks: Arc<Vec<Track>>,
+    pub albums: Vec<AlbumCard>,
+    pub artists: Vec<ArtistCard>,
+    pub playlists: Vec<PlaylistCard>,
+}
+
+impl AllFound {
+    /// Нет ни лучшего результата, ни одного раздела.
+    pub fn is_empty(&self) -> bool {
+        self.best.is_none()
+            && self.tracks.is_empty()
+            && self.albums.is_empty()
+            && self.artists.is_empty()
+            && self.playlists.is_empty()
+    }
 }
 
 /// Результат поиска: найденное и исправленный запрос, если сервис исправил
@@ -794,6 +842,7 @@ fn parse_search(kind: SearchKind, result: &Value) -> SearchResult {
     // На пустой запрос `result` — строка "text-is-empty": это «ничего».
     let section = result.get(kind.section()).unwrap_or(&Value::Null);
     let found = match kind {
+        SearchKind::All => Found::All(Box::new(parse_all(result))),
         SearchKind::Tracks => Found::Tracks(search_page(section, parse_track)),
         SearchKind::Albums => Found::Albums(search_page(section, album_card)),
         SearchKind::Artists => Found::Artists(search_page(section, artist_card)),
@@ -804,6 +853,34 @@ fn parse_search(kind: SearchKind, result: &Value) -> SearchResult {
         .flatten()
         .and_then(clean);
     SearchResult { found, corrected }
+}
+
+/// Ответ `type=all`: `best` и четыре раздела. Не разобравшиеся элементы и
+/// незнакомый вид лучшего результата пропускаются.
+fn parse_all(result: &Value) -> AllFound {
+    fn items<T>(result: &Value, name: &str, parse: fn(&Value) -> Option<T>) -> Vec<T> {
+        parse_list(result.get(name).unwrap_or(&Value::Null), "results", parse).0
+    }
+    AllFound {
+        best: parse_best(result.get("best")),
+        tracks: Arc::new(items(result, "tracks", parse_track)),
+        albums: items(result, "albums", album_card),
+        artists: items(result, "artists", artist_card),
+        playlists: items(result, "playlists", playlist_card),
+    }
+}
+
+/// `best`: `{"type":"artist","result":{…}}`.
+fn parse_best(best: Option<&Value>) -> Option<Best> {
+    let best = best?;
+    let result = best.get("result")?;
+    match best.get("type").and_then(Value::as_str)? {
+        "track" => parse_track(result).map(Best::Track),
+        "album" => album_card(result).map(Best::Album),
+        "artist" => artist_card(result).map(Best::Artist),
+        "playlist" => playlist_card(result).map(Best::Playlist),
+        _ => None,
+    }
 }
 
 fn search_page<T>(section: &Value, parse: impl Fn(&Value) -> Option<T>) -> Page<T> {
@@ -1428,6 +1505,7 @@ mod fixtures {
         }
         let base = u64::from(page) * 20;
         let (section, items, total) = match kind {
+            SearchKind::All => return search_all(text),
             SearchKind::Tracks => {
                 let total = if many { MANY_FOUND } else { 7 };
                 // Версия без цензуры для автопоиска FckCensor
@@ -1483,6 +1561,64 @@ mod fixtures {
                 section.to_owned(),
                 json!({ "total": total, "perPage": 20, "results": items }),
             );
+        }
+        result
+    }
+
+    /// Ответ `type=all`. Вид лучшего результата выбирает слово в запросе:
+    /// `best-track`, `best-album`, `best-playlist`, `best-podcast` (вид,
+    /// который не поддерживается), `best-none` (лучшего результата нет);
+    /// без слова — исполнитель. `ошибк` даёт «исправленный запрос».
+    fn search_all(text: &str) -> Value {
+        let mut result = json!({ "text": text, "misspellCorrected": false });
+        let lower = text.to_lowercase();
+        let best = if lower.contains("best-none") {
+            None
+        } else if lower.contains("best-track") {
+            Some(json!({ "type": "track", "result": track(500_003, "Лучший трек", 10_101) }))
+        } else if lower.contains("best-album") {
+            Some(json!({ "type": "album", "result": album_value(20_001) }))
+        } else if lower.contains("best-playlist") {
+            Some(json!({
+                "type": "playlist",
+                "result": playlist_value(42, 1000, "Лучший плейлист", 12),
+            }))
+        } else if lower.contains("best-podcast") {
+            Some(json!({ "type": "podcast", "result": { "id": 1, "title": "Подкаст" } }))
+        } else {
+            Some(json!({ "type": "artist", "result": artist_value("41052", "Король и Шут") }))
+        };
+        let tracks: Vec<Value> = (0..20)
+            .map(|n| track(500_000 + n, "Найденный трек", 10_101))
+            .collect();
+        let albums: Vec<Value> = (0..10).map(|n| album_value(20_000 + n)).collect();
+        let artists: Vec<Value> = ARTISTS
+            .iter()
+            .map(|(id, name)| artist_value(id, name))
+            .chain([json!({ "name": "без id" })])
+            .collect();
+        let playlists: Vec<Value> = (0..4)
+            .map(|n| playlist_value(42, 1000 + n, &format!("Плейлист {n}"), n * 10))
+            .collect();
+        if let Some(object) = result.as_object_mut() {
+            if text.contains("ошибк") {
+                object.insert("misspellCorrected".to_owned(), json!(true));
+                object.insert("misspellResult".to_owned(), json!("исправленный запрос"));
+            }
+            if let Some(best) = best {
+                object.insert("best".to_owned(), best);
+            }
+            for (name, items, total, per_page) in [
+                ("tracks", tracks, 1269, 20),
+                ("albums", albums, 53, 10),
+                ("artists", artists, 9, 10),
+                ("playlists", playlists, 109, 4),
+            ] {
+                object.insert(
+                    name.to_owned(),
+                    json!({ "total": total, "perPage": per_page, "results": items }),
+                );
+            }
         }
         result
     }
@@ -1691,6 +1827,121 @@ mod tests {
     fn sample(request: &Request) -> Value {
         let (status, body) = fixtures::reply("sample", request).unwrap();
         envelope(request.scope(), status, &body).unwrap()
+    }
+
+    fn all_for(text: &str) -> SearchResult {
+        let request = Request::Search {
+            text: text.to_owned(),
+            kind: SearchKind::All,
+            page: 0,
+        };
+        parse_search(SearchKind::All, &sample(&request))
+    }
+
+    fn all_of(result: SearchResult) -> AllFound {
+        let Found::All(all) = result.found else {
+            panic!("ожидалось «Всё»");
+        };
+        *all
+    }
+
+    #[test]
+    fn all_search_parses_every_kind_of_best() {
+        let artist = all_of(all_for("король"));
+        assert!(matches!(&artist.best, Some(Best::Artist(card)) if card.id == "41052"));
+        // Разделы: элемент без id пропущен.
+        assert_eq!(artist.tracks.len(), 20);
+        assert_eq!(artist.albums.len(), 10);
+        assert_eq!(artist.artists.len(), 4);
+        assert_eq!(artist.playlists.len(), 4);
+        assert!(!artist.is_empty());
+        assert!(matches!(
+            all_of(all_for("best-track")).best,
+            Some(Best::Track(track)) if track.id == "500003"
+        ));
+        assert!(matches!(
+            all_of(all_for("best-album")).best,
+            Some(Best::Album(card)) if card.id == "20001"
+        ));
+        assert!(matches!(
+            all_of(all_for("best-playlist")).best,
+            Some(Best::Playlist(card)) if card.kind == "1000"
+        ));
+    }
+
+    #[test]
+    fn all_search_skips_unknown_or_missing_best() {
+        let podcast = all_of(all_for("best-podcast"));
+        assert_eq!(podcast.best, None);
+        assert_eq!(podcast.tracks.len(), 20, "разделы остаются");
+        let none = all_of(all_for("best-none"));
+        assert_eq!(none.best, None);
+        assert!(!none.is_empty());
+        // Битый best: нет result или нет id.
+        for best in [
+            serde_json::json!({"type":"artist"}),
+            serde_json::json!({"type":"artist","result":{"name":"без id"}}),
+            serde_json::json!({"result":{"id":1}}),
+            serde_json::json!("строка"),
+        ] {
+            let result = serde_json::json!({ "best": best });
+            assert_eq!(parse_all(&result).best, None, "{best}");
+        }
+    }
+
+    #[test]
+    fn all_search_handles_missing_sections() {
+        // Нет разделов — пусто.
+        let nothing = parse_search(
+            SearchKind::All,
+            &serde_json::json!({"text":"zzz","misspellCorrected":false}),
+        );
+        assert!(all_of(nothing).is_empty());
+        // Пустой запрос: строка вместо объекта.
+        let text = parse_search(SearchKind::All, &Value::String("text-is-empty".to_owned()));
+        assert!(all_of(text).is_empty());
+        // Только best: не пусто.
+        let only_best = parse_all(&serde_json::json!({
+            "best": {"type":"artist","result":{"id":5,"name":"Один"}}
+        }));
+        assert!(only_best.tracks.is_empty() && only_best.albums.is_empty());
+        assert!(!only_best.is_empty());
+        // Раздел не список — пусто, остальные целы.
+        let odd = parse_all(&serde_json::json!({
+            "tracks": {"results": "не список"},
+            "artists": {"results": [{"id":7,"name":"Семь"}]},
+        }));
+        assert!(odd.tracks.is_empty());
+        assert_eq!(odd.artists.len(), 1);
+    }
+
+    #[test]
+    fn all_search_reports_corrected_query() {
+        let corrected = all_for("опечатка ошибка");
+        assert_eq!(corrected.corrected.as_deref(), Some("исправленный запрос"));
+        let plain = all_for("король");
+        assert_eq!(plain.corrected, None);
+        // Флаг без текста или текст без флага — без подписи.
+        let odd = parse_search(
+            SearchKind::All,
+            &serde_json::json!({"misspellCorrected":true,"misspellResult":""}),
+        );
+        assert_eq!(odd.corrected, None);
+    }
+
+    #[test]
+    fn all_search_request_uses_type_all() {
+        let request = Request::Search {
+            text: "x".to_owned(),
+            kind: SearchKind::All,
+            page: 0,
+        };
+        let (path, query) = request.target();
+        assert_eq!(path, "/search");
+        assert!(query.contains(&("type", "all".to_owned())));
+        assert!(query.contains(&("page", "0".to_owned())));
+        assert_eq!(SearchKind::ALL.first(), Some(&SearchKind::All));
+        assert_eq!(SearchKind::All.title(), "Всё");
     }
 
     #[test]

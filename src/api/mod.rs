@@ -27,11 +27,11 @@ pub use account::{
 };
 pub use avatar::fetch_avatar_url;
 pub use catalog::{
-    ARTIST_TRACKS_PAGE, Album, AlbumCard, AlbumKind, Artist, ArtistCard, Found, MonthTop, MyAlbums,
-    MyArtists, MyPlaylists, Page, Playlist, PlaylistCard, SEARCH_LAST_PAGE, SearchKind,
-    SearchResult, TopArtist, Trend, compact_number, fetch_album, fetch_artist, fetch_artist_tracks,
-    fetch_month_top, fetch_my_albums, fetch_my_artists, fetch_my_playlists, fetch_playlist, search,
-    set_artist_liked, total_duration,
+    ARTIST_TRACKS_PAGE, Album, AlbumCard, AlbumKind, AllFound, Artist, ArtistCard, Best, Found,
+    MonthTop, MyAlbums, MyArtists, MyPlaylists, Page, Playlist, PlaylistCard, SEARCH_LAST_PAGE,
+    SearchKind, SearchResult, TopArtist, Trend, compact_number, fetch_album, fetch_artist,
+    fetch_artist_tracks, fetch_month_top, fetch_my_albums, fetch_my_artists, fetch_my_playlists,
+    fetch_playlist, search, set_artist_liked, total_duration,
 };
 #[cfg(debug_assertions)]
 pub use history::history_check;

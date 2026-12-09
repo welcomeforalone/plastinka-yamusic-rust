@@ -284,6 +284,12 @@ impl Library {
         if let Some(super::pages::Load::Ready(paged)) = &self.search.tracks {
             censor.note(paged.items.iter());
         }
+        if let Some(super::pages::Load::Ready(all)) = &self.search.all {
+            censor.note(all.tracks.iter());
+            if let Some(crate::api::Best::Track(track)) = &all.best {
+                censor.note(std::iter::once(track));
+            }
+        }
         if let Some(queue) = &self.queue {
             censor.note(queue.tracks.iter());
         }
@@ -1630,19 +1636,20 @@ fn replace_row<'a>(track: &'a Track, original: &str) -> Element<'a, App> {
     } else {
         theme::text_disabled()
     };
-    let mut title = row![].spacing(6).align_y(Alignment::Center);
-    if track.warning == api::Warning::Explicit {
-        title = title.push(tag("E", theme::text_secondary()));
+    // «E» — перед исполнителями, как в строках треков.
+    let mut artists = row![].spacing(6).align_y(Alignment::Center);
+    if is_explicit(track) {
+        artists = artists.push(explicit_badge());
     }
-    let title = title.push(theme::line(track.display_title(), Style::Body, color));
+    let artists = artists.push(theme::line(
+        track.artists_text(),
+        Style::Secondary,
+        theme::text_secondary(),
+    ));
     let content = row![
         column![
-            title,
-            theme::line(
-                track.artists_text(),
-                Style::Secondary,
-                theme::text_secondary()
-            ),
+            theme::line(track.display_title(), Style::Body, color),
+            artists,
         ]
         .spacing(2)
         .width(Length::Fill),
@@ -1694,6 +1701,31 @@ pub(super) fn tag<'a>(text: &'a str, color: Color) -> Element<'a, App> {
         .into()
 }
 
+/// Нужен ли значок «E»: только у треков с пометкой explicit; `clean` и
+/// трек без пометки — без значка.
+pub(super) fn is_explicit(track: &Track) -> bool {
+    track.warning == api::Warning::Explicit
+}
+
+/// Значок «E» (explicit) 14×14: плашка и мелкая буква, как на Android.
+pub(super) fn explicit_badge<'a>() -> Element<'a, App> {
+    container(
+        theme::line("E", Style::CaptionStrong, theme::text_secondary())
+            .size(9.0)
+            .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(11.0))),
+    )
+    .width(14)
+    .height(14)
+    .center_x(14)
+    .center_y(14)
+    .style(|_| container::Style {
+        background: Some(theme::surface_4().into()),
+        border: Border::default().rounded(3.0),
+        ..container::Style::default()
+    })
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1715,6 +1747,16 @@ mod tests {
             loudness: None,
             lyrics: None,
         }
+    }
+
+    #[test]
+    fn badge_only_for_explicit() {
+        let mut item = track("1", true);
+        assert!(!is_explicit(&item));
+        item.warning = api::Warning::Clean;
+        assert!(!is_explicit(&item));
+        item.warning = api::Warning::Explicit;
+        assert!(is_explicit(&item));
     }
 
     fn censor() -> Censor {
