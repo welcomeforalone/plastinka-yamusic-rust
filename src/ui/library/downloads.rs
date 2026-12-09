@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced::task::Handle;
-use iced::widget::{Space, row};
+use iced::widget::{Space, row, tooltip};
 use iced::{Alignment, Element, Task};
 
 use super::{App, Effect, Lib, Library, Message};
@@ -115,6 +115,23 @@ pub(super) fn download_all_action<'a>(
         Some(Icon::Download),
         "Скачать всё",
         enabled.then(|| Lib(Message::Download(Msg::List(key.clone())))),
+    )
+}
+
+/// «Скачать всё» круглой кнопкой со значком и подсказкой (узкая шапка).
+pub(super) fn download_all_icon<'a>(key: &ListKey, shown: bool, enabled: bool) -> Element<'a, App> {
+    if !shown {
+        return Space::new().into();
+    }
+    widgets::with_tooltip(
+        widgets::icon_button(
+            Icon::Download,
+            widgets::Size::M,
+            false,
+            enabled.then(|| Lib(Message::Download(Msg::List(key.clone())))),
+        ),
+        "Скачать всё",
+        tooltip::Position::Top,
     )
 }
 

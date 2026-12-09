@@ -2,11 +2,12 @@
 
 use std::borrow::Cow;
 
+use iced::alignment::Horizontal;
 use iced::border::Radius;
 use iced::widget::{Space, button, center, column, container, row, toggler, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
-use super::controls::{padded_row, setting_row, switch, switch_if};
+use super::controls::{padded_row, setting_row, switch, switch_if, wide_row};
 use super::{Category, Ctx, Entry};
 use crate::api::{self, AudioQuality};
 use crate::storage::config;
@@ -207,14 +208,22 @@ fn theme_card<'a>(family: theme::Family, selected: bool, tone: theme::Tone) -> E
     } else {
         (Style::Caption, theme::text_secondary())
     };
+    // Рамка 2 px рисуется внутри кнопки: снизу и слева у подписи запас
+    // побольше, чтобы рамка выбранной карточки не прилипала к буквам.
     button(
         column![
             theme_preview(family, tone),
-            theme::line(family.title(), title_style, title_color),
+            container(theme::line(family.title(), title_style, title_color))
+                .padding(Padding::default().left(4)),
         ]
         .spacing(6),
     )
-    .padding(4)
+    .padding(Padding {
+        top: 4.0,
+        right: 4.0,
+        bottom: 8.0,
+        left: 4.0,
+    })
     .style(move |_, status| button::Style {
         background: None,
         border: Border {
@@ -344,7 +353,11 @@ fn appearance<'a>(prefs: Prefs, palette: &'a palette::State) -> Vec<Entry<'a>> {
     ));
 
     let hint = format!("{} — кнопки, выбранный трек, ползунки", current.title());
-    let mut accent = column![setting_row("Акцент", hint.clone(), swatches.into())];
+    let swatches = swatches
+        .wrap()
+        .vertical_spacing(10)
+        .align_x(Horizontal::Right);
+    let mut accent = column![wide_row("Акцент", hint.clone(), swatches)];
     if palette.open {
         accent = accent.push(container(palette::view(palette)).padding(Padding {
             top: 0.0,

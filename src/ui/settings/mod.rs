@@ -34,9 +34,13 @@ const PAGE_MAX: f32 = 920.0;
 const NAV_WIDTH: f32 = 280.0;
 const NAV_WIDTH_NARROW: f32 = 220.0;
 const NAV_GAP: f32 = 32.0;
-/// Окно уже этого — навигация 220, ещё уже — лента «таблеток» сверху.
-const NARROW_BELOW: f32 = 900.0;
-const RIBBON_BELOW: f32 = 720.0;
+/// Место справа от меню уже этого — навигация 220, ещё уже — лента
+/// «таблеток» сверху. Считается по месту, а не по окну: при крупном масштабе
+/// и раскрытом меню навигации иначе не хватало ширины.
+const NARROW_BELOW: f32 = 820.0;
+const RIBBON_BELOW: f32 = 640.0;
+/// Размер заголовка «Настройки» в узкой навигации: крупный в неё не влезает.
+const NARROW_TITLE: f32 = 30.0;
 /// Высота пункта навигации и кнопки «Сбросить всё».
 const NAV_ITEM: f32 = 44.0;
 /// Поля страницы в режиме ленты.
@@ -123,7 +127,7 @@ impl Category {
             Self::Equalizer => "Десять полос, пресеты и предусилитель",
             Self::Lyrics => "Откуда брать текст",
             Self::Downloads => "Папка и порядок скачивания треков",
-            Self::Plugins => "Встроенные модули, по умолчанию выключены",
+            Self::Plugins => "Встроенные модули: FckCensor включён сразу, остальные выключены",
             Self::Discord => "Статус «Слушает» в профиле Discord",
             Self::Together => "Один трек на двух ваших устройствах в одной сети",
             Self::Startup => "Сворачивание в трей и автозапуск",
@@ -359,7 +363,8 @@ pub fn reset_prefs(
 
 // ------------------------------------------------------------------- вид
 
-/// Экран настроек. `width` — ширина окна в единицах раскладки.
+/// Экран настроек. `width` — ширина места справа от меню в единицах
+/// раскладки.
 pub fn view<'a>(ctx: Ctx<'a>, state: &'a State, width: f32) -> Element<'a, App> {
     let body = page(&ctx, state);
     if width < RIBBON_BELOW {
@@ -456,8 +461,14 @@ fn navigation<'a>(state: &'a State, width: f32) -> Element<'a, App> {
         Space::new().height(12),
         reset_button(),
     ];
+    let title = theme::line("Настройки", Style::Display, theme::text_primary());
+    let title = if width < NAV_WIDTH {
+        title.size(NARROW_TITLE)
+    } else {
+        title
+    };
     column![
-        theme::line("Настройки", Style::Display, theme::text_primary()),
+        title,
         Space::new().height(16),
         search_field(state),
         scroll::smooth(scrollable(groups).height(Length::Fill)),

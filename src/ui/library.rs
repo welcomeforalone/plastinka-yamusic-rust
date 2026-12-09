@@ -134,6 +134,15 @@ const BADGE_CHAR: f32 = 7.5;
 const BADGE_FRAME: f32 = 8.0 * 2.0 + 2.0;
 /// Ширина середины плеера в узком окне.
 const CONTROLS_COMPACT: f32 = 300.0;
+/// Середина тесного плеера: ровно ряд кнопок узкого окна (шесть кнопок
+/// 32 + 40 + 48 + 40 + 32 + 32 и пять промежутков по 8).
+const CONTROLS_TIGHT: f32 = 264.0;
+/// Узкому плееру меньше этого места под название — плеер тесный
+/// (крупный масштаб): середина ужимается до кнопок, правый край — до
+/// [`TITLE_MIN`] под название.
+const TITLE_ROOM: f32 = 180.0;
+/// Сколько тесный плеер старается оставить названию с обложкой.
+const TITLE_MIN: f32 = 150.0;
 /// Панель «Настройки звука»: ширина карточки и отступ от краёв окна.
 const SOUND_PANEL_WIDTH: f32 = 520.0;
 const SOUND_PANEL_MARGIN: f32 = 16.0;
@@ -175,17 +184,54 @@ struct ExtrasFit {
     quality: Quality,
 }
 
-/// Ширина правого края плеера шириной `bar_width`: то, что остаётся после
-/// полей и середины, делится между названием трека и краем в долях
-/// `FillPortion` (1:1, а в узком окне 3:2).
-fn extras_room(bar_width: f32, compact: bool) -> f32 {
+/// Как плеер делит ширину: середина, правый край и тесный ли он.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Split {
+    controls: f32,
+    extras: f32,
+    /// Тесный плеер: правый край фиксированной ширины, остальное — названию.
+    tight: bool,
+}
+
+/// Деление плеера шириной `bar_width`: то, что остаётся после полей и
+/// середины, делится между названием трека и правым краем в долях
+/// `FillPortion` (1:1, а в узком окне 3:2). Если в узком окне названию
+/// остаётся меньше [`TITLE_ROOM`] (крупный масштаб), середина ужимается до
+/// кнопок, а краю достаётся не больше трети: название не сжимается до одной
+/// буквы.
+fn split(bar_width: f32, compact: bool) -> Split {
     let controls = if compact { CONTROLS_COMPACT } else { CONTROLS };
     let free = (bar_width - PLAYER_CHROME - controls).max(0.0);
-    if compact {
-        free * 2.0 / 5.0
-    } else {
-        free / 2.0
+    if !compact {
+        return Split {
+            controls,
+            extras: free / 2.0,
+            tight: false,
+        };
     }
+    if free * 3.0 / 5.0 >= TITLE_ROOM {
+        return Split {
+            controls,
+            extras: free * 2.0 / 5.0,
+            tight: false,
+        };
+    }
+    let free = (bar_width - PLAYER_CHROME - CONTROLS_TIGHT).max(0.0);
+    let extras = (free - TITLE_MIN)
+        .min(free / 3.0)
+        .max(VOLUME_ICON_SIDE)
+        .min(free);
+    Split {
+        controls: CONTROLS_TIGHT,
+        extras,
+        tight: true,
+    }
+}
+
+/// Ширина правого края плеера шириной `bar_width`.
+#[cfg(test)]
+fn extras_room(bar_width: f32, compact: bool) -> f32 {
+    split(bar_width, compact).extras
 }
 
 /// Ширина значка качества по тексту (оценка, не измерение).
@@ -724,7 +770,8 @@ fn still_volume(volume: f32) -> Animation<f32> {
 /// производительности); `liked-wave` — играть «Мне нравится» и открыть «Мою волну»; `wave` —
 /// запустить «Мою волну»; `lyrics` — играть «Мне нравится» и открыть панель
 /// текста; `queue` — то же с панелью очереди; `fullscreen` — то же с полноэкранным плеером; `wave-menu` —
-/// запустить «Мою волну» и открыть меню её настроек. Ничего не сохраняет.
+/// запустить «Мою волну» и открыть меню её настроек; `settings` — открыть
+/// «Настройки». Ничего не сохраняет.
 #[cfg(debug_assertions)]
 fn test_start() -> Vec<Task<Message>> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -747,6 +794,7 @@ fn test_start() -> Vec<Task<Message>> {
         ],
         Ok("history") => vec![Task::done(Message::Nav(Section::History))],
         Ok("stats") => vec![Task::done(Message::Nav(Section::Stats))],
+        Ok("settings") => vec![Task::done(Message::Nav(Section::Settings))],
         Ok("queue") => vec![
             Task::done(Message::PlayList(ListKey::Liked)),
             Task::done(Message::Lyrics(lyrics::Msg::ToggleQueue)),
@@ -2196,8 +2244,8 @@ impl Library {
                     autostart: settings_state.autostart,
                 },
                 settings_state,
-                // Размер окна уже в единицах раскладки (см. `App::refresh_size`).
-                width,
+                // Место справа от меню, в единицах раскладки (см. `set_layout`).
+                self.panel_width,
             ),
             (None, Section::History) => self.history_view(covers, turn),
             (None, Section::Stats) => self.listen_view(turn),
@@ -2401,7 +2449,24 @@ impl Library {
     }
 
     /// Меню шириной `width`: узкое — только иконки.
+    /// Боковое меню. Если по высоте не помещается (крупный масштаб, низкое
+    /// окно), оно прокручивается; иначе «Настройки» и аккаунт прижаты к низу.
     fn sidebar(&self, width: f32, pixel_scale: f32, now: Instant) -> Element<'_, App> {
+        iced::widget::responsive(move |size| {
+            self.sidebar_menu(width, pixel_scale, now, size.height)
+        })
+        .width(width)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn sidebar_menu(
+        &self,
+        width: f32,
+        pixel_scale: f32,
+        now: Instant,
+        height: f32,
+    ) -> Element<'_, App> {
         let compact = width < SIDEBAR_ICONS_BELOW;
         // Подсветка переезжает пружиной; цвета пунктов меняются вместе с ней.
         let glide = self.nav_progress(now);
@@ -2504,7 +2569,19 @@ impl Library {
             theme::surface_3(),
             widgets::RADIUS_M,
         );
-        container(menu).width(width).clip(true).into()
+        let menu = scrollable(scroll::at_least(menu, height))
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(4)
+                    .scroller_width(4)
+                    .margin(2),
+            ))
+            .width(width)
+            .height(Length::Fill);
+        container(scroll::smooth(menu))
+            .width(width)
+            .clip(true)
+            .into()
     }
 
     /// Доля пути подсветки меню (с перелётом за 1). Переезда нет — 1.
@@ -2614,12 +2691,7 @@ impl Library {
                 )
             }
             Likes::Ready(tracks) if tracks.is_empty() => column![
-                container(liked_header(
-                    tracks,
-                    false,
-                    iced::widget::Space::new().into()
-                ))
-                .padding(Padding {
+                container(liked_header(tracks, None)).padding(Padding {
                     top: PAGE_TOP,
                     right: PAGE_SIDE,
                     bottom: 0.0,
@@ -2667,16 +2739,7 @@ impl Library {
                     .into()
                 };
                 column![
-                    container(liked_header(
-                        tracks,
-                        true,
-                        downloads::download_all_action(
-                            &ListKey::Liked,
-                            self.can_download(),
-                            !tracks.is_empty(),
-                        ),
-                    ))
-                    .padding(Padding {
+                    container(liked_header(tracks, Some(self.can_download()))).padding(Padding {
                         top: PAGE_TOP,
                         right: PAGE_SIDE,
                         bottom: 0.0,
@@ -2831,8 +2894,12 @@ impl Library {
                 .width(Length::Fill),
         )
         .on_right_press(Lib(Message::Plugin(PluginMsg::PlayerMenu)));
-        let now_playing =
-            container(now_playing).width(Length::FillPortion(if compact { 3 } else { 1 }));
+        let split = split(bar_width, compact);
+        let now_playing = container(now_playing).width(match (split.tight, compact) {
+            (true, _) => Length::Fill,
+            (false, true) => Length::FillPortion(3),
+            (false, false) => Length::FillPortion(1),
+        });
 
         let glyph_color = if has_track {
             theme::on_accent()
@@ -2964,7 +3031,7 @@ impl Library {
         let controls = column![buttons, seek]
             .spacing(4)
             .align_x(Alignment::Center)
-            .width(if compact { CONTROLS_COMPACT } else { CONTROLS });
+            .width(split.controls);
 
         let volume = if player.muted { 0.0 } else { player.volume };
         let volume_icon = match volume {
@@ -2973,7 +3040,7 @@ impl Library {
             _ => Icon::Volume,
         };
         let shown = player.stream.filter(|_| has_track);
-        let fit = extras_fit(extras_room(bar_width, compact), fullscreen, shown);
+        let fit = extras_fit(split.extras, fullscreen, shown);
         let mut extras = row![].spacing(EXTRAS_GAP).align_y(Alignment::Center);
         if let Some(info) = shown.filter(|_| fit.quality != Quality::Hidden) {
             extras = extras
@@ -3084,7 +3151,11 @@ impl Library {
             .spacing(EXTRAS_GAP)
             .align_y(Alignment::Center),
         )
-        .width(Length::FillPortion(if compact { 2 } else { 1 }));
+        .width(match (split.tight, compact) {
+            (true, _) => Length::Fixed(split.extras),
+            (false, true) => Length::FillPortion(2),
+            (false, false) => Length::FillPortion(1),
+        });
 
         let bar = container(
             row![now_playing, controls, extras]
@@ -3539,11 +3610,26 @@ fn edit_likes(
     changed
 }
 
-fn liked_header<'a>(
-    tracks: &[Track],
-    with_actions: bool,
-    download: Element<'a, App>,
-) -> Element<'a, App> {
+/// Шапка «Мне нравится». `actions` — показывать ли кнопки, а в нём — можно ли
+/// скачивать. Раскладка зависит от настоящей ширины (с открытой панелью
+/// текста или очереди её меньше): в узком месте плитка меньше, заголовок
+/// мельче и переносится по словам, кнопки уходят на новые строки.
+fn liked_header<'a>(tracks: &'a [Track], actions: Option<bool>) -> Element<'a, App> {
+    iced::widget::responsive(move |size| liked_header_at(tracks, actions, size.width))
+        .height(Length::Shrink)
+        .into()
+}
+
+/// Уже этой ширины плитка шапки «Мне нравится» мельче.
+const LIKED_NARROW: f32 = 560.0;
+/// Плитка в узкой шапке.
+const LIKED_TILE_NARROW: f32 = 120.0;
+/// Уже этой ширины колонки с текстом заголовок мельче, а ещё уже — совсем
+/// небольшой: «Мне нравится» помещается в одну строку.
+const LIKED_HERO_MIN: f32 = 420.0;
+const LIKED_DISPLAY_MIN: f32 = 300.0;
+
+fn liked_header_at<'a>(tracks: &[Track], actions: Option<bool>, width: f32) -> Element<'a, App> {
     // `sum` паникует при переполнении, а длительность приходит от сервера.
     let total = tracks
         .iter()
@@ -3554,9 +3640,23 @@ fn liked_header<'a>(
     if count > 0 {
         subtitle.push_str(&format!(" · {}", texts::total_duration(total)));
     }
-    let tile = container(center(icon(Icon::HeartFilled, 64.0, theme::on_accent())))
-        .width(HEADER_COVER)
-        .height(HEADER_COVER)
+    let (side, heart) = if width < LIKED_NARROW {
+        (LIKED_TILE_NARROW, 44.0)
+    } else {
+        (HEADER_COVER, 64.0)
+    };
+    let room = width - side - 28.0;
+    let hero = if room >= LIKED_HERO_MIN {
+        Style::Hero
+    } else if room >= LIKED_DISPLAY_MIN {
+        Style::Display
+    } else {
+        Style::Title
+    };
+    let narrow = width < LIKED_NARROW;
+    let tile = container(center(icon(Icon::HeartFilled, heart, theme::on_accent())))
+        .width(side)
+        .height(side)
         .style(|_| container::Style {
             background: Some(theme::liked_tile()),
             border: Border::default().rounded(12),
@@ -3565,31 +3665,48 @@ fn liked_header<'a>(
         });
     let mut info = column![
         theme::line("Коллекция", Style::Body, theme::text_secondary()),
-        theme::line("Мне нравится", Style::Hero, theme::text_primary()),
+        // Крупный заголовок переносится по словам, а не обрезается.
+        theme::label("Мне нравится", hero, theme::text_primary()),
         theme::line(subtitle, Style::Body, theme::text_secondary()),
     ]
     .spacing(4)
     .width(Length::Fill);
-    if with_actions {
-        info = info.push(Space::new().height(14)).push(
+    if let Some(can_download) = actions {
+        // В узком окне или рядом с панелью кнопки уходят на вторую строку, а
+        // не обрезаются.
+        let listen = widgets::action(
+            Kind::Primary,
+            Some(Icon::PlayFilled),
+            "Слушать",
+            Some(Lib(Message::PlayList(ListKey::Liked))),
+        );
+        let shuffle = Some(Lib(Message::ShuffleList(ListKey::Liked)));
+        let any = !tracks.is_empty();
+        // В узкой шапке «Перемешать» и «Скачать всё» — значки с подсказками:
+        // кнопки остаются в одну строку, и шапка не съедает высоту списка.
+        let buttons = if narrow {
             row![
-                widgets::action(
-                    Kind::Primary,
-                    Some(Icon::PlayFilled),
-                    "Слушать",
-                    Some(Lib(Message::PlayList(ListKey::Liked))),
-                ),
-                widgets::action(
-                    Kind::Secondary,
-                    Some(Icon::Shuffle),
+                listen,
+                widgets::with_tooltip(
+                    widgets::icon_button(Icon::Shuffle, Size::M, false, shuffle),
                     "Перемешать",
-                    Some(Lib(Message::ShuffleList(ListKey::Liked))),
+                    tooltip::Position::Top,
                 ),
-                download,
-                widgets::icon_button(Icon::More, Size::M, false, Some(Lib(Message::Noop))),
+                downloads::download_all_icon(&ListKey::Liked, can_download, any),
             ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+        } else {
+            row![
+                listen,
+                widgets::action(Kind::Secondary, Some(Icon::Shuffle), "Перемешать", shuffle),
+                downloads::download_all_action(&ListKey::Liked, can_download, any),
+            ]
+        };
+        info = info.push(Space::new().height(14)).push(
+            buttons
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(10),
         );
     }
     row![tile, info]
@@ -4209,6 +4326,30 @@ mod tests {
         );
         // Тесное окно не даёт отрицательной ширины.
         assert_eq!(extras_room(100.0, false), 0.0);
+    }
+
+    #[test]
+    fn tight_player_keeps_room_for_title() {
+        // Минимальное окно 960 при 100 %: плеер обычный узкий.
+        assert!(!split(960.0 - SIDEBAR, true).tight);
+        // 1280 при 175 % (731 в единицах раскладки): середина — одни кнопки,
+        // справа одна громкость, названию с обложкой всё остальное.
+        let bar = 1280.0 / 1.75 - SIDEBAR;
+        let tight = split(bar, true);
+        assert!(tight.tight);
+        assert_eq!(tight.controls, CONTROLS_TIGHT);
+        assert_eq!(tight.extras, VOLUME_ICON_SIDE);
+        let title = bar - PLAYER_CHROME - tight.controls - tight.extras;
+        let before = (bar - PLAYER_CHROME - CONTROLS_COMPACT) * 0.6;
+        assert!(title > before + 50.0, "{title} vs {before}");
+        // 150 %: правому краю не больше трети свободного места.
+        let bar = 1280.0 / 1.5 - SIDEBAR;
+        let tight = split(bar, true);
+        assert!(tight.tight);
+        assert!(tight.extras <= (bar - PLAYER_CHROME - CONTROLS_TIGHT) / 3.0 + 0.01);
+        // Совсем тесно: ширины не отрицательные и не больше свободного.
+        let tiny = split(200.0, true);
+        assert!(tiny.extras >= 0.0 && tiny.extras <= 200.0);
     }
 
     #[test]

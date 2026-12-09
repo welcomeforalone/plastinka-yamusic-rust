@@ -9,6 +9,7 @@ mod corners;
 pub(crate) mod covers;
 mod dark;
 mod drag_pulse;
+mod ellipsis;
 mod filter;
 #[cfg(debug_assertions)]
 mod fps;

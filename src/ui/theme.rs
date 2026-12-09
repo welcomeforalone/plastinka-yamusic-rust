@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use iced::font::{self, Font};
 use iced::gradient::Linear;
 use iced::theme::Palette;
-use iced::widget::text::{self, LineHeight, Text, Wrapping};
+use iced::widget::text::{self, LineHeight, Text};
 use iced::{Background, Color, Degrees, Pixels, Theme};
+
+use super::ellipsis::Line;
 
 const fn rgb(hex: u32) -> Color {
     let [_, r, g, b] = hex.to_be_bytes();
@@ -861,9 +863,10 @@ pub fn label<'a>(content: impl text::IntoFragment<'a>, style: Style, color: Colo
         .color(color)
 }
 
-/// Однострочный текст: длинный обрезается по ширине (многоточия в iced нет).
-pub fn line<'a>(content: impl text::IntoFragment<'a>, style: Style, color: Color) -> Text<'a> {
-    label(content, style, color).wrapping(Wrapping::None)
+/// Однострочный текст: длинный обрезается по ширине с «…» на конце.
+pub fn line<'a>(content: impl text::IntoFragment<'a>, style: Style, color: Color) -> Line<'a> {
+    let (size, line, font) = style.metrics();
+    Line::new(content, size, line, font, color)
 }
 
 /// Заглушки обложек: градиент из левого верхнего угла в правый нижний.

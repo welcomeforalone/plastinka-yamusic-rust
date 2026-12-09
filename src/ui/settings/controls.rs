@@ -1,6 +1,7 @@
 //! Элементы экрана настроек: шапка страницы, строка настройки, переключатель,
 //! сегменты, ползунок со значением и поле ввода.
 
+use iced::alignment::Horizontal;
 use iced::widget::{Space, button, column, container, row, slider, stack, text_input, toggler};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 
@@ -39,6 +40,31 @@ pub fn setting_row<'a>(
     control: Element<'a, App>,
 ) -> Element<'a, App> {
     padded_row(title, hint, control, Padding::from([16, 0]))
+}
+
+/// Строка настройки с широким элементом, который переносится на новые
+/// строки (ряд образцов цвета). Подписи — две пятых ширины, элементу — три
+/// пятых: при крупном масштабе ряд не обрезается, а уходит на вторую строку.
+pub fn wide_row<'a>(
+    title: &'a str,
+    hint: String,
+    control: impl Into<Element<'a, App>>,
+) -> Element<'a, App> {
+    row![
+        column![
+            theme::line(title, Style::BodyStrong, theme::text_primary()),
+            theme::label(hint, Style::Secondary, theme::text_tertiary()),
+        ]
+        .spacing(2)
+        .width(Length::FillPortion(2)),
+        container(control)
+            .width(Length::FillPortion(3))
+            .align_x(Horizontal::Right),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .padding(Padding::from([16, 0]))
+    .into()
 }
 
 /// Та же строка с другими полями (во всплывающих панелях).

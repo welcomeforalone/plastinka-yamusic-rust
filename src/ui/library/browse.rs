@@ -7,6 +7,8 @@
 //! Поэтому высоту всего списка можно посчитать без раскладки, а строятся
 //! только видимые строки.
 
+use std::borrow::Cow;
+
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{
     Space, button, center, column, container, hover, mouse_area, rich_text, row, span, tooltip,
@@ -28,6 +30,7 @@ use crate::api::{
 use crate::texts::{self, plural, sentence};
 use crate::ui::FailureKind;
 use crate::ui::covers::{Art, Covers, Grade};
+use crate::ui::ellipsis::Links;
 use crate::ui::icons::{Icon, icon};
 use crate::ui::queue::ListKey;
 use crate::ui::theme::{self, Style};
@@ -2000,18 +2003,18 @@ pub(super) fn artist_links<'a>(
     if artists.is_empty() {
         return theme::line("Неизвестный исполнитель", style, color).into();
     }
-    let mut spans: Vec<Span<'a, App, iced::Font>> = Vec::with_capacity(artists.len() * 2);
+    let mut parts: Vec<(Cow<'a, str>, Option<App>)> = Vec::with_capacity(artists.len() * 2);
     for (index, artist) in artists.iter().enumerate() {
         if index > 0 {
-            spans.push(span(", ").color(color));
+            parts.push((Cow::Borrowed(", "), None));
         }
-        let name = span(artist.name.as_str()).color(color);
-        spans.push(match &artist.id {
-            Some(id) => name.link(Lib(Message::Open(Target::Artist(id.clone())))),
-            None => name,
-        });
+        let link = artist
+            .id
+            .as_ref()
+            .map(|id| Lib(Message::Open(Target::Artist(id.clone()))));
+        parts.push((Cow::Borrowed(artist.name.as_str()), link));
     }
-    linked(spans, style)
+    linked(parts, style, color)
 }
 
 /// Исполнители-ссылки для полноэкранного плеера: длинный список
@@ -2035,9 +2038,15 @@ pub(super) fn artist_lines<'a>(
     text_with_links(spans, style, Wrapping::WordOrGlyph)
 }
 
-/// Текст со ссылками в стиле `style`, одной строкой.
-fn linked<'a>(spans: Vec<Span<'a, App, iced::Font>>, style: Style) -> Element<'a, App> {
-    text_with_links(spans, style, Wrapping::None)
+/// Текст со ссылками в стиле `style`, одной строкой: длинный обрезается
+/// с «…».
+fn linked<'a>(
+    parts: Vec<(Cow<'a, str>, Option<App>)>,
+    style: Style,
+    color: Color,
+) -> Element<'a, App> {
+    let (size, line, font) = style.metrics();
+    Links::new(parts, size, line, font, color).into()
 }
 
 fn text_with_links<'a>(
@@ -2058,12 +2067,11 @@ fn text_with_links<'a>(
 /// Название альбома — ссылка на его страницу.
 fn album_link<'a>(track: &'a Track, color: Color) -> Element<'a, App> {
     let title = track.album_title.as_deref().unwrap_or_default();
-    let text = span(title).color(color);
-    let text = match &track.album_id {
-        Some(id) => text.link(Lib(Message::Open(Target::Album(id.clone())))),
-        None => text,
-    };
-    linked(vec![text], Style::Secondary)
+    let link = track
+        .album_id
+        .as_ref()
+        .map(|id| Lib(Message::Open(Target::Album(id.clone()))));
+    linked(vec![(Cow::Borrowed(title), link)], Style::Secondary, color)
 }
 
 /// Состояние строки трека.
