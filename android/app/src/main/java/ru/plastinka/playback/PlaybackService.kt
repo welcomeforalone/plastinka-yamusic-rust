@@ -864,29 +864,40 @@ class PlaybackService : MediaSessionService() {
 
     /** Разрешает контроллерам наши команды и выполняет их. */
     private inner class SessionCallback : MediaSession.Callback {
-        override fun onConnect(
+        override fun onConnectAsync(
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
-        ): MediaSession.ConnectionResult {
-            // К командам по умолчанию добавляем «Нравится» и «Не нравится».
-            val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
-                .add(LIKE_COMMAND)
-                .add(DISLIKE_COMMAND)
-                .build()
-            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                .setAvailableSessionCommands(commands)
-                .build()
+        ): ListenableFuture<MediaSession.ConnectionResult> {
+            // Доверенные контроллеры (само приложение, шторка, системные и подтверждённые) получают
+            // все команды плеера и наши «Нравится» / «Не нравится». Чужим приложениям Media3 даёт только
+            // чтение: запись в аккаунт идёт лишь по действию пользователя (правило 4).
+            val builder = MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+            if (controller.isTrusted) {
+                val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                    .add(LIKE_COMMAND)
+                    .add(DISLIKE_COMMAND)
+                    .build()
+                builder.setAvailableSessionCommands(commands)
+            }
+            return Futures.immediateFuture(builder.build())
         }
 
         /**
          * Play на наушниках (или у системы), когда в плеере пусто: продолжаем сохранённую очередь, но
-         * только после проверки Плюса по сети (правило 2). В Media3 1.5.1 сигнатура без признака
-         * «для воспроизведения»: этот вызов бывает только из запроса Play.
+         * только после проверки Плюса по сети (правило 2). С Media3 1.9 вызов бывает и «только за
+         * сведениями» (`isForPlayback == false`): очередь при этом не трогаем и сеть не просим —
+         * как в 1.5.1, где вызов приходил лишь из запроса Play.
          */
         override fun onPlaybackResumption(
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
-        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = resumeFuture()
+            isForPlayback: Boolean,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
+            if (isForPlayback) {
+                resumeFuture()
+            } else {
+                Futures.immediateFailedFuture(UnsupportedOperationException("только сведения: очередь не отдаём"))
+            }
 
         override fun onCustomCommand(
             session: MediaSession,

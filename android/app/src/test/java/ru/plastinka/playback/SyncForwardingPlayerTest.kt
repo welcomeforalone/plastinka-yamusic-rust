@@ -17,14 +17,16 @@ class SyncForwardingPlayerTest {
         java.lang.Long.TYPE -> 0L
         java.lang.Float.TYPE -> 0f
         java.lang.Double.TYPE -> 0.0
+        Player.Commands::class.java -> Player.Commands.EMPTY
         else -> null
     }
 
     /**
      * Обёртка слушателя передаёт каждое событие [Player.Listener] — все они методы Java-интерфейса
      * с реализацией по умолчанию, их и терять было бы легче всего. Набор команд (`Player.Commands`)
-     * на JVM не собрать (он держится на `SparseBooleanArray` из Android), поэтому его подмена здесь
-     * не проверяется: `null` проходит как есть.
+     * держится на `SparseBooleanArray` из Android; в тестах его заменяет настоящая реализация
+     * (`src/test/java/android/util/SparseBooleanArray.kt`), поэтому набор здесь собирается и
+     * проходит обёртку как есть. Подмену набора проверяют тесты ниже.
      */
     @Test
     fun listenerForwardsEveryEvent() {
@@ -56,5 +58,49 @@ class SyncForwardingPlayerTest {
         assertFalse(a == b)
         assertEquals(a.hashCode(), a.hashCode())
         assertNotEquals(a.toString(), "")
+    }
+
+    private val always = SyncForwardingPlayer.ALWAYS.toList()
+
+    /** Набор из одной команды, которой в [SyncForwardingPlayer.ALWAYS] нет. */
+    private fun playPauseOnly(): Player.Commands =
+        Player.Commands.Builder().add(Player.COMMAND_PLAY_PAUSE).build()
+
+    /**
+     * «Следующий» и «Предыдущий» добавляются всегда, остальные команды остаются как были, а чужие не
+     * появляются. Само `Player.Commands` — по-настоящему (см. замену `SparseBooleanArray`), поэтому
+     * `contains` способен ответить и «да», и «нет»: проверяем оба.
+     */
+    @Test
+    fun withAlwaysAddsSeekCommandsAndKeepsTheRest() {
+        val source = playPauseOnly()
+        for (command in always) assertFalse(source.contains(command), "исходный набор уже содержит $command")
+
+        val result = SyncForwardingPlayer.withAlways(source)
+
+        for (command in always) assertTrue(result.contains(command), "нет команды $command")
+        assertTrue(result.contains(Player.COMMAND_PLAY_PAUSE))
+        assertFalse(result.contains(Player.COMMAND_STOP))
+        // Исходный набор неизменяемый: подмена возвращает новый.
+        for (command in always) assertFalse(source.contains(command), "исходный набор изменился: $command")
+    }
+
+    /** `onAvailableCommandsChanged` приходит к слушателю уже с добавленными командами, остальные события — как есть. */
+    @Test
+    fun listenerWrapperTransformsAvailableCommands() {
+        val received = mutableListOf<Player.Commands>()
+        val inner = object : Player.Listener {
+            override fun onAvailableCommandsChanged(availableCommands: Player.Commands) {
+                received.add(availableCommands)
+            }
+        }
+        val wrapper = SyncForwardingPlayer.commandsListener(inner) { SyncForwardingPlayer.withAlways(it) }
+
+        wrapper.onAvailableCommandsChanged(playPauseOnly())
+
+        val commands = received.single()
+        for (command in always) assertTrue(commands.contains(command), "слушатель не получил команду $command")
+        assertTrue(commands.contains(Player.COMMAND_PLAY_PAUSE))
+        assertFalse(commands.contains(Player.COMMAND_STOP))
     }
 }
