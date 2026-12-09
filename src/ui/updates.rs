@@ -125,8 +125,10 @@ mod tests {
             page_url: "https://github.com/o/r/releases/tag/v0.0.6".to_owned(),
             package: with_package.then(|| Package {
                 name: "Plastinka.exe".to_owned(),
+                tag: "v0.0.6".to_owned(),
                 url: "https://github.com/o/r/Plastinka.exe".to_owned(),
                 sha_url: "https://github.com/o/r/Plastinka.exe.sha256".to_owned(),
+                sig_url: "https://github.com/o/r/Plastinka.exe.sig".to_owned(),
             }),
         }
     }

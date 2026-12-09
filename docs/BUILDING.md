@@ -108,7 +108,7 @@ cargo test
 | YandexMusicTime | Включить плагин в «Настройки → Плагины» (проверять с `PLASTINKA_KEYRING_SERVICE=plastinka-test` и своим входом: с `PLASTINKA_TEST_TOKEN` файл `listen_time.json` не читается и не пишется, статистика живёт только до закрытия). Таймер появляется по центру заголовка и идёт, пока играет трек; пауза и буферизация (`HTTPS_PROXY=http://127.0.0.1:9`) время не считают; свёрнутое окно время считает, серию не отмечает. Смена дня: перевести часы через полночь, таймер «За день» обнуляется, серия растёт; пропуск дня обнуляет серию, рекорд остаётся. Перезапуск: данные сохранились. Битый файл `listen_time.json` переименовывается в `listen_time.broken.json`, статистика пустая. «Статистика»: карточки, неделя по дням, «Скопировать»; «Экспортировать» → «Сбросить» (серия остаётся) → «Восстановить из файла» возвращает время; второе восстановление той же копии ничего не удваивает; файл не из Plastinka — тост, данные целы. Скрытие пункта меню и кнопка «Открыть» в настройках. Огонёк: `PLASTINKA_TEST_STREAK=<число>` (только отладочная сборка и `PLASTINKA_TEST_TOKEN`) подставляет серию и рекорд, проверить 9, 10, 50, 100, 200 и 1000; на диск ничего не пишется. Логика без окна: `cargo test listen` |
 | Резервные копии статистики | Только с `PLASTINKA_KEYRING_SERVICE=plastinka-test` и своим входом (с `PLASTINKA_TEST_TOKEN` файлы не читаются и не пишутся). Включить YandexMusicTime, немного послушать, закрыть окно. Удалить или испортить `listen_time.json` в каталоге настроек и запустить снова: статистика на месте, тост «Статистика восстановлена из резервной копии от …». Если удалить ещё и `listen_time-latest.json` из `%LOCALAPPDATA%\Plastinka-test\data\backup` (Linux: `~/.local/share/plastinka-test/backup`; это каталог профиля проверок, настоящие копии пользователя в `Plastinka` не трогаются) — вернётся из дневной копии. Подменить `listen_time.json` старой копией: накопленное не пропадает (слияние по максимуму). «Открыть папку» в настройках плагина открывает каталог копий |
 | Готовый ответ `account/status` | `PLASTINKA_TEST_STATUS=<имя>` вместе с `PLASTINKA_TEST_TOKEN`: запрос к сервису не идёт, разбирается готовый ответ. Имена: `plus`, `family`, `no-plus`, `no-plus-field`, `region`, `anonymous`, `401`, `503`, `broken`. Пустое значение хук выключает, и запрос идёт к сервису. Хук срабатывает только для токена из `PLASTINKA_TEST_TOKEN`, для любого другого (в том числе выданного при `login`) — ошибка: поддельный Плюс для настоящего токена получить нельзя |
-| Обновления без GitHub | `PLASTINKA_TEST_UPDATE_URL=http://127.0.0.1:8000/latest.json` (адрес вместо API GitHub; при хуке разрешены http и любые хосты), `PLASTINKA_TEST_UPDATE_VERSION=0.0.1` (какой версией считать эту сборку), `PLASTINKA_TEST_UPDATE_TARGET=<путь к копии exe>` (что заменять; без неё замены нет, только «скачано и проверено»). Окно запускать с `PLASTINKA_KEYRING_SERVICE=plastinka-test`. Пример ниже |
+| Обновления без GitHub | `PLASTINKA_TEST_UPDATE_URL=http://127.0.0.1:8000/latest.json` (адрес вместо API GitHub; при хуке разрешены http и любые хосты), `PLASTINKA_TEST_UPDATE_VERSION=0.0.1` (какой версией считать эту сборку), `PLASTINKA_TEST_UPDATE_TARGET=<путь к копии exe>` (что заменять; без неё замены нет, только «скачано и проверено»), `PLASTINKA_TEST_UPDATE_KEY=<64 hex>` (открытый ключ Ed25519 вместо вшитого: локальный релиз подписывается своим пробным ключом). Окно запускать с `PLASTINKA_KEYRING_SERVICE=plastinka-test`. Пример ниже |
 | Установка через менеджер пакетов | `PLASTINKA_TEST_MANAGED=winget`, `scoop` или `system`: установка считается управляемой, хотя на деле это обычный exe. В «Настройки → Обновления» вместо переключателя автообновления строка с командой обновления; автопроверка не идёт, кнопка «Обновить» не заменяет файл. Ничего не сохраняется. Без хука путь разбирается по `current_exe` (`cargo test managed` проверяет разбор путей) |
 | Трей, один экземпляр, автозапуск | Тестовые хуки (`PLASTINKA_TEST_TOKEN`) отделяют окно агента от настоящего: блокировка `instance-test.lock`, канал `plastinka-<пользователь>-test` (в Unix `plastinka-test.sock`), а переключатель «Запускать вместе с системой» меняет только состояние в окне: реестр, `~/.config/autostart` и LaunchAgents не трогаются. Значок в трее создаётся и с хуками. Проверка руками (Windows): закрыть окно крестиком — оно скрывается, значок остаётся, музыка играет; левая кнопка по значку возвращает окно; второй запуск `Plastinka.exe` показывает первое окно и сам выходит; «Выход» в меню закрывает всё; `Plastinka.exe --tray` — окна нет, только значок. Без трея (CachyOS в GNOME без расширения или без `StatusNotifierWatcher`) — крестик закрывает программу, строка в настройках неактивна. CachyOS (KDE): значок в системном лотке, пункты меню и подсказка с треком, окно после «Скрыть» открывается заново (Wayland); автозапуск создаёт `~/.config/autostart/Plastinka.desktop`, после перезахода запускается `Plastinka --tray`. macOS: значок в строке меню, крестик прячет окно, «Выход» и Cmd+Q закрывают |
 | Скачивание | главное окно с примерами (`PLASTINKA_TEST_LIKES=sample`, `PLASTINKA_TEST_STATUS=plus`), `PLASTINKA_TEST_STREAM=silence` (MP3), `silence-flac` (настоящий `.flac`) или `garbage` (ошибка формата) и `PLASTINKA_TEST_DOWNLOAD_DIR=<папка>` (только отладка: задаёт папку вместо `config.toml`, который с тестовыми хуками не читается и не пишется; без неё первый «Скачать» открывает выбор папки). Сценарии: «Скачать» в меню трека и «⋯» плеера; «Скачать всё» в «Мне нравится»; повтор — «Уже скачан»; отмена выбора папки; папка недоступна. Отмена: «Скачать всё» на длинном списке (с `PLASTINKA_TEST_STREAM=silence`), в «Настройки → Скачивание» нажать «Отменить»: тост «Скачивание отменено. Скачано N, пропущено K.», кнопка исчезла, в папке нет новых файлов после отмены и нет `*.part`; повторное «Скачать всё» считает с нуля; выход из аккаунта посреди пачки тоже прерывает скачивание. Логика без окна — `cargo test download` |
@@ -132,11 +132,17 @@ mkdir -p /tmp/upd && cd /tmp/upd
 cp /путь/к/target/debug/Plastinka.exe ./Plastinka.exe          # «новая версия»
 cp /путь/к/target/debug/Plastinka.exe ./target-copy.exe        # что будем заменять
 sha256sum Plastinka.exe > Plastinka.exe.sha256                 # формат «<хеш>  <имя>»
+# Пробный ключ подписи (не настоящий ключ релизов) и подпись, как в release.yml.
+openssl genpkey -algorithm ed25519 -out test-key.pem
+printf 'plastinka-update\nv9.9.9\nPlastinka.exe\n%s\n' "$(cut -d' ' -f1 Plastinka.exe.sha256)" > msg
+openssl pkeyutl -sign -rawin -inkey test-key.pem -in msg -out Plastinka.exe.sig
+openssl pkey -in test-key.pem -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n' > test-key.hex
 cat > latest.json <<'JSON'
 {"tag_name": "v9.9.9", "html_url": "http://127.0.0.1:8000/", "draft": false, "prerelease": false,
  "assets": [
   {"name": "Plastinka.exe", "size": 1, "browser_download_url": "http://127.0.0.1:8000/Plastinka.exe"},
-  {"name": "Plastinka.exe.sha256", "size": 1, "browser_download_url": "http://127.0.0.1:8000/Plastinka.exe.sha256"}
+  {"name": "Plastinka.exe.sha256", "size": 1, "browser_download_url": "http://127.0.0.1:8000/Plastinka.exe.sha256"},
+  {"name": "Plastinka.exe.sig", "size": 1, "browser_download_url": "http://127.0.0.1:8000/Plastinka.exe.sig"}
  ]}
 JSON
 python -m http.server 8000
@@ -148,13 +154,18 @@ python -m http.server 8000
 PLASTINKA_KEYRING_SERVICE=plastinka-test PLASTINKA_TEST_TOKEN=fake-token-for-tests \
 PLASTINKA_TEST_UPDATE_URL=http://127.0.0.1:8000/latest.json \
 PLASTINKA_TEST_UPDATE_VERSION=0.0.1 \
+PLASTINKA_TEST_UPDATE_KEY="$(cat /tmp/upd/test-key.hex)" \
 PLASTINKA_TEST_UPDATE_TARGET=/tmp/upd/target-copy.exe cargo run
 ```
 
 Сценарии: «Настройки → Обновления → Проверить обновления» — «Доступна версия
 9.9.9», «Обновить» заменяет `target-copy.exe` (рядом остаётся
-`target-copy.exe.old`). «Битый хеш» — испортить хеш в `Plastinka.exe.sha256`:
-«Файл обновления повреждён…», копия не тронута. «404» — убрать `latest.json`
+`target-copy.exe.old`). «Подмена» — испортить хеш в `Plastinka.exe.sha256`,
+подпись от другого ключа или запуск без `PLASTINKA_TEST_UPDATE_KEY`: «Подпись
+обновления не подтвердилась…», большой файл не скачивается, копия не тронута.
+Убрать `Plastinka.exe.sig` из `latest.json` — только «Открыть страницу», без
+«Обновить». «Битый файл» — после подписи дописать байт в `Plastinka.exe`
+(`printf x >> Plastinka.exe`): «Файл обновления повреждён…». «404» — убрать `latest.json`
 (или указать другой путь): «Релиз не найден…». «Нет сети» — запуск без
 `PLASTINKA_TEST_UPDATE_URL`, но с `HTTPS_PROXY=http://127.0.0.1:9`: сообщение о
 соединении. `PLASTINKA_TEST_UPDATE_VERSION=9.9.9` — «У вас последняя версия».

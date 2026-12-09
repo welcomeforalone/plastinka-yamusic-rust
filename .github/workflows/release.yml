@@ -149,17 +149,30 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    env:
+      MAIN_FILES: >-
+        Plastinka.exe plastinka-linux-x86_64.tar.gz plastinka-linux-x86_64.pkg.tar.zst
+        plastinka-linux-x86_64.deb plastinka-linux-x86_64.rpm plastinka-macos.zip
+        plastinka-android.apk
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
+      # Открытый ключ проверки обновлений вшит в src/update.rs: берём только этот файл.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          path: source
+          sparse-checkout: src/update.rs
+          sparse-checkout-cone-mode: false
+
       - name: Check files
         working-directory: dist
         run: |
           set -euo pipefail
-          main="Plastinka.exe plastinka-linux-x86_64.tar.gz plastinka-linux-x86_64.pkg.tar.zst plastinka-linux-x86_64.deb plastinka-linux-x86_64.rpm plastinka-macos.zip plastinka-android.apk"
+          main="$MAIN_FILES"
           expected=""
           for f in $main; do
             expected="$expected$f"$'\n'"$f.sha256"$'\n'
@@ -182,6 +195,43 @@ jobs:
             sha256sum "$f" >> SHA256SUMS.txt
           done
           cat SHA256SUMS.txt
+
+      # Подпись Ed25519 для автообновления. Подписывается строка
+      # «plastinka-update\n<тег>\n<имя файла>\n<sha256>\n»: тег в подписи не даёт
+      # выдать старую подписанную сборку за новую версию. Закрытый ключ — только
+      # в секрете UPDATE_SIGNING_KEY (PEM), на диске раннера живёт до конца шага.
+      - name: Sign files
+        working-directory: dist
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::error::Нет секрета UPDATE_SIGNING_KEY: без подписи программа не установит обновление (docs/RELEASING.md)"
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/update-key.pem"
+          pub="$RUNNER_TEMP/update-key.pub.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key"
+          openssl pkey -in "$key" -pubout -out "$pub"
+          # Ключ должен совпасть со вшитым в программу, иначе подписи бесполезны.
+          actual="$(openssl pkey -pubin -in "$pub" -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')"
+          embedded="$(sed -n 's/^const UPDATE_PUBLIC_KEY: &str = "\([0-9a-f]\{64\}\)";$/\1/p' ../source/src/update.rs)"
+          if [ -z "$embedded" ] || [ "$actual" != "$embedded" ]; then
+            echo "::error::Ключ UPDATE_SIGNING_KEY не совпадает с UPDATE_PUBLIC_KEY в src/update.rs"
+            exit 1
+          fi
+          for f in $MAIN_FILES; do
+            hash="$(sha256sum "$f" | cut -d' ' -f1)"
+            msg="$RUNNER_TEMP/$f.msg"
+            printf 'plastinka-update\n%s\n%s\n%s\n' "$TAG" "$f" "$hash" > "$msg"
+            openssl pkeyutl -sign -rawin -inkey "$key" -in "$msg" -out "$f.sig"
+            openssl pkeyutl -verify -rawin -pubin -inkey "$pub" -in "$msg" -sigfile "$f.sig"
+            test "$(stat -c %s "$f.sig")" -eq 64
+          done
 
       - name: Create or update draft release
         env:
@@ -210,19 +260,14 @@ jobs:
           | `plastinka-macos.zip` | macOS (Apple Silicon и Intel) |
           | `plastinka-android.apk` | Android |
 
-          Проверить загрузку: `sha256sum -c SHA256SUMS.txt`.
+          Проверить загрузку: `sha256sum -c SHA256SUMS.txt`. Файлы `.sig` — подпись Ed25519, по ней встроенное автообновление проверяет, что файл собран здесь.
           NOTES
 
-          files=(
-            dist/Plastinka.exe dist/Plastinka.exe.sha256
-            dist/plastinka-linux-x86_64.tar.gz dist/plastinka-linux-x86_64.tar.gz.sha256
-            dist/plastinka-linux-x86_64.pkg.tar.zst dist/plastinka-linux-x86_64.pkg.tar.zst.sha256
-            dist/plastinka-linux-x86_64.deb dist/plastinka-linux-x86_64.deb.sha256
-            dist/plastinka-linux-x86_64.rpm dist/plastinka-linux-x86_64.rpm.sha256
-            dist/plastinka-macos.zip dist/plastinka-macos.zip.sha256
-            dist/plastinka-android.apk dist/plastinka-android.apk.sha256
-            dist/SHA256SUMS.txt
-          )
+          files=()
+          for f in $MAIN_FILES; do
+            files+=("dist/$f" "dist/$f.sha256" "dist/$f.sig")
+          done
+          files+=(dist/SHA256SUMS.txt)
 
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             is_draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"

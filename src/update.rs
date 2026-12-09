@@ -1,10 +1,13 @@
 //! Автообновление: проверка свежего релиза на GitHub, скачивание файла,
-//! сверка SHA-256 и замена программы. Логика без окна.
+//! проверка подписи и SHA-256, замена программы. Логика без окна.
 //!
 //! Ходим только на GitHub (`api.github.com`, `github.com` и редиректы на
 //! `*.githubusercontent.com`) и без какого-либо токена. Скачанное держим в
-//! памяти, контрольная сумма проверяется до записи на диск. Спека запросов —
-//! `docs/api/update.md`.
+//! памяти; подпись и контрольная сумма проверяются до записи на диск.
+//! Контрольная сумма лежит в том же релизе и защищает только от битого файла.
+//! От подмены файлов в релизе защищает подпись Ed25519: её ставит CI ключом,
+//! открытая половина которого вшита в программу (`docs/RELEASING.md`). Спека
+//! запросов — `docs/api/update.md`.
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -12,6 +15,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -20,11 +24,22 @@ use crate::net::{self, NetError};
 /// Репозиторий с релизами. Его могут переименовать: строка живёт только здесь.
 pub const UPDATE_REPO: &str = "welcomeforalone/plastinka-yamusic-rust";
 
+/// Открытый ключ Ed25519 (32 байта в hex) для подписи файлов релиза. Закрытый
+/// ключ есть только в секрете CI `UPDATE_SIGNING_KEY` (`docs/RELEASING.md`).
+/// Шаг «Sign files» в `release.yml` читает эту строку и сверяет с секретом:
+/// формат строки не менять.
+const UPDATE_PUBLIC_KEY: &str = "cd3ff315b371e03a3bef5f8f27a55ba6f6cbd9e4582427ebadb9c5ebec237469";
+
 /// Версия этой сборки.
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Во сколько байт укладывается ответ API и файл с контрольной суммой.
+/// Во сколько байт укладывается ответ API, файл с контрольной суммой и подпись.
 const API_LIMIT: usize = 1024 * 1024;
 const SHA_LIMIT: usize = 4096;
+const SIG_LIMIT: usize = 1024;
+/// Длина подписи Ed25519 в байтах.
+const SIG_LEN: usize = 64;
+/// Длина открытого ключа Ed25519 в байтах.
+const KEY_LEN: usize = 32;
 /// Предел размера скачиваемого файла: так чужой ответ не заполнит память.
 const PACKAGE_LIMIT: usize = 300 * 1024 * 1024;
 /// Сколько переадресаций разрешено.
@@ -57,6 +72,10 @@ pub enum UpdateError {
     BadChecksumFile,
     #[error("Файл обновления повреждён (контрольная сумма не совпала). Обновление не установлено")]
     Corrupt,
+    #[error(
+        "Подпись обновления не подтвердилась: файл мог быть подменён. Обновление не установлено, скачайте его со страницы релиза"
+    )]
+    BadSignature,
     #[error("Не удалось распаковать архив обновления: {0}")]
     Unpack(String),
     #[error("Не удалось заменить файл программы: {0}")]
@@ -98,8 +117,11 @@ impl Platform {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
     pub name: String,
+    /// Тег релиза: входит в подписанную строку.
+    pub tag: String,
     pub url: String,
     pub sha_url: String,
+    pub sig_url: String,
 }
 
 /// Найденное обновление. Без `package` — только уведомление со ссылкой.
@@ -259,6 +281,53 @@ pub fn verify_sha256(bytes: &[u8], expected: &str) -> bool {
     hex.eq_ignore_ascii_case(expected.trim())
 }
 
+// ------------------------------------------------------------------ подпись
+
+/// Строка, которую подписывает CI (шаг «Sign files» в `release.yml`): тег,
+/// имя файла и его SHA-256 (64 hex в нижнем регистре). Тег не даёт выдать
+/// старую подписанную сборку за новую версию, имя — файл другой платформы.
+pub fn signed_message(tag: &str, name: &str, sha256: &str) -> String {
+    format!("plastinka-update\n{tag}\n{name}\n{sha256}\n")
+}
+
+/// Байты из hex-строки; `None` — нечётная длина или не hex.
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    let (pairs, rest) = text.trim().as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|&[high, low]| Some((hex_digit(high)? << 4) | hex_digit(low)?))
+        .collect()
+}
+
+/// Значение одной hex-цифры.
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Ключ проверки подписи: вшитый. При хуке обновлений его заменяет
+/// `PLASTINKA_TEST_UPDATE_KEY` (64 hex), чтобы проверять локальный релиз,
+/// подписанный своим ключом.
+fn public_key() -> Option<Vec<u8>> {
+    let hooked = hook_url().and_then(|_| hook_env("PLASTINKA_TEST_UPDATE_KEY"));
+    decode_hex(hooked.as_deref().unwrap_or(UPDATE_PUBLIC_KEY)).filter(|key| key.len() == KEY_LEN)
+}
+
+/// Сходится ли подпись Ed25519 `signature` строки `message` с ключом `key`.
+pub fn verify_signature(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    signature.len() == SIG_LEN
+        && UnparsedPublicKey::new(&ED25519, key)
+            .verify(message, signature)
+            .is_ok()
+}
+
 // ------------------------------------------------------------------- адреса
 
 /// Хост из списка разрешённых: GitHub и его хранилища файлов.
@@ -315,10 +384,14 @@ pub fn evaluate(
             };
             let url = find(name)?;
             let sha_url = find(&format!("{name}.sha256"))?;
+            // Без подписи сами не ставим: только ссылка на страницу релиза.
+            let sig_url = find(&format!("{name}.sig"))?;
             Some(Package {
                 name: name.to_owned(),
+                tag: release.tag_name.clone(),
                 url,
                 sha_url,
+                sig_url,
             })
         });
     Check::Available(Available {
@@ -393,7 +466,8 @@ pub async fn check() -> Result<Check, UpdateError> {
     ))
 }
 
-/// Скачивает файл, сверяет SHA-256 и только потом пишет его на диск.
+/// Скачивает сумму и подпись, проверяет подпись, затем скачивает файл,
+/// сверяет SHA-256 и только потом пишет его на диск.
 pub async fn install(package: Package) -> Result<Installed, UpdateError> {
     let hook = hook_url().is_some();
     let platform = Platform::current();
@@ -408,6 +482,19 @@ pub async fn install(package: Package) -> Result<Installed, UpdateError> {
     .await?;
     let expected =
         parse_sha256(&String::from_utf8_lossy(&sums)).ok_or(UpdateError::BadChecksumFile)?;
+    // Подпись проверяем до скачивания большого файла: чужая сумма не пройдёт.
+    let signature = fetch(
+        &client,
+        &package.sig_url,
+        "application/octet-stream",
+        SIG_LIMIT,
+    )
+    .await?;
+    let key = public_key().ok_or(UpdateError::BadSignature)?;
+    let message = signed_message(&package.tag, &package.name, &expected);
+    if !verify_signature(&key, message.as_bytes(), &signature) {
+        return Err(UpdateError::BadSignature);
+    }
     let bytes = fetch(
         &client,
         &package.url,
@@ -711,10 +798,14 @@ mod tests {
              "browser_download_url": "https://github.com/o/r/releases/download/v0.0.6/Plastinka.exe"},
             {"name": "Plastinka.exe.sha256", "size": 90,
              "browser_download_url": "https://github.com/o/r/releases/download/v0.0.6/Plastinka.exe.sha256"},
+            {"name": "Plastinka.exe.sig", "size": 64,
+             "browser_download_url": "https://github.com/o/r/releases/download/v0.0.6/Plastinka.exe.sig"},
             {"name": "plastinka-linux-x86_64.tar.gz", "size": 1,
              "browser_download_url": "https://github.com/o/r/releases/download/v0.0.6/plastinka-linux-x86_64.tar.gz"},
             {"name": "plastinka-linux-x86_64.tar.gz.sha256", "size": 1,
              "browser_download_url": "https://github.com/o/r/releases/download/v0.0.6/plastinka-linux-x86_64.tar.gz.sha256"},
+            {"name": "plastinka-linux-x86_64.tar.gz.sig", "size": 64,
+             "browser_download_url": "https://github.com/o/r/releases/download/v0.0.6/plastinka-linux-x86_64.tar.gz.sig"},
             {"name": "plastinka-android.apk", "size": 1,
              "browser_download_url": "https://github.com/o/r/releases/download/v0.0.6/plastinka-android.apk"}
         ]
@@ -781,6 +872,8 @@ mod tests {
         let package = win.package.expect("для Windows есть файл");
         assert_eq!(package.name, "Plastinka.exe");
         assert!(package.sha_url.ends_with("Plastinka.exe.sha256"));
+        assert!(package.sig_url.ends_with("Plastinka.exe.sig"));
+        assert_eq!(package.tag, "v0.0.6");
         let Check::Available(linux) = evaluate(&release, "0.0.5", Platform::LinuxX64, true, false)
         else {
             panic!("обновление есть");
@@ -832,12 +925,17 @@ mod tests {
     #[test]
     fn missing_file_or_checksum_gives_link_only() {
         let no_sha = SAMPLE.replace("Plastinka.exe.sha256", "Plastinka.exe.sum");
-        let release = release(&no_sha);
-        let Check::Available(found) = evaluate(&release, "0.0.5", Platform::Windows, true, false)
-        else {
-            panic!("обновление есть");
-        };
-        assert!(found.package.is_none());
+        // Релиз без подписи (старый CI или файлы подложили руками) сами не ставим.
+        let no_sig = SAMPLE.replace("Plastinka.exe.sig", "Plastinka.exe.asc");
+        for json in [no_sha, no_sig] {
+            let release = release(&json);
+            let Check::Available(found) =
+                evaluate(&release, "0.0.5", Platform::Windows, true, false)
+            else {
+                panic!("обновление есть");
+            };
+            assert!(found.package.is_none());
+        }
 
         let empty = release_json_without_assets();
         let Check::Available(found) = evaluate(
@@ -1079,7 +1177,92 @@ mod tests {
     }
 
     #[test]
+    fn signed_message_matches_release_workflow() {
+        // Тот же формат печатает printf в шаге «Sign files» release.yml.
+        assert_eq!(
+            signed_message("v1.0.2", "Plastinka.exe", "ab"),
+            "plastinka-update\nv1.0.2\nPlastinka.exe\nab\n"
+        );
+    }
+
+    #[test]
+    fn openssl_signature_is_accepted() {
+        // Пробный ключ (только для этого теста) и подпись от
+        // `openssl pkeyutl -sign -rawin`, как в release.yml; хеш — от «abc».
+        let key = decode_hex("b7c4995ea4405c7ed0368b0fd7dca0dcf37cd2eb139f5190a363804225355d36")
+            .expect("ключ в hex");
+        let signature = decode_hex(concat!(
+            "0e4d9ef09278c56b8f0e3440a28f76b27defd06bbd09ae5e2ede6c89a6791fcf",
+            "83a6fdf5554aa0dfbeae9be820c891156996be24f634196f9a759341ef6d1607"
+        ))
+        .expect("подпись в hex");
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let message = signed_message("v1.2.3", "Plastinka.exe", hash);
+        assert!(verify_signature(&key, message.as_bytes(), &signature));
+        // Тот же файл под другим тегом или именем подпись не проходит.
+        let other_tag = signed_message("v9.9.9", "Plastinka.exe", hash);
+        assert!(!verify_signature(&key, other_tag.as_bytes(), &signature));
+        let other_name = signed_message("v1.2.3", "plastinka-linux-x86_64.tar.gz", hash);
+        assert!(!verify_signature(&key, other_name.as_bytes(), &signature));
+    }
+
+    #[test]
+    fn signature_binds_tag_name_and_hash() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        let pair = Ed25519KeyPair::generate().expect("ключ создаётся");
+        let key = pair.public_key().as_ref().to_vec();
+        let hash = "a".repeat(64);
+        let message = signed_message("v1.2.3", "Plastinka.exe", &hash);
+        let signature = pair.sign(message.as_bytes());
+        let signature = signature.as_ref();
+        assert!(verify_signature(&key, message.as_bytes(), signature));
+        let other_hash = signed_message("v1.2.3", "Plastinka.exe", &"b".repeat(64));
+        assert!(!verify_signature(&key, other_hash.as_bytes(), signature));
+        // Чужой ключ, обрезанная, удлинённая или пустая подпись.
+        let stranger = Ed25519KeyPair::generate().expect("ключ создаётся");
+        assert!(!verify_signature(
+            stranger.public_key().as_ref(),
+            message.as_bytes(),
+            signature
+        ));
+        let short = signature.get(..SIG_LEN - 1).expect("подпись длиннее");
+        assert!(!verify_signature(&key, message.as_bytes(), short));
+        let mut long = signature.to_vec();
+        long.push(0);
+        assert!(!verify_signature(&key, message.as_bytes(), &long));
+        assert!(!verify_signature(&key, message.as_bytes(), b""));
+        // Испорченный ключ.
+        assert!(!verify_signature(&[0; 5], message.as_bytes(), signature));
+    }
+
+    #[test]
+    fn embedded_key_is_set() {
+        let key = decode_hex(UPDATE_PUBLIC_KEY).expect("ключ в hex");
+        assert_eq!(key.len(), KEY_LEN);
+        assert!(key.iter().any(|byte| *byte != 0), "ключ не задан");
+        // release.yml ищет ключ строкой целиком: 64 hex в нижнем регистре.
+        assert_eq!(UPDATE_PUBLIC_KEY, UPDATE_PUBLIC_KEY.to_ascii_lowercase());
+        assert_eq!(UPDATE_PUBLIC_KEY.len(), 2 * KEY_LEN);
+    }
+
+    #[test]
+    fn hex_is_decoded_strictly() {
+        assert_eq!(decode_hex("00ff7A"), Some(vec![0, 255, 122]));
+        assert_eq!(decode_hex(" 0a\n"), Some(vec![10]));
+        assert_eq!(decode_hex(""), Some(vec![]));
+        assert_eq!(decode_hex("abc"), None);
+        assert_eq!(decode_hex("+f"), None);
+        assert_eq!(decode_hex("zz"), None);
+        assert_eq!(decode_hex("ыы"), None);
+    }
+
+    #[test]
     fn error_texts_are_russian() {
+        assert!(
+            UpdateError::BadSignature
+                .to_string()
+                .starts_with("Подпись обновления")
+        );
         assert!(
             UpdateError::Corrupt
                 .to_string()
