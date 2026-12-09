@@ -1240,8 +1240,8 @@ impl App {
             }
             Message::ToggleAutostart => {
                 let enable = !self.settings.autostart;
-                // С тестовыми хуками в систему ничего не пишем.
-                if storage::test_hooks_active() {
+                // При проверке (хуки или профиль проверок) в систему ничего не пишем.
+                if storage::test_run() {
                     self.settings.autostart = enable;
                 } else {
                     return Task::perform(set_autostart(enable), move |result| {
@@ -3029,9 +3029,10 @@ async fn load_token() -> Result<Option<Arc<StoredToken>>, Failure> {
     .map_err(Failure::from)
 }
 
-/// Включён ли автозапуск в системе. С тестовыми хуками реестр не трогаем.
+/// Включён ли автозапуск в системе. При проверке (хуки или профиль проверок)
+/// реестр не трогаем.
 async fn load_autostart() -> Result<bool, String> {
-    if storage::test_hooks_active() {
+    if storage::test_run() {
         return Ok(false);
     }
     tokio::task::spawn_blocking(autostart::is_enabled)

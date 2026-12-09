@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::StorageError;
 
 /// Имя сервиса в хранилище паролей.
-const DEFAULT_SERVICE: &str = "plastinka";
+pub(crate) const DEFAULT_SERVICE: &str = "plastinka";
 /// Имя записи внутри сервиса.
 const ACCOUNT: &str = "oauth-token";
 

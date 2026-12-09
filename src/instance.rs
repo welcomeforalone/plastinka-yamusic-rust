@@ -46,19 +46,34 @@ pub enum Claim {
     Running,
 }
 
-/// Имя файла блокировки. С тестовыми хуками оно своё, чтобы тестовый запуск
-/// не трогал настоящее окно пользователя.
-fn lock_file_name(test: bool) -> &'static str {
-    if test {
-        "instance-test.lock"
-    } else {
-        "instance.lock"
+/// Окончание имён блокировки, канала и сокета. Пусто — обычный запуск;
+/// профиль проверок ([`storage::test_profile`]) — `-<профиль>`; тестовые хуки
+/// без профиля — `-test`. Так проверочный запуск не будит настоящее окно
+/// пользователя, а две копии с разными профилями не мешают друг другу.
+fn name_suffix(test: bool, profile: Option<&str>) -> String {
+    match profile {
+        Some(profile) => format!("-{profile}"),
+        None if test => "-test".to_owned(),
+        None => String::new(),
     }
+}
+
+/// Окончание имён для этого запуска.
+fn current_suffix() -> String {
+    name_suffix(
+        storage::test_hooks_active(),
+        storage::test_profile().as_deref(),
+    )
+}
+
+/// Имя файла блокировки.
+fn lock_file_name(suffix: &str) -> String {
+    format!("instance{suffix}.lock")
 }
 
 /// Имя именованного канала Windows для пользователя `user`.
 #[cfg(any(windows, test))]
-fn pipe_name(user: &str, test: bool) -> String {
+fn pipe_name(user: &str, suffix: &str) -> String {
     let user: String = user
         .chars()
         .map(|ch| {
@@ -69,20 +84,16 @@ fn pipe_name(user: &str, test: bool) -> String {
             }
         })
         .collect();
-    let suffix = if test { "-test" } else { "" };
     format!(r"\\.\pipe\plastinka-{user}{suffix}")
 }
 
 /// Путь сокета Unix: в каталоге выполнения пользователя, а если его нет — в
 /// каталоге кэша.
 #[cfg(any(unix, test))]
-fn socket_path(runtime_dir: Option<&Path>, cache_dir: &Path, test: bool) -> PathBuf {
-    let name = if test {
-        "plastinka-test.sock"
-    } else {
-        "plastinka.sock"
-    };
-    runtime_dir.unwrap_or(cache_dir).join(name)
+fn socket_path(runtime_dir: Option<&Path>, cache_dir: &Path, suffix: &str) -> PathBuf {
+    runtime_dir
+        .unwrap_or(cache_dir)
+        .join(format!("plastinka{suffix}.sock"))
 }
 
 /// Разбор строки канала: только `show`, остальное игнорируется.
@@ -96,8 +107,7 @@ pub fn claim(wait: bool) -> Claim {
     let Ok(dirs) = AppDirs::discover() else {
         return Claim::First;
     };
-    let test = storage::test_hooks_active();
-    let path = dirs.cache_dir().join(lock_file_name(test));
+    let path = dirs.cache_dir().join(lock_file_name(&current_suffix()));
     let deadline = Instant::now()
         + if wait {
             AFTER_UPDATE_WAIT
@@ -151,10 +161,10 @@ pub fn ask_to_show() -> bool {
     let Ok(dirs) = AppDirs::discover() else {
         return false;
     };
-    let test = storage::test_hooks_active();
+    let suffix = current_suffix();
     let deadline = Instant::now() + CONNECT_WAIT;
     loop {
-        if send_show(&dirs, test).is_ok() {
+        if send_show(&dirs, &suffix).is_ok() {
             return true;
         }
         if Instant::now() >= deadline {
@@ -165,20 +175,20 @@ pub fn ask_to_show() -> bool {
 }
 
 #[cfg(windows)]
-fn send_show(_dirs: &AppDirs, test: bool) -> io::Result<()> {
+fn send_show(_dirs: &AppDirs, suffix: &str) -> io::Result<()> {
     use std::io::Write as _;
     let user = std::env::var("USERNAME").unwrap_or_default();
-    let mut pipe = File::options().write(true).open(pipe_name(&user, test))?;
+    let mut pipe = File::options().write(true).open(pipe_name(&user, suffix))?;
     pipe.write_all(format!("{SHOW}\n").as_bytes())
 }
 
 #[cfg(unix)]
-fn send_show(dirs: &AppDirs, test: bool) -> io::Result<()> {
+fn send_show(dirs: &AppDirs, suffix: &str) -> io::Result<()> {
     use std::io::Write as _;
     let mut stream = std::os::unix::net::UnixStream::connect(socket_path(
         runtime_dir().as_deref(),
         dirs.cache_dir(),
-        test,
+        suffix,
     ))?;
     stream.write_all(format!("{SHOW}\n").as_bytes())
 }
@@ -200,8 +210,7 @@ pub fn requests() -> impl Stream<Item = ()> {
             let Ok(dirs) = AppDirs::discover() else {
                 return;
             };
-            let test = storage::test_hooks_active();
-            let mut listener = match Listener::open(&dirs, test) {
+            let mut listener = match Listener::open(&dirs, &current_suffix()) {
                 Ok(listener) => listener,
                 Err(_) => return,
             };
@@ -246,10 +255,10 @@ struct Listener {
 
 #[cfg(windows)]
 impl Listener {
-    fn open(_dirs: &AppDirs, test: bool) -> io::Result<Self> {
+    fn open(_dirs: &AppDirs, suffix: &str) -> io::Result<Self> {
         use tokio::net::windows::named_pipe::ServerOptions;
         let user = std::env::var("USERNAME").unwrap_or_default();
-        let name = pipe_name(&user, test);
+        let name = pipe_name(&user, suffix);
         let server = ServerOptions::new()
             .first_pipe_instance(true)
             .create(&name)?;
@@ -275,8 +284,8 @@ struct Listener {
 
 #[cfg(unix)]
 impl Listener {
-    fn open(dirs: &AppDirs, test: bool) -> io::Result<Self> {
-        let path = socket_path(runtime_dir().as_deref(), dirs.cache_dir(), test);
+    fn open(dirs: &AppDirs, suffix: &str) -> io::Result<Self> {
+        let path = socket_path(runtime_dir().as_deref(), dirs.cache_dir(), suffix);
         // Блокировку держим мы, значит старый файл сокета ничей.
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -320,24 +329,40 @@ mod tests {
     }
 
     #[test]
+    fn suffix_separates_test_runs_and_profiles() {
+        assert_eq!(name_suffix(false, None), "");
+        assert_eq!(name_suffix(true, None), "-test");
+        // Профиль важнее хуков: две копии с разными профилями не мешают друг другу.
+        assert_eq!(name_suffix(true, Some("a")), "-a");
+        assert_eq!(name_suffix(false, Some("b")), "-b");
+    }
+
+    #[test]
     fn test_names_differ_from_real_ones() {
-        assert_ne!(lock_file_name(true), lock_file_name(false));
-        assert_ne!(pipe_name("anna", true), pipe_name("anna", false));
-        let cache = Path::new("/cache");
-        assert_ne!(
-            socket_path(None, cache, true),
-            socket_path(None, cache, false)
-        );
+        for suffix in ["-test", "-a"] {
+            assert_ne!(lock_file_name(suffix), lock_file_name(""));
+            assert_ne!(pipe_name("anna", suffix), pipe_name("anna", ""));
+            let cache = Path::new("/cache");
+            assert_ne!(
+                socket_path(None, cache, suffix),
+                socket_path(None, cache, "")
+            );
+        }
+        assert_eq!(lock_file_name(""), "instance.lock");
+        assert_eq!(lock_file_name("-test"), "instance-test.lock");
     }
 
     #[test]
     fn pipe_name_keeps_user_and_drops_odd_characters() {
-        assert_eq!(pipe_name("anna", false), r"\\.\pipe\plastinka-anna");
+        assert_eq!(pipe_name("anna", ""), r"\\.\pipe\plastinka-anna");
         assert_eq!(
-            pipe_name("Анна Иванова", false),
+            pipe_name("Анна Иванова", ""),
             r"\\.\pipe\plastinka-Анна_Иванова"
         );
-        assert_eq!(pipe_name(r"a\b/c", true), r"\\.\pipe\plastinka-a_b_c-test");
+        assert_eq!(
+            pipe_name(r"a\b/c", "-test"),
+            r"\\.\pipe\plastinka-a_b_c-test"
+        );
     }
 
     #[test]
@@ -345,12 +370,13 @@ mod tests {
         let cache = Path::new("/cache");
         let runtime = Path::new("/run/user/1000");
         assert_eq!(
-            socket_path(Some(runtime), cache, false),
+            socket_path(Some(runtime), cache, ""),
             runtime.join("plastinka.sock")
         );
+        assert_eq!(socket_path(None, cache, ""), cache.join("plastinka.sock"));
         assert_eq!(
-            socket_path(None, cache, false),
-            cache.join("plastinka.sock")
+            socket_path(Some(runtime), cache, "-test"),
+            runtime.join("plastinka-test.sock")
         );
     }
 
