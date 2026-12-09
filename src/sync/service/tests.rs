@@ -682,3 +682,29 @@ async fn interop_responder() {
     );
     println!("INTEROP: разрыв: {text} (lost: false) — ВСЁ ПРОШЛО");
 }
+
+#[test]
+fn pending_inbound_is_limited_per_address_and_in_total() {
+    let pending = Arc::new(Mutex::new(Pending::default()));
+    let one = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+    // С одного адреса — не больше двух сразу.
+    let first = admit(&pending, one).unwrap();
+    let second = admit(&pending, one).unwrap();
+    assert!(admit(&pending, one).is_none());
+    // Место освободилось — снова можно.
+    drop(first);
+    let third = admit(&pending, one).unwrap();
+    // Всего — не больше восьми, с какого бы адреса ни шли.
+    let mut slots = vec![second, third];
+    for host in 0..PENDING_MAX as u8 {
+        if let Some(slot) = admit(&pending, IpAddr::V4(Ipv4Addr::new(10, 0, 0, host))) {
+            slots.push(slot);
+        }
+    }
+    assert_eq!(slots.len(), PENDING_MAX);
+    assert!(admit(&pending, IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1))).is_none());
+    drop(slots);
+    let state = lock(&pending);
+    assert_eq!(state.total, 0);
+    assert!(state.by_addr.is_empty());
+}

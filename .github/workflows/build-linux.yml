@@ -48,7 +48,7 @@ jobs:
             ca-certificates curl git build-essential pkg-config cmake \
             libasound2-dev
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
 
@@ -57,7 +57,7 @@ jobs:
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build
         run: cargo build --release --locked
@@ -87,7 +87,7 @@ jobs:
           tar -C out -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: plastinka-linux-x86_64
           path: |
@@ -102,7 +102,7 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: plastinka-linux-x86_64
       - name: Run on Arch
@@ -145,11 +145,11 @@ jobs:
           set -euxo pipefail
           pacman -Syu --noconfirm --needed base-devel git namcap
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: plastinka-linux-x86_64
           path: artifact
@@ -245,7 +245,7 @@ jobs:
           sha256sum plastinka-linux-x86_64.pkg.tar.zst > plastinka-linux-x86_64.pkg.tar.zst.sha256
           cat plastinka-linux-x86_64.pkg.tar.zst.sha256
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: plastinka-linux-x86_64-pacman
           path: |
@@ -270,11 +270,11 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates git
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: plastinka-linux-x86_64
           path: artifact
@@ -345,7 +345,7 @@ jobs:
           dpkg-deb --contents out/plastinka-linux-x86_64.deb
           (cd out && sha256sum plastinka-linux-x86_64.deb > plastinka-linux-x86_64.deb.sha256 && cat plastinka-linux-x86_64.deb.sha256)
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: plastinka-linux-x86_64-deb
           path: |
@@ -369,7 +369,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: plastinka-linux-x86_64-deb
           path: artifact
@@ -408,11 +408,11 @@ jobs:
           set -euxo pipefail
           dnf install -y rpm-build tar gzip git
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: plastinka-linux-x86_64
           path: artifact
@@ -443,7 +443,7 @@ jobs:
           rpm -qp --requires out/plastinka-linux-x86_64.rpm
           (cd out && sha256sum plastinka-linux-x86_64.rpm > plastinka-linux-x86_64.rpm.sha256 && cat plastinka-linux-x86_64.rpm.sha256)
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: plastinka-linux-x86_64-rpm
           path: |
@@ -457,7 +457,7 @@ jobs:
     container: fedora:latest
     timeout-minutes: 15
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: plastinka-linux-x86_64-rpm
           path: artifact

@@ -795,7 +795,58 @@ async fn run_outbound(shared: Arc<Shared>, target: Target) {
     }
 }
 
-async fn run_inbound(shared: Arc<Shared>, stream: TcpStream) {
+// ------------------------------------------------------------ приём
+
+/// Сколько входящих соединений одновременно может ждать открытых кадров
+/// рукопожатия: всего и с одного адреса. Лишние закрываются сразу, иначе
+/// любой в сети мог бы открыть тысячи соединений, и каждое держало бы
+/// задачу, сокет и эфемерный ключ до таймаута кадра.
+const PENDING_MAX: usize = 8;
+const PENDING_PER_ADDR: usize = 2;
+
+/// Входящие соединения, которые ещё не прошли открытые кадры.
+#[derive(Default)]
+struct Pending {
+    total: usize,
+    by_addr: HashMap<IpAddr, usize>,
+}
+
+/// Место в [`Pending`]: освобождается, когда соединение прошло открытые
+/// кадры или закрылось.
+struct PendingSlot {
+    pending: Arc<Mutex<Pending>>,
+    addr: IpAddr,
+}
+
+/// Занимает место для соединения с `addr`; мест нет — `None`.
+fn admit(pending: &Arc<Mutex<Pending>>, addr: IpAddr) -> Option<PendingSlot> {
+    let mut state = lock(pending);
+    let from_addr = state.by_addr.get(&addr).copied().unwrap_or(0);
+    if state.total >= PENDING_MAX || from_addr >= PENDING_PER_ADDR {
+        return None;
+    }
+    state.total += 1;
+    state.by_addr.insert(addr, from_addr + 1);
+    Some(PendingSlot {
+        pending: pending.clone(),
+        addr,
+    })
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        let mut state = lock(&self.pending);
+        state.total = state.total.saturating_sub(1);
+        if let Some(count) = state.by_addr.get_mut(&self.addr) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.by_addr.remove(&self.addr);
+            }
+        }
+    }
+}
+
+async fn run_inbound(shared: Arc<Shared>, stream: TcpStream, slot: PendingSlot) {
     let _ = stream.set_nodelay(true);
     let host = InboundHost {
         shared: shared.clone(),
@@ -805,7 +856,9 @@ async fn run_inbound(shared: Arc<Shared>, stream: TcpStream) {
         return;
     };
     // Ошибки открытых кадров (сканеры портов, чужие программы) молчим.
-    let Ok(mut hs) = accept_with(stream, &shared.me, &host, eph, shared.cfg.timeouts).await else {
+    let accepted = accept_with(stream, &shared.me, &host, eph, shared.cfg.timeouts).await;
+    drop(slot);
+    let Ok(mut hs) = accepted else {
         return;
     };
     let (Some(claim), Some(parts)) = (hs.take_claim(), lock(&host.parts).take()) else {
@@ -822,10 +875,14 @@ async fn run_inbound(shared: Arc<Shared>, stream: TcpStream) {
 }
 
 async fn listen(shared: Arc<Shared>, listener: TcpListener) {
+    let pending = Arc::new(Mutex::new(Pending::default()));
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
-                tokio::spawn(run_inbound(shared.clone(), stream));
+            Ok((stream, peer)) => {
+                // Мест нет — соединение закрывается сразу (`stream` уходит).
+                if let Some(slot) = admit(&pending, peer.ip()) {
+                    tokio::spawn(run_inbound(shared.clone(), stream, slot));
+                }
             }
             Err(_) => sleep(Duration::from_millis(200)).await,
         }
