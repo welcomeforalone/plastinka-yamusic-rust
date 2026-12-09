@@ -30,6 +30,8 @@ pub struct Queue<T> {
     failed: usize,
     /// Первая ошибка пачки: попадает в итог.
     first_error: Option<String>,
+    /// Пачку отменил пользователь: итог начинается с «Скачивание отменено».
+    cancelled: bool,
 }
 
 impl<T> Default for Queue<T> {
@@ -43,6 +45,7 @@ impl<T> Default for Queue<T> {
             skipped: 0,
             failed: 0,
             first_error: None,
+            cancelled: false,
         }
     }
 }
@@ -108,7 +111,14 @@ impl<T> Queue<T> {
     /// Итог пачки: «Скачано N, пропущено K» (и ошибки, если были).
     pub fn summary(&self) -> String {
         let skipped = self.existed + self.skipped;
-        let mut text = format!("Скачано {}, пропущено {skipped}", self.saved);
+        let mut text = if self.cancelled {
+            format!(
+                "Скачивание отменено. Скачано {}, пропущено {skipped}",
+                self.saved
+            )
+        } else {
+            format!("Скачано {}, пропущено {skipped}", self.saved)
+        };
         if self.failed > 0 {
             text.push_str(&format!(
                 ", не удалось {} {}",
@@ -127,6 +137,17 @@ impl<T> Queue<T> {
         if self.is_idle() {
             *self = Self::default();
         }
+    }
+
+    /// Пользователь отменил пачку: ждущие выброшены, идущие прерваны (их
+    /// результата не будет). Ни те ни другие не попадают в итог: `total`
+    /// уменьшается на оба вида. Уже законченные остаются в счётчиках.
+    pub fn cancel(&mut self) {
+        let dropped = self.waiting.len() + self.running;
+        self.waiting.clear();
+        self.running = 0;
+        self.total = self.total.saturating_sub(dropped);
+        self.cancelled = true;
     }
 
     /// Очередь отменена (например, токен перестал действовать): ожидающие
@@ -219,6 +240,43 @@ mod tests {
         queue.finish(Done::Saved, None);
         queue.reset_if_idle();
         assert_eq!(queue.counts(), (0, 0));
+    }
+
+    #[test]
+    fn cancel_drops_waiting_and_running_and_marks_summary() {
+        let mut queue = Queue::default();
+        for number in 0..6 {
+            queue.push(number);
+        }
+        queue.start_ready();
+        queue.finish(Done::Saved, None);
+        queue.finish(Done::Existed, None);
+        queue.start_ready();
+        queue.cancel();
+        assert!(queue.is_idle());
+        // Идут двое и ждут двое: из шести остались два законченных.
+        assert_eq!(queue.counts(), (2, 2));
+        assert_eq!(
+            queue.summary(),
+            "Скачивание отменено. Скачано 1, пропущено 1"
+        );
+        queue.reset_if_idle();
+        assert_eq!(queue.counts(), (0, 0));
+        assert_eq!(queue.summary(), "Скачано 0, пропущено 0");
+    }
+
+    #[test]
+    fn cancelled_summary_keeps_failures() {
+        let mut queue = Queue::default();
+        queue.push(1);
+        queue.push(2);
+        queue.start_ready();
+        queue.finish(Done::Failed, Some("нет сети".to_owned()));
+        queue.cancel();
+        assert_eq!(
+            queue.summary(),
+            "Скачивание отменено. Скачано 0, пропущено 0, не удалось 1 трек: нет сети"
+        );
     }
 
     #[test]

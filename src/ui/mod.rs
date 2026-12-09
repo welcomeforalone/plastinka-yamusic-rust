@@ -27,6 +27,7 @@ mod palette;
 mod pause;
 mod pointer;
 mod queue;
+mod queue_store;
 mod scroll;
 mod settings;
 mod theme;
@@ -1345,10 +1346,16 @@ impl App {
                 Ok(()) => {
                     // Кэш чужих прослушиваний принадлежит аккаунту: удаляем.
                     let forget = Task::perform(library::forget_history_cache(), |()| Message::Noop);
+                    // Последняя очередь тоже принадлежит аккаунту.
+                    let queue = Task::perform(
+                        queue_store::remove_in_background(queue_store::system_path()),
+                        |()| Message::Noop,
+                    );
                     return Task::batch([
                         self.start_login(None),
                         self.revoke_in_background(token),
                         forget,
+                        queue,
                     ]);
                 }
                 Err(failure) => self.show_toast(format!("Выйти не удалось: {}", failure.text)),
@@ -1962,6 +1969,8 @@ impl App {
         // [`SYNC_ON_CLOSE`]: без сети окно всё равно закроется.
         let sync_exit = if let Screen::Main(library) = &mut self.screen {
             library.listen_shutdown();
+            // Последняя очередь: тоже сразу, при следующем запуске встанет на паузу.
+            library.queue_shutdown();
             // Статистика и история выгружаются вместе, под одним сроком.
             match (library.sync_exit(), library.history_sync_exit()) {
                 (None, None) => None,
@@ -2489,7 +2498,11 @@ impl App {
             Some(permit) => self.open_main(token, status, permit),
             None => {
                 self.screen = Screen::Paywall(gate::Paywall::new(token, status));
-                Task::none()
+                // Нет Плюса — сохранённой очереди тоже нет.
+                Task::perform(
+                    queue_store::remove_in_background(queue_store::system_path()),
+                    |()| Message::Noop,
+                )
             }
         }
     }

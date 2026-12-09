@@ -11,7 +11,9 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use iced::task::Handle;
 use iced::widget::{Space, row};
 use iced::{Alignment, Element, Task};
 
@@ -45,6 +47,29 @@ pub(super) struct Downloads {
     picking: bool,
     /// Клиент для звука (без общего таймаута), создаётся при первом скачивании.
     audio_http: Option<reqwest::Client>,
+    /// Флаг отмены текущей пачки: его видят блокирующие записи файлов.
+    cancel: Arc<AtomicBool>,
+    /// Номер пачки: поздний `Done` отменённой пачки не портит счётчики новой.
+    generation: u64,
+    /// Ручки идущих заданий. `abort_on_drop`: когда библиотека уничтожается
+    /// (выход из аккаунта), скачивание прерывается само.
+    handles: Vec<Handle>,
+}
+
+impl Downloads {
+    /// Останавливает пачку: флаг отмены, прерывание заданий, чистый лист
+    /// (кроме счётчиков очереди) и новое поколение с новым флагом.
+    fn stop_batch(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        for handle in self.handles.drain(..) {
+            handle.abort();
+        }
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.generation = self.generation.wrapping_add(1);
+        self.pending.clear();
+        self.pending_skipped = 0;
+        self.known.clear();
+    }
 }
 
 /// Чем кончилось задание: то, что нужно окну (ошибка без токена и ссылок).
@@ -69,8 +94,10 @@ pub enum Msg {
     Picked(Option<PathBuf>),
     /// «Открыть папку».
     Open,
-    /// Закончилось задание трека `id`.
-    Done(String, Report),
+    /// «Отменить» в «Настройки → Скачивание».
+    Cancel,
+    /// Закончилось задание трека `id` пачки с номером `generation`.
+    Done(String, u64, Report),
 }
 
 /// Кнопка «Скачать всё». Нет подписки или треков для скачивания — кнопки нет
@@ -204,6 +231,9 @@ impl Library {
 
     /// Ждавшие задания идут в очередь.
     fn download_begin(&mut self) -> (Task<Message>, Option<Effect>) {
+        if self.drop_if_plus_lost() {
+            return (Task::none(), None);
+        }
         let jobs = std::mem::take(&mut self.dl.pending);
         for _ in 0..std::mem::take(&mut self.dl.pending_skipped) {
             self.dl.queue.skip();
@@ -218,8 +248,45 @@ impl Library {
         (task, Some(Effect::Toast(text)))
     }
 
+    /// Плюс или сеть пропали посреди пачки: тихая отмена, без итога.
+    /// `true` — очередь сброшена.
+    fn drop_if_plus_lost(&mut self) -> bool {
+        if self.can_download() {
+            return false;
+        }
+        let busy = !self.dl.queue.is_idle() || !self.dl.pending.is_empty();
+        if busy {
+            self.dl.stop_batch();
+            self.dl.queue = Queue::default();
+        }
+        busy
+    }
+
+    /// «Отменить»: ждущие выброшены, идущие прерваны, итог одним сообщением.
+    /// Если ничего не идёт и не ждёт — ничего не делает.
+    fn download_cancel(&mut self) -> (Task<Message>, Option<Effect>) {
+        let started = !self.dl.queue.is_idle();
+        if !started && self.dl.pending.is_empty() {
+            return (Task::none(), None);
+        }
+        self.dl.stop_batch();
+        let text = if started {
+            self.dl.queue.cancel();
+            let text = sentence(&self.dl.queue.summary());
+            self.dl.queue.reset_if_idle();
+            text
+        } else {
+            // Пачка ещё не начиналась: ждала выбора или проверки папки.
+            "Скачивание отменено.".to_owned()
+        };
+        (Task::none(), Some(Effect::Toast(text)))
+    }
+
     /// Запускает задания, пока идёт меньше двух.
     fn download_pump(&mut self) -> Task<Message> {
+        if self.drop_if_plus_lost() {
+            return Task::none();
+        }
         let ready = self.dl.queue.start_ready();
         if ready.is_empty() {
             return Task::none();
@@ -243,17 +310,24 @@ impl Library {
             token: self.token.access_token.clone(),
             quality: self.quality,
             dir,
+            cancel: self.dl.cancel.clone(),
         });
-        Task::batch(ready.into_iter().map(|job| {
+        let generation = self.dl.generation;
+        let mut tasks = Vec::new();
+        for job in ready {
             let ctx = ctx.clone();
-            Task::perform(
+            let (task, handle) = Task::perform(
                 async move {
                     let outcome = download::run(&ctx, &job).await;
                     (job.id, report(outcome))
                 },
-                |(id, report)| Message::Download(Msg::Done(id, report)),
+                move |(id, report)| Message::Download(Msg::Done(id, generation, report)),
             )
-        }))
+            .abortable();
+            self.dl.handles.push(handle.abort_on_drop());
+            tasks.push(task);
+        }
+        Task::batch(tasks)
     }
 
     pub(super) fn download_update(&mut self, msg: Msg) -> (Task<Message>, Option<Effect>) {
@@ -307,15 +381,24 @@ impl Library {
                 });
                 (Task::none(), effect)
             }
-            Msg::Done(_id, report) => {
+            Msg::Cancel => self.download_cancel(),
+            Msg::Done(_id, generation, report) => {
+                if generation != self.dl.generation {
+                    // Хвост отменённой пачки: счётчики уже другие.
+                    return (Task::none(), None);
+                }
                 self.dl.queue.finish(report.done, report.error);
                 let mut effect = None;
                 if report.unauthorized {
                     self.dl.queue.clear_waiting();
                     effect = Some(Effect::Relogin);
                 }
+                if self.drop_if_plus_lost() {
+                    return (Task::none(), None);
+                }
                 let task = self.download_pump();
                 if self.dl.queue.is_idle() {
+                    self.dl.handles.clear();
                     if effect.is_none() {
                         effect = Some(Effect::Toast(sentence(&self.dl.queue.summary())));
                     }
@@ -363,6 +446,18 @@ impl Library {
         } else {
             self.dl.queue.progress_text()
         };
+        // «Отменить» — пока пачка идёт или ждёт выбора и проверки папки.
+        let cancel_control: Element<'_, App> =
+            if !self.dl.queue.is_idle() || !self.dl.pending.is_empty() {
+                widgets::action(
+                    Kind::Secondary,
+                    None,
+                    "Отменить",
+                    Some(Lib(Message::Download(Msg::Cancel))),
+                )
+            } else {
+                Space::new().into()
+            };
         vec![
             Entry::new(
                 "Папка для скачивания",
@@ -374,7 +469,7 @@ impl Library {
                 "Скачивание треков",
                 status.clone(),
                 "скачать загрузка трек альбом плейлист теги обложка flac mp3",
-                setting_row("Скачивание треков", status, Space::new().into()),
+                setting_row("Скачивание треков", status, cancel_control),
             ),
         ]
     }
@@ -409,6 +504,12 @@ fn report(outcome: Outcome) -> Report {
             error: None,
             unauthorized: true,
         },
+        // Отмену пачки окно уже учло; сюда доходит только при гонке.
+        Outcome::Failed(DownloadError::Cancelled) => Report {
+            done: Done::Skipped,
+            error: None,
+            unauthorized: false,
+        },
         // Трек без звука пропускаем, а не считаем ошибкой.
         Outcome::Failed(DownloadError::Unavailable) => Report {
             done: Done::Skipped,
@@ -420,5 +521,120 @@ fn report(outcome: Outcome) -> Report {
             error: Some(err.to_string()),
             unauthorized: false,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::library::tests::test_library;
+
+    fn job(id: &str) -> Job {
+        Job {
+            id: id.to_owned(),
+            source: Source::Track(id.to_owned()),
+            label: id.to_owned(),
+            stem: id.to_owned(),
+            tags: tags::Tags::default(),
+            cover: None,
+        }
+    }
+
+    fn ok_report() -> Report {
+        Report {
+            done: Done::Saved,
+            error: None,
+            unauthorized: false,
+        }
+    }
+
+    /// Библиотека с Плюсом, сетью и папкой, где идёт пачка из `count` треков.
+    fn busy_library(count: usize) -> Library {
+        let mut library = test_library();
+        library.http = Some(reqwest::Client::new());
+        library.dl.dir = Some(std::env::temp_dir());
+        library.dl.pending = (0..count).map(|number| job(&number.to_string())).collect();
+        let _ = library.download_begin();
+        library
+    }
+
+    fn toast(effect: Option<Effect>) -> Option<String> {
+        match effect {
+            Some(Effect::Toast(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn cancel_clears_queue_and_pending_and_reports() {
+        let mut library = busy_library(5);
+        assert!(!library.dl.queue.is_idle());
+        assert_eq!(library.dl.handles.len(), 2);
+        let old_flag = library.dl.cancel.clone();
+        library.dl.pending.push(job("ждёт папку"));
+        let (_, effect) = library.download_update(Msg::Cancel);
+        assert_eq!(
+            toast(effect).as_deref(),
+            Some("Скачивание отменено. Скачано 0, пропущено 0.")
+        );
+        assert!(old_flag.load(Ordering::SeqCst));
+        assert!(!library.dl.cancel.load(Ordering::SeqCst));
+        assert!(library.dl.queue.is_idle());
+        assert!(library.dl.pending.is_empty());
+        assert!(library.dl.known.is_empty());
+        assert!(library.dl.handles.is_empty());
+    }
+
+    #[test]
+    fn cancel_does_nothing_when_idle() {
+        let mut library = test_library();
+        let generation = library.dl.generation;
+        let (_, effect) = library.download_update(Msg::Cancel);
+        assert!(effect.is_none());
+        assert_eq!(library.dl.generation, generation);
+    }
+
+    #[test]
+    fn late_done_of_old_batch_is_ignored_and_new_batch_counts_from_zero() {
+        let mut library = busy_library(3);
+        let old = library.dl.generation;
+        let _ = library.download_update(Msg::Cancel);
+        assert_ne!(library.dl.generation, old);
+        // Новая пачка из двух треков.
+        library.dl.pending = vec![job("a"), job("b")];
+        let _ = library.download_begin();
+        assert_eq!(library.dl.queue.counts(), (0, 2));
+        // Хвост старой пачки ничего не меняет.
+        let (_, effect) = library.download_update(Msg::Done("0".to_owned(), old, ok_report()));
+        assert!(effect.is_none());
+        assert_eq!(library.dl.queue.counts(), (0, 2));
+        // Задания новой пачки считаются как обычно.
+        let generation = library.dl.generation;
+        let _ = library.download_update(Msg::Done("a".to_owned(), generation, ok_report()));
+        assert_eq!(library.dl.queue.counts(), (1, 2));
+    }
+
+    #[test]
+    fn cancel_while_waiting_for_folder_only_drops_pending() {
+        let mut library = test_library();
+        library.dl.pending = vec![job("a")];
+        library.dl.pending_skipped = 1;
+        let (_, effect) = library.download_update(Msg::Cancel);
+        assert_eq!(toast(effect).as_deref(), Some("Скачивание отменено."));
+        assert!(library.dl.pending.is_empty());
+        assert_eq!(library.dl.pending_skipped, 0);
+    }
+
+    #[test]
+    fn lost_plus_cancels_silently() {
+        let mut library = busy_library(4);
+        library.http = None;
+        let generation = library.dl.generation;
+        let (_, effect) =
+            library.download_update(Msg::Done("0".to_owned(), generation, ok_report()));
+        assert!(effect.is_none());
+        assert!(library.dl.queue.is_idle());
+        assert!(library.dl.handles.is_empty());
+        assert!(!library.dl.cancel.load(Ordering::SeqCst));
     }
 }

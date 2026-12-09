@@ -20,6 +20,7 @@ use super::super::covers::Covers;
 use super::super::icons::{Icon, icon, spinner};
 use super::super::marquee::marquee;
 use super::super::queue::{ListKey, Queue};
+use super::super::queue_store;
 use super::super::scroll;
 use super::super::theme::{self, Style};
 use super::super::visualizer;
@@ -466,6 +467,7 @@ fn source_text(key: &ListKey, title: Option<&str>) -> String {
         }
         ListKey::Wave => "Моя волна".to_owned(),
         ListKey::History => "История".to_owned(),
+        ListKey::Restored => "Очередь".to_owned(),
         ListKey::Remote => "Слушаю вместе".to_owned(),
     }
 }
@@ -480,7 +482,8 @@ impl Library {
 
     /// Что сейчас показывает экран волны.
     fn wave_screen(&self) -> Screen {
-        let has_track = self.player.loaded && self.current_shown().is_some();
+        let has_track =
+            (self.player.loaded || self.player.restored) && self.current_shown().is_some();
         screen_for(
             self.in_wave(),
             matches!(self.wave.phase, Phase::Idle),
@@ -670,7 +673,8 @@ impl Library {
     // ---------------------------------------------------------- очередь
 
     fn wave_top_up(&mut self) {
-        if !self.in_wave() || self.wave.fetching || self.wave.blocked {
+        // Волна прошлого запуска на паузе ничего не просит, пока не зазвучит.
+        if !self.in_wave() || self.wave.fetching || self.wave.blocked || self.player.restored {
             return;
         }
         let Some(queue) = &self.queue else {
@@ -709,6 +713,92 @@ impl Library {
             tracks.push(track);
             self.wave.items.push(meta);
         }
+    }
+
+    /// Данные треков волны для тестов: `count` одинаковых.
+    #[cfg(test)]
+    pub(super) fn test_wave_items(&mut self, count: usize) {
+        let meta = Meta {
+            session: "s".to_owned(),
+            batch_id: "b".to_owned(),
+            from: None,
+            liked: false,
+            hue: None,
+            colors: None,
+        };
+        self.wave.items = vec![meta; count];
+    }
+
+    /// Для тестов: сессия, число данных треков, идёт ли догрузка, есть ли
+    /// неотправленные события.
+    #[cfg(test)]
+    pub(super) fn test_wave_probe(&mut self) -> (Option<String>, usize, bool, bool) {
+        (
+            self.wave.session.clone(),
+            self.wave.items.len(),
+            self.wave.fetching,
+            self.wave.feedback.next().is_some(),
+        )
+    }
+
+    /// Данные волны для снимка очереди: по одному на трек окна `range`.
+    pub(super) fn wave_snapshot(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<queue_store::WaveState> {
+        let items = self
+            .wave
+            .items
+            .get(range)?
+            .iter()
+            .map(|meta| queue_store::WaveItem {
+                session: meta.session.clone(),
+                batch_id: meta.batch_id.clone(),
+                from: meta.from.clone(),
+                liked: meta.liked,
+                hue: meta.hue,
+                colors: meta.colors.clone(),
+            })
+            .collect();
+        Some(queue_store::WaveState {
+            items,
+            repeat_one: self.wave.repeat_one,
+        })
+    }
+
+    /// Волна из снимка прошлого запуска: очередь уже стоит (`tracks` — её
+    /// треки), здесь данные треков и сессия. Сессия продолжается; если
+    /// сервер её не знает, при догрузке начнётся новая с теми же настройками
+    /// (`Expired` в [`Msg::Fetched`]). Звука и событий здесь нет.
+    pub(super) fn wave_restore(&mut self, state: queue_store::WaveState, tracks: &[Track]) {
+        self.wave.items = state
+            .items
+            .into_iter()
+            .map(|item| Meta {
+                session: item.session,
+                batch_id: item.batch_id,
+                from: item.from,
+                liked: item.liked,
+                hue: item.hue,
+                colors: item.colors,
+            })
+            .collect();
+        self.wave.seen = Seen::default();
+        // Метку «нравится» из снимка в сердца не переносим: она могла
+        // устареть, а «Мне нравится» придёт с сервера.
+        for track in tracks {
+            self.wave.seen.insert(&track.id);
+        }
+        self.wave.session = self.wave.items.last().map(|meta| meta.session.clone());
+        self.wave.phase = Phase::Idle;
+        self.wave.fetching = false;
+        self.wave.renewed = false;
+        self.wave.empty_streak = 0;
+        self.wave.blocked = false;
+        self.wave.waiting = false;
+        self.wave.resume_at = 0;
+        self.wave.repeat_one = state.repeat_one;
+        self.wave.tracker = Tracker::default();
     }
 
     /// Порция пришла (из догрузки или из новой сессии).

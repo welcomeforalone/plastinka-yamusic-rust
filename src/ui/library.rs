@@ -19,6 +19,7 @@ mod mini;
 mod pages;
 mod plugins;
 mod queue_panel;
+mod restore;
 mod together;
 mod wave;
 
@@ -44,6 +45,7 @@ use super::icons::{Icon, icon, spinner};
 use super::marquee::{marquee, marquee_element};
 use super::palette;
 use super::queue::{self, ListKey, Queue, Rng};
+use super::queue_store;
 use super::scroll;
 use super::settings;
 use super::theme::{self, Style};
@@ -401,6 +403,8 @@ pub enum Message {
     PlayHistoryItem(usize, usize, usize),
     /// Прослушивания прошлых запусков прочитаны с диска.
     LocalPlaysLoaded(Vec<history::LocalPlay>),
+    /// Последняя очередь прочитана с диска (`None` — снимка нет).
+    QueueLoaded(Option<Box<queue_store::Snapshot>>),
     /// YandexMusicTime: файл прочитан, тик, запись закончилась.
     Listen(listen::Msg),
     /// Синхронизация статистики между устройствами (Yandex DataSync).
@@ -481,6 +485,9 @@ struct Player {
     skipped: usize,
     /// В этом запуске звук уже шёл: ошибка — обрыв, а не «не включился».
     sounded: bool,
+    /// Очередь прошлого запуска стоит на паузе: звук не запрашивался, трек
+    /// ещё не открыт в плеере. Play запускает его с `position`.
+    restored: bool,
 }
 
 impl Player {
@@ -595,6 +602,10 @@ pub struct Library {
     /// прочитан ли он: до этого не пишем, иначе затрём прошлые запуски.
     plays_file: Option<std::path::PathBuf>,
     plays_restored: bool,
+    /// Файл последней очереди (`None` — тестовые хуки или нет каталога кэша)
+    /// и что в него записано последним.
+    queue_file: Option<std::path::PathBuf>,
+    queue_saved: Option<restore::Saved>,
     /// Вкладка «История» на экране: сервер плюс сеанс, без дублей.
     history_shown: Arc<Vec<api::HistoryDay>>,
     /// Откуда построена очередь (контекст для вкладки «История»).
@@ -817,6 +828,7 @@ impl Library {
                 seeks: 0,
                 skipped: 0,
                 sounded: false,
+                restored: false,
             },
             motion: PlayerMotion::new(START_VOLUME),
             tap,
@@ -853,6 +865,8 @@ impl Library {
             local_plays: history::LocalPlays::default(),
             plays_file: history_store::system_path(),
             plays_restored: false,
+            queue_file: queue_store::system_path(),
+            queue_saved: None,
             history_shown: Arc::new(Vec::new()),
             play_context: history_screen::liked_context(),
             plays: api::PlayTracker::default(),
@@ -871,6 +885,11 @@ impl Library {
             history_store::load_in_background(library.plays_file.clone()),
             Message::LocalPlaysLoaded,
         );
+        // Последняя очередь — с диска, в фоне: встанет на паузу.
+        let queue = Task::perform(
+            queue_store::load_in_background(library.queue_file.clone()),
+            Message::QueueLoaded,
+        );
         // Занятия для меню «Моей волны» — заранее: иначе первое открытие
         // меню показывает его без раздела «Занятие», и оно вырастает.
         let stations = library.wave_load_stations();
@@ -885,7 +904,7 @@ impl Library {
         (
             library,
             Task::batch([
-                task, plugins, history, restored, stations, avatar, relinks, listen,
+                task, plugins, history, restored, queue, stations, avatar, relinks, listen,
             ]),
         )
     }
@@ -1194,6 +1213,8 @@ impl Library {
         self.together_sync();
         // Время прослушивания: старт и остановка звука.
         self.listen_sync();
+        // Последняя очередь: смена трека, пауза, раз в несколько секунд игры.
+        self.queue_save_sync();
         let queued = Task::batch(std::mem::take(&mut self.tasks));
         // Текст песни: открыли панель или сменился трек — запрашиваем.
         let lyrics = self.lyrics_sync();
@@ -1372,6 +1393,10 @@ impl Library {
             }
             Message::LocalPlaysLoaded(plays) => {
                 self.local_plays_loaded(plays);
+                None
+            }
+            Message::QueueLoaded(snapshot) => {
+                self.queue_loaded(snapshot);
                 None
             }
             Message::AvatarLoaded(handle) => {
@@ -1737,6 +1762,7 @@ impl Library {
         let player = &mut self.player;
         player.playing = true;
         player.loaded = true;
+        player.restored = false;
         player.buffering = true;
         player.set_position(from);
         player.seeking = None;
@@ -1873,7 +1899,8 @@ impl Library {
         let (Some(shown), Some(current)) = (self.current_shown(), self.current()) else {
             return idle;
         };
-        if !self.player.loaded {
+        // Очередь прошлого запуска показывается как обычная пауза.
+        if !self.player.loaded && !self.player.restored {
             return idle;
         }
         let local = matches!(self.decide(current), Decision::Play(Sound::File(_)));
@@ -1978,6 +2005,7 @@ impl Library {
         self.report_finish(false);
         self.player.playing = false;
         self.player.loaded = false;
+        self.player.restored = false;
         self.player.buffering = false;
     }
 
@@ -3932,7 +3960,7 @@ mod tests {
         .0
     }
 
-    fn plain_track(id: &str) -> Track {
+    pub(super) fn plain_track(id: &str) -> Track {
         Track {
             id: id.to_owned(),
             title: Some(format!("Трек {id}")),

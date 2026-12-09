@@ -313,6 +313,12 @@ pub fn sample_plus_status() -> AccountStatus {
     parse_status(StatusCode::OK, fixtures::PLUS).unwrap()
 }
 
+/// Статус без Плюса для тестов других модулей.
+#[cfg(test)]
+pub fn sample_no_plus_status() -> AccountStatus {
+    parse_status(StatusCode::OK, fixtures::NO_PLUS).unwrap()
+}
+
 /// Готовые ответы сервиса: для юнит-тестов и отладочного хука.
 #[cfg(any(test, debug_assertions))]
 mod fixtures {

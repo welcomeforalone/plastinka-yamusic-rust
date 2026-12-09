@@ -15,6 +15,8 @@ pub mod queue;
 pub mod tags;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -113,6 +115,9 @@ pub enum DownloadError {
     Disk(String),
     #[error("{0}")]
     Other(String),
+    /// Пачку отменили: не ошибка, файл не оставлен.
+    #[error("скачивание отменено")]
+    Cancelled,
 }
 
 impl From<StreamError> for DownloadError {
@@ -159,6 +164,8 @@ pub struct Context {
     pub token: String,
     pub quality: AudioQuality,
     pub dir: PathBuf,
+    /// Пачку отменили: запись файла не начинается или не заканчивается.
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for Context {
@@ -211,7 +218,8 @@ async fn run_inner(ctx: &Context, job: &Job) -> Result<Outcome, DownloadError> {
         tags.cover = fetch_cover(&ctx.http, template).await;
     }
     let (dir, stem) = (ctx.dir.clone(), job.stem.clone());
-    let written = blocking(move || write_file(&dir, &stem, format, data, &tags)).await??;
+    let cancel = ctx.cancel.clone();
+    let written = blocking(move || write_file(&dir, &stem, format, data, &tags, &cancel)).await??;
     Ok(match written {
         Written::Saved { tagged } => Outcome::Saved { tagged },
         Written::Exists => Outcome::Exists,
@@ -451,23 +459,32 @@ enum Written {
     Exists,
 }
 
-/// Теги, временный `.part`, переименование. Ошибка — `.part` удалён.
+/// Теги, временный `.part`, переименование. Ошибка или отмена — `.part`
+/// удалён. Флаг отмены смотрим перед записью и перед переименованием: прервать
+/// сам блокирующий поток нельзя.
 fn write_file(
     dir: &Path,
     stem: &str,
     format: Format,
     data: Vec<u8>,
     tags: &tags::Tags,
+    cancel: &AtomicBool,
 ) -> Result<Written, DownloadError> {
     let file = name::file_name(stem, format.extension());
     let target = dir.join(&file);
     let part = dir.join(format!("{file}.part"));
+    if cancel.load(Ordering::SeqCst) {
+        return Err(DownloadError::Cancelled);
+    }
     if target.exists() {
         return Ok(Written::Exists);
     }
     let (bytes, tagged) = tags::apply(format, data, tags);
     let result = std::fs::write(&part, &bytes).and_then(|()| {
         // `rename` в Unix затёр бы чужой файл, появившийся за это время.
+        if cancel.load(Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         if target.exists() {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
@@ -479,6 +496,8 @@ fn write_file(
             let _ = std::fs::remove_file(&part);
             if err.kind() == std::io::ErrorKind::AlreadyExists {
                 Ok(Written::Exists)
+            } else if cancel.load(Ordering::SeqCst) {
+                Err(DownloadError::Cancelled)
             } else {
                 Err(DownloadError::Disk(err.to_string()))
             }
@@ -561,13 +580,29 @@ mod tests {
             ..tags::Tags::default()
         };
         let stem = name::file_stem("Исполнитель", "Название");
-        let written = write_file(&dir, &stem, Format::Mp3, mp3_bytes(), &tags).unwrap();
+        let written = write_file(
+            &dir,
+            &stem,
+            Format::Mp3,
+            mp3_bytes(),
+            &tags,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(matches!(written, Written::Saved { tagged: true }));
         let file = dir.join(name::file_name(&stem, "mp3"));
         assert!(file.is_file());
         // Второй раз — «уже скачан», файл не тронут.
         let before = std::fs::read(&file).unwrap();
-        let again = write_file(&dir, &stem, Format::Mp3, mp3_bytes(), &tags).unwrap();
+        let again = write_file(
+            &dir,
+            &stem,
+            Format::Mp3,
+            mp3_bytes(),
+            &tags,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert!(matches!(again, Written::Exists));
         assert_eq!(std::fs::read(&file).unwrap(), before);
         // В папке один файл: `.part` нет.
@@ -585,8 +620,26 @@ mod tests {
             Format::Mp3,
             mp3_bytes(),
             &tags::Tags::default(),
+            &AtomicBool::new(false),
         );
         assert!(matches!(result, Err(DownloadError::Disk(_))));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_write_leaves_no_file_and_no_part() {
+        let dir = temp_dir("cancel");
+        let cancel = AtomicBool::new(true);
+        let result = write_file(
+            &dir,
+            "A — B",
+            Format::Mp3,
+            mp3_bytes(),
+            &tags::Tags::default(),
+            &cancel,
+        );
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

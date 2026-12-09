@@ -1155,7 +1155,11 @@ impl Library {
             | ListKey::ArtistPopular(serial)
             | ListKey::ArtistTracks(serial)
             | ListKey::TopTracks(serial) => page_tracks(*serial),
-            ListKey::Detached | ListKey::History | ListKey::Wave | ListKey::Remote => None,
+            ListKey::Detached
+            | ListKey::History
+            | ListKey::Wave
+            | ListKey::Remote
+            | ListKey::Restored => None,
             ListKey::SearchAll(generation) => match &self.search.all {
                 Some(Load::Ready(all)) if *generation == self.search.generation => {
                     Some(all.tracks.clone())

@@ -72,15 +72,15 @@ struct Stored {
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredArtist {
+pub(super) struct StoredArtist {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
-    name: String,
+    pub(super) id: Option<String>,
+    pub(super) name: String,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-enum StoredContext {
+pub(super) enum StoredContext {
     Album {
         id: String,
         title: String,

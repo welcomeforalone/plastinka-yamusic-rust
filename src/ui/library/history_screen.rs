@@ -233,6 +233,8 @@ impl Library {
             }
             ListKey::Wave => HistoryContext::Wave,
             ListKey::History => HistoryContext::History,
+            // Восстановленная очередь помнит свой контекст сама.
+            ListKey::Restored => self.play_context.clone(),
             ListKey::TopTracks(_) => HistoryContext::Other("Топ месяца".to_owned()),
             ListKey::SearchTracks(_) | ListKey::SearchAll(_) | ListKey::SearchBest(_) => {
                 HistoryContext::Other("Поиск".to_owned())

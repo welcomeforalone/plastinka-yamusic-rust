@@ -20,11 +20,11 @@ use reqwest::header::HeaderValue;
 
 use crate::net::NetError;
 
-#[cfg(test)]
-pub(crate) use account::sample_plus_status;
 pub use account::{
     Account, AccountStatus, Date, PlaybackPermit, PlusDetails, Subscription, fetch_status,
 };
+#[cfg(test)]
+pub(crate) use account::{sample_no_plus_status, sample_plus_status};
 pub use avatar::fetch_avatar_url;
 pub use catalog::{
     ARTIST_TRACKS_PAGE, Album, AlbumCard, AlbumKind, AllFound, Artist, ArtistCard, Best, Found,
