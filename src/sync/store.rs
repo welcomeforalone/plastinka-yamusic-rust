@@ -175,17 +175,21 @@ pub fn account_tag(uid: u64) -> String {
         .collect()
 }
 
-/// Имя устройства по умолчанию: имя компьютера (`COMPUTERNAME`,
-/// `HOSTNAME`, `/etc/hostname`), запасное — «Plastinka на ПК».
+/// Имя устройства по умолчанию: «Plastinka (Windows)», «Plastinka (Linux)»,
+/// «Plastinka (macOS)». Имя компьютера не берём: оно уходит в mDNS и видно
+/// всем в сети, а в нём часто имя владельца. Своё имя задаётся в
+/// «Настройки → Слушать вместе».
 pub fn default_device_name() -> String {
-    const FALLBACK: &str = "Plastinka на ПК";
-    let from_env = ["COMPUTERNAME", "HOSTNAME"]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok());
-    let name = from_env.or_else(|| std::fs::read_to_string("/etc/hostname").ok());
-    name.and_then(|name| crate::api::clean(&name))
-        .map(|name| name.chars().take(64).collect())
-        .unwrap_or_else(|| FALLBACK.to_owned())
+    let os = if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        "ПК"
+    };
+    format!("Plastinka ({os})")
 }
 
 #[cfg(test)]
@@ -245,8 +249,15 @@ mod tests {
     }
 
     #[test]
-    fn device_name_is_not_empty() {
+    fn default_device_name_does_not_reveal_the_computer() {
         let name = default_device_name();
-        assert!(!name.is_empty() && name.chars().count() <= 64);
+        assert!(name.starts_with("Plastinka (") && name.chars().count() <= 64);
+        for var in ["COMPUTERNAME", "HOSTNAME"] {
+            if let Ok(host) = std::env::var(var)
+                && !host.trim().is_empty()
+            {
+                assert!(!name.contains(host.trim()), "{var} попало в имя");
+            }
+        }
     }
 }
