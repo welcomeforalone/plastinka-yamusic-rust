@@ -30,11 +30,11 @@ class PlastinkaRenderersFactory(context: Context) : DefaultRenderersFactory(cont
     override fun buildAudioSink(
         context: Context,
         enableFloatOutput: Boolean,
-        enableAudioTrackPlaybackParams: Boolean,
+        enableAudioOutputPlaybackParameters: Boolean,
     ): AudioSink =
         DefaultAudioSink.Builder(context)
             .setEnableFloatOutput(enableFloatOutput)
-            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+            .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParameters)
             .setAudioProcessors(AudioChain.processors())
             .build()
 }

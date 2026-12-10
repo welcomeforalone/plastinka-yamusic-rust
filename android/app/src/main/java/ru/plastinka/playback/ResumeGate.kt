@@ -125,7 +125,7 @@ object ResumeGate {
 @OptIn(UnstableApi::class)
 class PlastinkaMediaButtonReceiver : MediaButtonReceiver() {
     @OptIn(UnstableApi::class)
-    override fun shouldStartForegroundService(intent: Intent): Boolean {
+    override fun shouldStartForegroundService(context: Context, intent: Intent): Boolean {
         val start = ResumeGate.shouldStartNow()
         ResumeGate.foregroundRequested = start
         return start

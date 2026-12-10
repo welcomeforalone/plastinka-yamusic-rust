@@ -2,6 +2,7 @@ package ru.plastinka.playback
 
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
+import androidx.media3.common.audio.AudioProcessor.StreamMetadata
 import androidx.media3.common.audio.BaseAudioProcessor
 import java.nio.ByteBuffer
 
@@ -38,7 +39,7 @@ class EqProcessor : BaseAudioProcessor() {
     }
 
     /** Перемотка, новый трек, смена формата: фильтры чистые, усиления сразу в цель. */
-    override fun onFlush() {
+    override fun onFlush(streamMetadata: StreamMetadata) {
         val format = inputAudioFormat
         if (format.channelCount <= 0 || format.sampleRate <= 0) return
         val settings = EqControl.settings

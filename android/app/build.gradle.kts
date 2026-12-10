@@ -9,7 +9,7 @@ plugins {
 
 android {
     namespace = "ru.plastinka"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "ru.plastinka"
