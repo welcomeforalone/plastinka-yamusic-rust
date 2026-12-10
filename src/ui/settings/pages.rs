@@ -33,6 +33,7 @@ pub fn entries<'a>(category: Category, ctx: &Ctx<'a>) -> Vec<Entry<'a>> {
         Category::Together => ctx.library.together_entries(),
         Category::Startup => startup(ctx),
         Category::Account => account(ctx),
+        Category::WhatsNew => whats_new(),
         Category::Updates => updates(ctx.prefs, ctx.update),
         Category::About => about(),
     }
@@ -826,6 +827,54 @@ fn account<'a>(ctx: &Ctx<'a>) -> Vec<Entry<'a>> {
             switch(ctx.prefs.history_sync, |_| App::ToggleHistorySync),
         ),
     ]
+}
+
+// ------------------------------------------------------------ что нового
+
+/// Пункты списка изменений с точкой слева; перенос по словам.
+pub fn changelog_items<'a>(items: &'a [String]) -> Element<'a, App> {
+    column(items.iter().map(|item| {
+        row![
+            theme::label("•", Style::Body, theme::text_tertiary()),
+            theme::label(item.as_str(), Style::Body, theme::text_secondary()).width(Length::Fill),
+        ]
+        .spacing(10)
+        .into()
+    }))
+    .spacing(8)
+    .into()
+}
+
+/// «Что нового»: версии от новой к старой, у каждой дата и пункты.
+fn whats_new<'a>() -> Vec<Entry<'a>> {
+    crate::changelog::releases()
+        .iter()
+        .map(|release| {
+            let title = format!("Версия {}", release.version);
+            let view = column![
+                row![
+                    theme::line(title.clone(), Style::Headline, theme::text_primary())
+                        .width(Length::Fill),
+                    theme::line(
+                        release.date.as_str(),
+                        Style::Secondary,
+                        theme::text_tertiary()
+                    ),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                changelog_items(&release.items),
+            ]
+            .spacing(12)
+            .padding(Padding::from([16, 0]));
+            Entry::new(
+                title,
+                release.items.join(" "),
+                "что нового изменения новое обновление версия история",
+                view.into(),
+            )
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------ о программе

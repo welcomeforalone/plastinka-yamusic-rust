@@ -10,6 +10,7 @@ enum class SettingsPage(val title: String) {
     Lyrics("Текст песни"),
     Plugins("Плагины"),
     SyncTogether("Слушать вместе"),
+    WhatsNew("Что нового"),
     Updates("Обновления"),
     About("О программе"),
 
@@ -189,6 +190,10 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
     SettingsEntry(
         SettingsPage.SyncTogether, "Подключение по адресу", "Если устройства не видят друг друга",
         "ip адрес брандмауэр wi-fi сеть вручную",
+    ),
+    SettingsEntry(
+        SettingsPage.WhatsNew, "Что нового", "Что изменилось в каждой версии",
+        "что нового изменения новое обновление версия история",
     ),
     SettingsEntry(
         SettingsPage.Updates, "Проверять обновления автоматически",

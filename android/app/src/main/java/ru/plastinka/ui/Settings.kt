@@ -74,6 +74,7 @@ fun SettingsScreen(library: LibraryUi, model: AppViewModel) {
             SettingsPage.Plugins -> PluginsScreen(onBack = back, onOpenStats = { page = SettingsPage.ListenStats })
             SettingsPage.ListenStats -> ListenStatsScreen(onBack = back)
             SettingsPage.SyncTogether -> SyncSettingsScreen(onBack = back)
+            SettingsPage.WhatsNew -> WhatsNewScreen(onBack = back)
             SettingsPage.Updates -> UpdatesScreen(onBack = back)
             SettingsPage.About -> AboutScreen(onBack = back)
         }
@@ -167,6 +168,9 @@ private fun SettingsMain(
             }
             SettingsRow(R.drawable.ic_plug, "Плагины", "FckCensor, Slopless, YandexMusicTime и другие") {
                 onOpen(SettingsPage.Plugins)
+            }
+            SettingsRow(R.drawable.ic_sparkles, "Что нового", "Что изменилось в каждой версии") {
+                onOpen(SettingsPage.WhatsNew)
             }
             val updateState by UpdateHolder.state.collectAsStateWithLifecycle()
             SettingsRow(R.drawable.ic_retry, "Обновления", updateState.summary(UpdateHolder.installedVersion)) {

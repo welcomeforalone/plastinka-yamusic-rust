@@ -673,6 +673,7 @@ pub fn dialog<'a>(
         Dialog::SloplessConsent => slopless_consent(),
         Dialog::ConfirmListenReset => confirm_listen_reset(),
         Dialog::ConfirmListenRestore => confirm_listen_restore(detail.to_owned()),
+        Dialog::WhatsNew => whats_new(),
     };
     let close = right(widgets::icon_button(
         Icon::Close,
@@ -872,6 +873,43 @@ fn confirm_listen_restore<'a>(detail: String) -> Element<'a, Message> {
                 )))
             ),
             widgets::action(Kind::Secondary, None, "Отмена", Some(Message::CloseDialog)),
+        ]
+        .spacing(12),
+    ]
+    .spacing(16)
+    .padding(Padding::default().top(4))
+    .into()
+}
+
+/// «Что нового в X.Y.Z»: пункты установленной версии, прокрутка, если не
+/// влезают, и переход ко всему списку.
+fn whats_new<'a>() -> Element<'a, Message> {
+    let Some(release) = crate::changelog::current() else {
+        return Space::new().into();
+    };
+    let items = scrollable(super::settings::changelog_items(&release.items))
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(4)
+                .scroller_width(4)
+                .margin(2),
+        ))
+        .spacing(8);
+    column![
+        theme::line(
+            format!("Что нового в {}", release.version),
+            Style::Title,
+            theme::text_primary()
+        ),
+        container(items).max_height(380),
+        row![
+            widgets::action(Kind::Primary, None, "Понятно", Some(Message::CloseDialog)),
+            widgets::action(
+                Kind::Secondary,
+                None,
+                "Все изменения",
+                Some(Message::OpenWhatsNew)
+            ),
         ]
         .spacing(12),
     ]

@@ -24,7 +24,7 @@ use crate::discord;
 use crate::player::eq::EqState;
 use controls::Field;
 pub use eq_page::{Msg as EqMsg, update as update_eq};
-pub use pages::sound_options;
+pub use pages::{changelog_items, sound_options};
 
 /// Прокручиваемая страница и поле поиска: для прокрутки в начало и фокуса.
 const PAGE_ID: &str = "settings-page";
@@ -81,13 +81,14 @@ pub enum Category {
     Together,
     Startup,
     Account,
+    WhatsNew,
     Updates,
     About,
 }
 
 impl Category {
     /// Разделы в порядке навигации.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Appearance,
         Self::Sound,
         Self::Equalizer,
@@ -98,6 +99,7 @@ impl Category {
         Self::Together,
         Self::Startup,
         Self::Account,
+        Self::WhatsNew,
         Self::Updates,
         Self::About,
     ];
@@ -114,6 +116,7 @@ impl Category {
             Self::Together => "Слушать вместе",
             Self::Startup => "Запуск и трей",
             Self::Account => "Аккаунт",
+            Self::WhatsNew => "Что нового",
             Self::Updates => "Обновления",
             Self::About => "О программе",
         }
@@ -132,6 +135,7 @@ impl Category {
             Self::Together => "Один трек на двух ваших устройствах в одной сети",
             Self::Startup => "Сворачивание в трей и автозапуск",
             Self::Account => "Профиль и подписка",
+            Self::WhatsNew => "Что изменилось в каждой версии",
             Self::Updates => "Версия, проверка и автообновление",
             Self::About => "Версия, лицензии, авторство",
         }
@@ -149,6 +153,7 @@ impl Category {
             Self::Together => Icon::Devices,
             Self::Startup => Icon::MiniPlayer,
             Self::Account => Icon::Artist,
+            Self::WhatsNew => Icon::Sparkles,
             Self::Updates => Icon::Retry,
             Self::About => Icon::About,
         }
@@ -160,7 +165,9 @@ impl Category {
             Self::Sound | Self::Equalizer | Self::Lyrics | Self::Downloads => Group::Player,
             Self::Plugins => Group::Extensions,
             Self::Discord | Self::Together => Group::Network,
-            Self::Startup | Self::Account | Self::Updates | Self::About => Group::System,
+            Self::Startup | Self::Account | Self::WhatsNew | Self::Updates | Self::About => {
+                Group::System
+            }
         }
     }
 }

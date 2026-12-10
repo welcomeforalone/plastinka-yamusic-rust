@@ -51,6 +51,10 @@ pub struct Config {
     /// запуске и раз в 6 часов. Скачивает и ставит только кнопка «Обновить».
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub auto_update: Option<bool>,
+    /// Версия, для которой окно «Что нового» уже показано (или не нужно:
+    /// первый запуск). Другая версия при запуске — окно покажется один раз.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub whats_new_seen: Option<String>,
     /// Крестик главного окна прячет его в трей, музыка играет дальше (по
     /// умолчанию да). Если трея в системе нет, крестик закрывает программу.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]

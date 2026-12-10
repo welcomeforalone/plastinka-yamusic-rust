@@ -99,6 +99,7 @@ object Prefs {
     private const val KEY_SYNC_ENABLED = "sync_enabled"
     private const val KEY_SYNC_ID = "sync_device_id"
     private const val KEY_SYNC_NAME = "sync_device_name"
+    private const val KEY_WHATS_NEW = "whats_new_seen"
     private const val KEY_SYNC_DELAY = "sync_delay_ms"
     private const val KEY_SYNC_PAIRED = "sync_paired"
 
@@ -212,6 +213,10 @@ object Prefs {
     var syncDeviceName by mutableStateOf("")
         private set
 
+    /** Версия, для которой окно «Что нового» уже показано (или не нужно: первая установка). */
+    var whatsNewSeen: String? = null
+        private set
+
     /** Поправка задержки, мс (−500…+500). */
     var syncDelayMs by mutableStateOf(0)
         private set
@@ -275,6 +280,7 @@ object Prefs {
                 ByteArray(16).also { rnd.nextBytes(it) }.joinToString("") { "%02x".format(it) }
             }.also { prefs.edit().putString(KEY_SYNC_ID, it).apply() }
         syncPaired = parsePaired(all[KEY_SYNC_PAIRED] as? String)
+        whatsNewSeen = (all[KEY_WHATS_NEW] as? String)?.takeIf { it.isNotBlank() }
         FckCensor.enabled = fckCensor
         FckCensor.explicitSearch = fckExplicit
         SpectrumHub.enabled = visualizer
@@ -291,6 +297,11 @@ object Prefs {
     fun changeSyncDeviceName(name: String) {
         syncDeviceName = name.trim().ifEmpty { android.os.Build.MODEL.orEmpty() }
         store?.edit()?.putString(KEY_SYNC_NAME, syncDeviceName)?.apply()
+    }
+
+    fun markWhatsNewSeen(version: String) {
+        whatsNewSeen = version
+        store?.edit()?.putString(KEY_WHATS_NEW, version)?.apply()
     }
 
     fun changeSyncDelay(ms: Int) {

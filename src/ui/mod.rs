@@ -471,6 +471,8 @@ pub enum Dialog {
     ConfirmListenReset,
     /// Заменить статистику данными из выбранной копии.
     ConfirmListenRestore,
+    /// «Что нового в X.Y.Z»: один раз после обновления.
+    WhatsNew,
 }
 
 #[derive(Clone)]
@@ -563,6 +565,7 @@ pub enum Message {
         EqState,
         SyncConfig,
         Option<PathBuf>,
+        WhatsNewStart,
     ),
     ToggleSidebar,
     SetAccent(theme::Accent),
@@ -577,6 +580,8 @@ pub enum Message {
     Settings(settings::Msg),
     /// Кнопка эквалайзера в плеере: «Настройки → Эквалайзер».
     OpenEqualizer,
+    /// «Все изменения» в окне «Что нового»: «Настройки → Что нового».
+    OpenWhatsNew,
     Zoom(Zoom),
     ToggleVisualizer,
     /// Автопроверка обновлений: переключатель, таймер и запуск.
@@ -645,6 +650,8 @@ pub struct App {
     /// иначе он останется действующим, а пользователь его нигде не увидит.
     unsaved: Option<Arc<StoredToken>>,
     dialog: Option<Dialog>,
+    /// Окно «Что нового» ждёт главного экрана (программу обновили).
+    whats_new_pending: bool,
     /// Диалог на экране: после закрытия он ещё тает.
     dialog_shown: Option<Dialog>,
     dialog_anim: Animation<bool>,
@@ -746,6 +753,7 @@ impl App {
             login_setup: None,
             unsaved: None,
             dialog: None,
+            whats_new_pending: false,
             dialog_shown: None,
             dialog_anim: anim::settled(false, anim::PANEL),
             toast_anim: anim::settled(false, anim::PANEL),
@@ -810,6 +818,7 @@ impl App {
                     config.equalizer(),
                     config.sync.clone(),
                     config.download_dir.clone().map(PathBuf::from),
+                    WhatsNewStart::from_config(&config),
                 )
             }),
         ]);
@@ -1110,6 +1119,32 @@ impl App {
         }
     }
 
+    /// Версию запомнили при запуске: окно покажется на главном экране, если
+    /// программу обновили; при первом запуске версия просто запоминается.
+    fn whats_new_start(&mut self, start: WhatsNewStart) -> Task<Message> {
+        match start {
+            WhatsNewStart::Seen => Task::none(),
+            WhatsNewStart::Fresh | WhatsNewStart::Updated => {
+                self.whats_new_pending = start == WhatsNewStart::Updated;
+                self.show_whats_new();
+                Task::perform(mark_whats_new_seen(), |_| Message::Noop)
+            }
+        }
+    }
+
+    /// Показывает отложенное «Что нового», когда открыт главный экран и
+    /// поверх нет другого диалога.
+    fn show_whats_new(&mut self) {
+        if self.whats_new_pending
+            && self.dialog.is_none()
+            && matches!(self.screen, Screen::Main(_))
+            && crate::changelog::current().is_some()
+        {
+            self.whats_new_pending = false;
+            self.open_dialog(Dialog::WhatsNew);
+        }
+    }
+
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::WindowOpened(id) => {
@@ -1372,7 +1407,9 @@ impl App {
                 eq,
                 sync,
                 download_dir,
+                whats_new,
             ) => {
+                let whats_new = self.whats_new_start(whats_new);
                 self.discord_override = discord_override;
                 self.genius_override = genius_override;
                 self.sync_cfg = sync;
@@ -1406,9 +1443,9 @@ impl App {
                 let history = self.bind_history_sync();
                 let check = self.auto_update_check();
                 if rescaled {
-                    return Task::batch([plugins, history, check, self.refresh_size()]);
+                    return Task::batch([plugins, history, check, whats_new, self.refresh_size()]);
                 }
-                return Task::batch([plugins, history, check]);
+                return Task::batch([plugins, history, check, whats_new]);
             }
             Message::SetSyncEnabled(on) => {
                 self.sync_cfg.enabled = Some(on);
@@ -1489,6 +1526,16 @@ impl App {
             }
             Message::Palette(message) => return self.palette_message(message),
             Message::Settings(message) => return self.settings_message(message),
+            Message::OpenWhatsNew => {
+                self.close_dialog();
+                let open = self
+                    .settings
+                    .update(settings::Msg::Open(settings::Category::WhatsNew));
+                let nav = Task::done(Message::Library(library::Message::Nav(
+                    library::Section::Settings,
+                )));
+                return nav.chain(open);
+            }
             Message::OpenEqualizer => {
                 // Сначала раздел окна, потом страница и прокрутка в начало.
                 let open = self
@@ -2538,6 +2585,7 @@ impl App {
         // Окно могло остаться в трее: серия дней его не засчитывает.
         library.listen_minimized(self.paused());
         self.screen = Screen::Main(Box::new(library));
+        self.show_whats_new();
         let sync = self.bind_sync();
         let history = self.bind_history_sync();
         Task::batch([task.map(Message::Library), sync, history])
@@ -3097,6 +3145,44 @@ async fn save_prefs(
         mini_prefs.write(&mut config.mini_player);
         config.sync = sync;
         config.download_dir = download_dir.map(|dir| dir.to_string_lossy().into_owned());
+        config.save(&path)
+    })
+    .await
+    .map_err(Failure::from)
+}
+
+/// Что делать с окном «Что нового» при запуске.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhatsNewStart {
+    /// Для этой версии уже показано.
+    Seen,
+    /// Первый запуск программы: показывать нечего, версию запомнить.
+    Fresh,
+    /// Программу обновили: показать один раз.
+    Updated,
+}
+
+impl WhatsNewStart {
+    fn from_config(config: &Config) -> Self {
+        if config.whats_new_seen.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+            Self::Seen
+        } else if config.whats_new_seen.is_none() && config.device_id.is_none() {
+            // Идентификатор устройства появляется при первом входе: без него
+            // программой ещё не пользовались, и «Что нового» не к чему.
+            Self::Fresh
+        } else {
+            Self::Updated
+        }
+    }
+}
+
+/// Запоминает, что «Что нового» этой версии показано. Сбой записи не
+/// страшен: окно просто покажется при следующем запуске ещё раз.
+async fn mark_whats_new_seen() -> Result<(), Failure> {
+    let path = AppDirs::discover()?.config_file();
+    storage::blocking(move || {
+        let mut config = Config::load(&path)?;
+        config.whats_new_seen = Some(env!("CARGO_PKG_VERSION").to_owned());
         config.save(&path)
     })
     .await

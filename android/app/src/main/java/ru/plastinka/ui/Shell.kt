@@ -151,6 +151,12 @@ private fun MainScreen(library: LibraryUi, model: AppViewModel) {
         }
     }
     val currentPlayer by rememberUpdatedState(player)
+    // «Что нового» один раз после обновления (файл читается не на главном потоке).
+    var whatsNew by remember { mutableStateOf<ru.plastinka.data.Changelog.Release?>(null) }
+    LaunchedEffect(Unit) {
+        whatsNew = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { pendingWhatsNew(context) }
+    }
+    whatsNew?.let { release -> WhatsNewDialog(release) { whatsNew = null } }
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose {
             alive[0] = false

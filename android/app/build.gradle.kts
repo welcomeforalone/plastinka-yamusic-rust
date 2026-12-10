@@ -96,6 +96,10 @@ android {
             }
         }
     }
+    sourceSets {
+        // Список «Что нового» общий с ПК и заметками релиза: один файл в корне репозитория.
+        getByName("main").assets.srcDir("../../assets/changelog")
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

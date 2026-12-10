@@ -103,6 +103,14 @@ jobs:
           elif not re.fullmatch(r"[0-9]+", code_match.group(1)) or int(code_match.group(1)) <= 0:
               fail(f"{gradle_path}: versionCode = {code_match.group(1)!r}, нужно целое число больше нуля")
 
+          # «Что нового» в программе и в заметках релиза — из одного файла.
+          import json
+          changelog_path = "assets/changelog/changelog.json"
+          with open(changelog_path, encoding="utf-8") as f:
+              changelog = json.load(f)["releases"]
+          if not changelog or changelog[0].get("version") != version:
+              fail(f"{changelog_path}: первой должна идти запись {version!r}")
+
           if errors:
               sys.exit(1)
 
@@ -241,13 +249,29 @@ jobs:
         run: |
           set -euo pipefail
           notes="$RUNNER_TEMP/notes.md"
-          cat > "$notes" <<'NOTES'
-          Неофициальный клиент, не связан с ООО «Яндекс». Для прослушивания нужна своя подписка Плюс.
-
-          ## Что нового
-
-          - …
-
+          # «Что нового» — из того же файла, что раздел в программе.
+          python3 - "$VERSION" source/assets/changelog/changelog.json > "$RUNNER_TEMP/whatsnew.md" <<'PY'
+          import json, sys
+          version, path = sys.argv[1], sys.argv[2]
+          releases = json.load(open(path, encoding="utf-8"))["releases"]
+          release = next((r for r in releases if r["version"] == version), None)
+          if release is None:
+              sys.exit(f"::error::Нет записи {version} в assets/changelog/changelog.json")
+          for item in release.get("all", []):
+              print(f"- {item}")
+          for key, title in (("pc", "ПК"), ("android", "Android")):
+              items = release.get(key, [])
+              if items:
+                  print(f"\n**{title}**\n")
+                  for item in items:
+                      print(f"- {item}")
+          PY
+          {
+            printf '%s\n\n## Что нового\n\n' "Неофициальный клиент, не связан с ООО «Яндекс». Для прослушивания нужна своя подписка Плюс."
+            cat "$RUNNER_TEMP/whatsnew.md"
+            printf '\n'
+          } > "$notes"
+          cat >> "$notes" <<'NOTES'
           ## Файлы
 
           | Файл | Платформа |

@@ -54,6 +54,8 @@ pub enum Icon {
     Settings,
     Shuffle,
     Spinner,
+    /// «Что нового».
+    Sparkles,
     Stats,
     /// Сдвиг в топе: вверх, вниз, новый.
     TrendDown,
@@ -128,6 +130,7 @@ impl Icon {
             Self::Settings => file!("settings"),
             Self::Shuffle => file!("shuffle"),
             Self::Spinner => file!("spinner"),
+            Self::Sparkles => file!("sparkles"),
             Self::Stats => include_bytes!("../../assets/icons/chart-column.svg"),
             // Свои простые фигуры: треугольники, черта и точка.
             Self::TrendDown => include_bytes!("../../assets/icons/trend-down.svg"),
