@@ -168,12 +168,15 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # Открытый ключ проверки обновлений вшит в src/update.rs: берём только этот файл.
+      # Из исходников нужны только открытый ключ проверки обновлений
+      # (src/update.rs) и список «Что нового» для заметок релиза.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.version.outputs.sha }}
           path: source
-          sparse-checkout: src/update.rs
+          sparse-checkout: |
+            src/update.rs
+            assets/changelog/changelog.json
           sparse-checkout-cone-mode: false
 
       - name: Check files
