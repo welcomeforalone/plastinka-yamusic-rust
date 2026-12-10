@@ -160,8 +160,8 @@ private fun FckCensorCard() {
     GroupCard {
         ToggleRow(
             title = "FckCensor",
-            subtitle = "Названия, исполнители, обложки и звук без цензуры из списка FckCensorData " +
-                "для треков, которые в нём есть. Звук играет потоком, на устройство сохраняется только список",
+            subtitle = "Названия, обложки и звук без цензуры: из списка FckCensorData, " +
+                "explicit-версия из каталога Яндекса или ваш файл. Звук играет потоком",
             checked = Prefs.fckCensor,
             onChange = Prefs::changeFckCensor,
         )

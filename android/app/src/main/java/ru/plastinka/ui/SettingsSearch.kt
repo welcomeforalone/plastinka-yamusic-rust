@@ -126,7 +126,7 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
     ),
     SettingsEntry(
         SettingsPage.Plugins, "FckCensor",
-        "Названия, исполнители, обложки и звук без цензуры из списка FckCensorData для треков, которые в нём есть",
+        "Названия, обложки и звук без цензуры: из списка FckCensorData, explicit-версия из каталога Яндекса или ваш файл",
         "цензура explicit замена трека название обложка плагин свой файл заменить на",
     ),
     SettingsEntry(
