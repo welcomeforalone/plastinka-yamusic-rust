@@ -1,7 +1,7 @@
 # Maintainer: welcomeforalone <170097101+welcomeforalone@users.noreply.github.com>
 
 pkgname=plastinka-bin
-pkgver=1.0.1
+pkgver=1.0.2
 pkgrel=1
 pkgdesc='Native Yandex Music player; unofficial client, not affiliated with Yandex LLC'
 arch=('x86_64')
@@ -31,7 +31,7 @@ conflicts=('plastinka')
 # Бинарник в релизе уже собран с strip = "symbols"; отключаем повторный strip и пустой -debug.
 options=('!strip' '!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/plastinka-linux-x86_64.tar.gz")
-sha256sums=('6fdeaac855de57e6ab9854079182855c2df52c55e609ca7df5d31a3ea779f83f')
+sha256sums=('139518abe865058265d3dad20bb0fb02c40c2608e047facc6f94964bc0fc24fc')
 
 package() {
   cd "$srcdir/plastinka-linux-x86_64"

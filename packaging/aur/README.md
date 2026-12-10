@@ -3,7 +3,7 @@
 Оба имени (`plastinka-bin` и `plastinka`) проверены через AUR RPC `v5` и сейчас свободны.
 
 - **`packaging/aur/plastinka-bin/`** — бинарный пакет из готового архива релиза `plastinka-linux-x86_64.tar.gz` (ставит `/usr/bin/Plastinka`, `plastinka.desktop`, иконки `256×256` PNG и `scalable` SVG). Встроенное автообновление такую установку не трогает: оно меняет файл, только если программа запущена из `~/.local/bin`.
-- **`packaging/aur/plastinka/`** — сборка из исходников (`cargo build --release --locked --offline` по тегу `v1.0.1`, `makedepends=('rust' 'pkgconf' 'cmake')`, `options=('!lto')` для `aws-lc-sys`).
+- **`packaging/aur/plastinka/`** — сборка из исходников (`cargo build --release --locked --offline` по тегу `v1.0.2`, `makedepends=('rust' 'pkgconf' 'cmake')`, `options=('!lto')` для `aws-lc-sys`).
 
 ---
 

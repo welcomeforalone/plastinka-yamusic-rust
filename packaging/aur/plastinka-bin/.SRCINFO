@@ -1,6 +1,6 @@
 pkgbase = plastinka-bin
 	pkgdesc = Native Yandex Music player; unofficial client, not affiliated with Yandex LLC
-	pkgver = 1.0.1
+	pkgver = 1.0.2
 	pkgrel = 1
 	url = https://github.com/welcomeforalone/plastinka-yamusic-rust
 	arch = x86_64
@@ -24,7 +24,7 @@ pkgbase = plastinka-bin
 	conflicts = plastinka
 	options = !strip
 	options = !debug
-	source = plastinka-bin-1.0.1.tar.gz::https://github.com/welcomeforalone/plastinka-yamusic-rust/releases/download/v1.0.1/plastinka-linux-x86_64.tar.gz
-	sha256sums = 6fdeaac855de57e6ab9854079182855c2df52c55e609ca7df5d31a3ea779f83f
+	source = plastinka-bin-1.0.2.tar.gz::https://github.com/welcomeforalone/plastinka-yamusic-rust/releases/download/v1.0.2/plastinka-linux-x86_64.tar.gz
+	sha256sums = 139518abe865058265d3dad20bb0fb02c40c2608e047facc6f94964bc0fc24fc
 
 pkgname = plastinka-bin
