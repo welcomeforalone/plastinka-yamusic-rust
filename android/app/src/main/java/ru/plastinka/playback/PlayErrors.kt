@@ -8,6 +8,7 @@ import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import ru.plastinka.Diagnostics
 
 /**
  * Поток трека не получить по причине самого трека (недоступен, зашифрован, чужой хост,
@@ -46,48 +47,83 @@ object AuthEvents {
 }
 
 /**
- * Повторы загрузки как на десктопе: паузы 1, 2, 4, 8, 8 с, пять попыток. Без повторов
- * остаются ошибки самого трека и авторизации. Протухшая ссылка (HTTP 401/403/404/410 от
- * хранилища) повторяется, но не больше трёх раз подряд: каждое открытие решает ссылку
- * заново в [PlastinkaDataSource]. 5xx, 408, 429 и сетевые сбои — обычные повторы.
+ * Повторы загрузки без предела числа попыток (как бесконечная загрузка в официальном клиенте):
+ * паузы 1, 2, 4, 8 с, дальше всегда 8 с. Плеер при этом остаётся в буферизации (на кнопке Play
+ * спиннер) и сам продолжает, когда сеть вернётся. Повторы идут для 5xx, 408, 429, прочих HTTP-кодов
+ * и любых сбоев ввода-вывода (нет сети, обрыв). Без повторов остаются ошибки самого трека и
+ * авторизации, а также ошибки разбора и «файл не найден» (решение базовой политики). Протухшая
+ * ссылка (HTTP 401/403/404/410) и ответ 416 (смещение не подошло к файлу) повторяются не больше
+ * [MAX_RELINKS] раз подряд: [PlastinkaDataSource] при таком ответе сбрасывает закрепление ссылки,
+ * и следующее открытие решает её заново. Дальше ошибка уходит плееру ([PlaybackService] тихо
+ * откроет трек заново с той же секунды, а после трёх таких попыток пропустит трек).
+ * [log] получает короткую строку для журнала: без адресов и текста исключений.
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-class PlayLoadErrorPolicy : DefaultLoadErrorHandlingPolicy() {
+class PlayLoadErrorPolicy(
+    private val log: (String) -> Unit = Diagnostics::event,
+) : DefaultLoadErrorHandlingPolicy() {
 
-    override fun getMinimumLoadableRetryCount(dataType: Int): Int = RETRIES
+    // Иначе Loader.maybeThrowError отдаст ошибку плееру после N сбоев, хотя повторы идут.
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int = Int.MAX_VALUE
 
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
         val error = loadErrorInfo.exception
         val count = loadErrorInfo.errorCount
+        val httpCode = httpCodeOf(error)
+        logFailure(error, httpCode, count)
         // Решение базовой политики: «без повторов» для разбора, ненайденного файла и чтения за концом.
-        val base = super.getRetryDelayMsFor(loadErrorInfo)
-        return when {
-            error is TrackUnavailableException || error is StreamAuthException -> C.TIME_UNSET
-            error is HttpDataSource.InvalidResponseCodeException ->
-                when {
-                    DataSourceException.isCausedByPositionOutOfRange(error) -> C.TIME_UNSET
-                    error.responseCode in STALE_LINK_CODES && count > MAX_RELINKS -> C.TIME_UNSET
-                    else -> backoff(count)
-                }
-            base == C.TIME_UNSET -> C.TIME_UNSET
-            else -> backoff(count)
-        }
+        val baseStops = super.getRetryDelayMsFor(loadErrorInfo) == C.TIME_UNSET
+        return retryDelayMs(error, httpCode, count, baseStops)
     }
 
-    private fun backoff(errorCount: Int): Long =
-        BACKOFF_MS.getOrElse(errorCount - 1) { BACKOFF_MS.last() }
+    /** В журнал — первый сбой и каждый десятый (кольцо на 150 строк): код HTTP или тип исключения. */
+    private fun logFailure(error: java.io.IOException, httpCode: Int?, count: Int) {
+        if (!shouldLog(count)) return
+        val what = if (httpCode != null) "HTTP $httpCode" else error.javaClass.simpleName
+        log("загрузка звука: сбой $count, $what")
+    }
 
     companion object {
-        /** Сколько подряд сбоев загрузки терпим, прежде чем сообщить плееру об ошибке. */
-        const val RETRIES = 5
+        /** Писать ли сбой номер [count] в журнал: первый и каждый десятый. */
+        fun shouldLog(count: Int): Boolean = count == 1 || count % LOG_EVERY == 0
 
-        /** Сколько раз подряд повторять при протухшей ссылке. */
+        /** Код HTTP, если он есть в цепочке причин ошибки загрузки. */
+        fun httpCodeOf(error: Throwable): Int? =
+            generateSequence(error) { it.cause }.take(10)
+                .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode
+
+        /**
+         * Пауза перед повтором, мс, либо [C.TIME_UNSET] — не повторять. [baseStops] — базовая
+         * политика Media3 решила «без повторов» (разбор, файл не найден, чтение за концом).
+         */
+        fun retryDelayMs(error: java.io.IOException, httpCode: Int?, count: Int, baseStops: Boolean): Long = when {
+            error is TrackUnavailableException || error is StreamAuthException -> C.TIME_UNSET
+            httpCode != null ->
+                when {
+                    DataSourceException.isCausedByPositionOutOfRange(error) || httpCode == HTTP_RANGE_NOT_SATISFIABLE ->
+                        if (count > MAX_RELINKS) C.TIME_UNSET else backoff(count)
+                    httpCode in STALE_LINK_CODES && count > MAX_RELINKS -> C.TIME_UNSET
+                    else -> backoff(count)
+                }
+            baseStops -> C.TIME_UNSET
+            else -> backoff(count)
+        }
+
+        private fun backoff(errorCount: Int): Long =
+            BACKOFF_MS.getOrElse(errorCount - 1) { BACKOFF_MS.last() }
+
+        /** Сколько раз подряд повторять при протухшей ссылке или ответе 416. */
         const val MAX_RELINKS = 3
 
-        /** Паузы перед повтором, мс (как `BACKOFF` на десктопе). */
-        val BACKOFF_MS = longArrayOf(1_000, 2_000, 4_000, 8_000, 8_000)
+        /** Паузы перед повтором, мс; последняя повторяется бесконечно. */
+        val BACKOFF_MS = longArrayOf(1_000, 2_000, 4_000, 8_000)
 
         /** Ответы хранилища, по которым ссылка считается протухшей. */
         val STALE_LINK_CODES = setOf(401, 403, 404, 410)
+
+        /** HTTP 416: запрошенное смещение не подходит к файлу. */
+        const val HTTP_RANGE_NOT_SATISFIABLE = 416
+
+        private const val LOG_EVERY = 10
     }
 }

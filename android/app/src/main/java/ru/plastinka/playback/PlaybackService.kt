@@ -193,7 +193,13 @@ class PlaybackService : MediaSessionService() {
         // сначала FckCensor, потом поток Яндекса. Звук только потоком; единственное
         // исключение — свой файл из ручной замены FckCensor (чтение, без копирования).
         val source = androidx.media3.datasource.DataSource.Factory {
-            PlastinkaDataSource(this, app.http, app.fckCensor::isReplacementFile) { uri -> resolveUri(uri) }
+            PlastinkaDataSource(
+                this,
+                app.http,
+                app.fckCensor::isReplacementFile,
+                onBadLink = { uri -> TrackUris.trackIdOf(uri)?.let(streamLinks::drop) },
+                resolve = { uri -> resolveUri(uri) },
+            )
         }
 
         // Буфер: трек целиком в памяти, как на десктопе (60 с минимум, до 6 минут и 48 МБ).
@@ -234,6 +240,7 @@ class PlaybackService : MediaSessionService() {
                     // Трек зазвучал: счётчик пропусков сломанных треков начинается заново.
                     skips = 0
                     silentSkips = 0
+                    quietRestarts = 0
                     playedCurrent = true
                 }
                 if (isPlaying && pendingLog) logPlay()
@@ -292,6 +299,8 @@ class PlaybackService : MediaSessionService() {
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 playedCurrent = false
+                quietRestarts = 0
+                keepLinksNearCurrent(player)
                 // Пока ждали порцию волны, трек сменился сам или выбран другой: ждать больше нечего.
                 Wave.advanceOnAppend = false
                 // Прежний трек зазвучал и сменился другим: запоминаем для «Недавно играли».
@@ -382,6 +391,7 @@ class PlaybackService : MediaSessionService() {
         Prefs.onQualityChanged = {
             mainHandler.post {
                 mp3Retry.clear()
+                streamLinks.clear()
                 restartForQuality(player)
             }
         }
@@ -996,6 +1006,8 @@ class PlaybackService : MediaSessionService() {
      * треки откроются с новым звуком сами. Только на главном потоке.
      */
     private fun restartForReplacement(player: Player, trackId: String) {
+        // Звук трека решится заново, закреплённая ссылка прежнего звука не нужна.
+        streamLinks.drop(trackId)
         if (player.mediaItemCount == 0) return
         val state = player.playbackState
         if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) return
@@ -1029,6 +1041,9 @@ class PlaybackService : MediaSessionService() {
      * элементов очереди (перебрали всех). Сбрасывается вместе с [skips].
      */
     private var silentSkips = 0
+
+    /** Тихие перезапуски текущего трека подряд после сетевой ошибки; сбрасывается, когда трек зазвучал или сменился. */
+    private var quietRestarts = 0
 
     /** Текущий трек уже звучал: от этого зависит текст сообщения. */
     private var playedCurrent = false
@@ -1098,7 +1113,12 @@ class PlaybackService : MediaSessionService() {
      * отложенная починка даёт Media3 время снять сервис с переднего плана.
      * Ошибка трека (недоступен, формат не читается, ссылка не открылась) — сообщение и следующий
      * трек, но не больше [MAX_SKIPS] подряд; ошибка формата сначала даёт один тихий повтор как
-     * MP3. Сеть после всех повторов — пауза на месте (Play продолжит с той же секунды).
+     * MP3. Сетевая ошибка (дошла до плеера: сбои загрузки он повторяет бесконечно сам, см.
+     * [PlayLoadErrorPolicy]; сюда попадает, например, 416 при несовпадении файла с картой перемотки)
+     * — без сообщения: закрепление ссылки сбрасывается и трек тихо открывается заново с той же
+     * позиции в миллисекундах (новый экстрактор, новая карта перемотки), `playWhenReady` не
+     * трогаем, на кнопке Play остаётся спиннер. Не больше [MAX_QUIET_RESTARTS] раз подряд, пока
+     * трек не зазвучал, затем трек считается сломанным и пропускается.
      * Токен не принят — сообщение и событие [AuthEvents.relogin]. Нет звукового вывода — пауза.
      */
     private fun handleError(player: Player, error: PlaybackException) {
@@ -1111,10 +1131,14 @@ class PlaybackService : MediaSessionService() {
         // Ошибку подготовки следующего элемента Media3 сообщает, когда он уже стал текущим.
         val failedId = player.currentMediaItem?.mediaId
         // В журнал — только номер трека, код и тип: ссылок и текста исключений здесь нет.
-        Log.w(TAG, "ошибка плеера: трек $failedId, ${error.errorCodeName}, ${failure.kind}")
-        Diagnostics.event("ошибка плеера: трек $failedId, ${error.errorCodeName}, ${failure.kind}")
+        val httpCode = generateSequence<Throwable>(error) { it.cause }.take(10)
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode
+        val httpText = httpCode?.let { ", HTTP $it" } ?: ""
+        Log.w(TAG, "ошибка плеера: трек $failedId, ${error.errorCodeName}, ${failure.kind}$httpText")
+        Diagnostics.event("ошибка плеера: трек $failedId, ${error.errorCodeName}, ${failure.kind}$httpText")
         when (failure.kind) {
             FailKind.Auth -> {
+                streamLinks.clear()
                 player.pause()
                 toastLong("Вход устарел — войдите заново")
                 AuthEvents.needRelogin()
@@ -1127,10 +1151,7 @@ class PlaybackService : MediaSessionService() {
                 player.pause()
                 toastLong(stopText(failedId, failure.reason))
             }
-            FailKind.Network -> {
-                holdInPlace(player)
-                toastLong(stopText(failedId, failure.reason))
-            }
+            FailKind.Network -> reopenQuietly(player, failedId)
             FailKind.Format ->
                 if (tryMp3(failedId)) resumeCurrent(player) else skipBroken(player, failure, failedId)
             FailKind.Track -> skipBroken(player, failure, failedId)
@@ -1161,11 +1182,30 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    /** Пауза на месте: позиция сохраняется, Play откроет трек заново с той же секунды. */
-    private fun holdInPlace(player: Player) {
-        val position = player.currentPosition.coerceAtLeast(0)
-        player.pause()
-        player.seekTo(player.currentMediaItemIndex, position)
+    /**
+     * Тихий перезапуск текущего трека после сетевой ошибки: ссылка решается заново, позиция та же.
+     * Лимит исчерпан — трек считается сломанным (обычный пропуск).
+     */
+    private fun reopenQuietly(player: Player, failedId: String?) {
+        if (failedId == null || quietRestarts >= MAX_QUIET_RESTARTS) {
+            skipBroken(player, Failure(FailKind.Track, "звук трека не открылся"), failedId)
+            return
+        }
+        quietRestarts++
+        streamLinks.drop(failedId)
+        resumeCurrent(player)
+    }
+
+    /** Закрепления ссылок остаются только у текущего и следующего элемента очереди. */
+    private fun keepLinksNearCurrent(player: Player) {
+        val index = player.currentMediaItemIndex
+        val keep = HashSet<String>()
+        player.currentMediaItem?.mediaId?.let(keep::add)
+        val next = player.currentTimeline.getNextWindowIndex(index, player.repeatMode, player.shuffleModeEnabled)
+        if (next != C.INDEX_UNSET && next in 0 until player.mediaItemCount) {
+            keep.add(player.getMediaItemAt(next).mediaId)
+        }
+        streamLinks.retainOnly(keep)
     }
 
     /** Открыть текущий трек заново с той же позиции (звук продолжается, если шёл). */
@@ -1185,6 +1225,7 @@ class PlaybackService : MediaSessionService() {
         if (codec.equals("mp3", ignoreCase = true)) return false
         if (mp3Retry.size > MP3_RETRY_LIMIT) mp3Retry.clear()
         if (!mp3Retry.add(id)) return false
+        streamLinks.drop(id)
         Log.i(TAG, "повтор трека $id как MP3 после ошибки формата")
         return true
     }
@@ -1676,6 +1717,17 @@ class PlaybackService : MediaSessionService() {
      * относится к треку очереди, но показывает кодек и битрейт того потока, который играет.
      */
     private fun resolve(trackId: String): ResolvedSound {
+        // Ссылка закреплена за треком: перемотка и повторы открывают тот же файл.
+        streamLinks.get(trackId)?.let { return it }
+        val fresh = resolveFresh(trackId)
+        if (fresh is ResolvedSound.Url) streamLinks.put(trackId, fresh)
+        return fresh
+    }
+
+    /** Закреплённые за треками ссылки на звук (только память); см. [StreamLinks]. */
+    private val streamLinks = StreamLinks()
+
+    private fun resolveFresh(trackId: String): ResolvedSound {
         val token = app.tokenStore.load() ?: return ResolvedSound.Failed(StreamAuthException())
         val queued = QueueHolder.state.value.tracks.firstOrNull { it.id == trackId }
         return when (val sound = app.fckCensor.resolveSound(app.api, token, trackId, queued)) {
@@ -1845,6 +1897,9 @@ class PlaybackService : MediaSessionService() {
         /** Сколько сломанных треков подряд пропускаем (как `MAX_SKIPS` на десктопе). */
         private const val MAX_SKIPS = 5
 
+        /** Сколько тихих перезапусков трека подряд после сетевой ошибки, пока он не зазвучал. */
+        private const val MAX_QUIET_RESTARTS = 3
+
         /** Догружаем, когда впереди текущего трека осталось не больше стольких (как `TOP_UP_AHEAD`). */
         private const val TOP_UP_AHEAD = 2
 
@@ -1940,6 +1995,8 @@ class PlastinkaDataSource(
     private val context: android.content.Context,
     private val http: okhttp3.OkHttpClient,
     private val isReplacementFile: (String) -> Boolean,
+    /** Ссылка трека `plastinka://` не подошла (протухла или 416): закрепление надо сбросить. */
+    private val onBadLink: (String) -> Unit,
     private val resolve: (String) -> ResolvedSound,
 ) : androidx.media3.datasource.DataSource {
 
@@ -1965,7 +2022,17 @@ class PlastinkaDataSource(
             else -> throw TrackUnavailableException("звук трека недоступен")
         }
         inner = source
-        return source.open(dataSpec.buildUpon().setUri(android.net.Uri.parse(target)).build())
+        try {
+            return source.open(dataSpec.buildUpon().setUri(android.net.Uri.parse(target)).build())
+        } catch (e: HttpDataSource.InvalidResponseCodeException) {
+            val code = e.responseCode
+            if (dataSpec.uri.scheme == "plastinka" &&
+                (code in PlayLoadErrorPolicy.STALE_LINK_CODES || code == PlayLoadErrorPolicy.HTTP_RANGE_NOT_SATISFIABLE)
+            ) {
+                onBadLink(dataSpec.uri.toString())
+            }
+            throw e
+        }
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
