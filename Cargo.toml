@@ -98,8 +98,8 @@ debug = false
 [lints.rust]
 # Исключения с `#[allow(unsafe_code)]`: таймер перетаскивания окна в Windows
 # (src/ui/drag_pulse.rs), подключение к консоли терминала в релизе Windows
-# (`attach_console` в src/main.rs) и выбор видеокарты через переменную окружения
-# (src/ui/gpu.rs).
+# (`attach_console` в src/main.rs), выбор видеокарты через переменную окружения
+# (src/ui/gpu.rs) и обход ошибки winit с двумя мониторами (src/ui/win_dpi.rs).
 unsafe_code = "deny"
 
 # Правило проекта: в рабочем коде ничего не паникует. В тестах разрешено (см. clippy.toml).
@@ -129,13 +129,16 @@ wgpu = { version = "27.0", default-features = false, features = ["dx12"] }
 windows-native-keyring-store = "1.1.0"
 # Системный плеер: медиаклавиши и оверлей Windows (SMTC), MIT.
 souvlaki = { version = "0.9.3", default-features = false }
-# Таймер потока для кадров во время перетаскивания окна и консоль терминала
-# для команд в релизе (MIT OR Apache-2.0).
+# Таймер потока для кадров во время перетаскивания окна, окно на мониторах с
+# разным масштабом и консоль терминала для команд в релизе (MIT OR Apache-2.0).
 windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_Console",
+    "Win32_System_SystemInformation",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

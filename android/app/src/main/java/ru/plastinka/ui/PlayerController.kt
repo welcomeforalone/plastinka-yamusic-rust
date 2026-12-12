@@ -171,6 +171,8 @@ class PlayerController(val controller: MediaController) {
         source: ru.plastinka.data.HistoryContext? = null,
         /** Нажатие в списке: старт строго с нажатого трека, без перехода к следующему играбельному. */
         exact: Boolean = false,
+        /** «Моя волна по треку»: seed `track:{id}`; `null` — обычная волна. */
+        waveSeed: String? = null,
     ) {
         // Пустой список или индекс вне списка: текущую очередь не трогаем.
         if (tracks.getOrNull(startIndex) == null) return
@@ -216,7 +218,7 @@ class PlayerController(val controller: MediaController) {
                 "контроллер подключён ${controller.isConnected}",
         )
         QueueHolder.chosenId = if (isWave) null else target.id
-        QueueHolder.set(playable, index, title, isWave, source)
+        QueueHolder.set(playable, index, title, isWave, source, waveSeed)
         if (isWave) PlaybackService.waveQueued(playable.map { it.id })
         val items = playable.map(PlaybackService::mediaItemOf)
         controller.setMediaItems(items, index, 0)

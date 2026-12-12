@@ -18,6 +18,8 @@ object QueueHolder {
         val isWave: Boolean = false,
         /** Откуда очередь: для локального журнала прослушиваний. */
         val context: HistoryContext = HistoryContext.Other(""),
+        /** Волна запущена «по треку»: seed `track:{id}`; `null` — обычная «Моя волна». Подпись — [title]. */
+        val waveSeed: String? = null,
     )
 
     private val _state = MutableStateFlow(State())
@@ -69,10 +71,11 @@ object QueueHolder {
         title: String,
         isWave: Boolean = false,
         source: HistoryContext? = null,
+        waveSeed: String? = null,
     ) {
         // Источник не назван: волна или просто подпись очереди.
         val context = source ?: if (isWave) HistoryContext.Wave else HistoryContext.Other(title)
-        _state.value = State(tracks, startIndex, title, isWave, context)
+        _state.value = State(tracks, startIndex, title, isWave, context, waveSeed.takeIf { isWave })
         // Новая очередь: прежние ожидание и отметка «ничего не нашлось» не относятся к ней.
         _waveLoad.value = WaveLoad()
     }
@@ -81,6 +84,20 @@ object QueueHolder {
     fun append(tracks: List<Track>) {
         _state.value = _state.value.copy(tracks = _state.value.tracks + tracks)
         // Порция пришла: следующий трек появился.
+        if (_waveLoad.value.blocked) _waveLoad.value = WaveLoad(waiting = _waveLoad.value.waiting)
+    }
+
+    /**
+     * Вставить трек в очередь на место [index] (сдвигая остальные); индекс текущего трека
+     * пересчитывается. Порядок в плеере меняет вызывающий, этот вызов — только копия для интерфейса.
+     */
+    fun insert(index: Int, track: Track) {
+        val state = _state.value
+        val at = index.coerceIn(0, state.tracks.size)
+        val tracks = state.tracks.toMutableList().also { it.add(at, track) }
+        val current = if (state.current >= at && state.current >= 0) state.current + 1 else state.current
+        _state.value = state.copy(tracks = tracks, current = current)
+        // Новый трек появился впереди: отметка «ничего не нашлось» устарела.
         if (_waveLoad.value.blocked) _waveLoad.value = WaveLoad(waiting = _waveLoad.value.waiting)
     }
 

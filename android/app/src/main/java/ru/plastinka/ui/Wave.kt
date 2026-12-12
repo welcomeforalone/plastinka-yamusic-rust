@@ -92,6 +92,9 @@ internal fun queueSourceLabel(queue: QueueHolder.State): String = when (val c = 
     is HistoryContext.Other -> c.title.ifBlank { "Очередь" }
 }
 
+/** Название очереди «Моей волны по треку»: оно же подпись на экране волны и в плеере. */
+internal fun waveByTrackTitle(track: Track): String = "Моя волна по треку «${track.displayTitle}»"
+
 /** Подсказка при нажатии на перемешивание в волне (текст десктопа, `ui/library.rs`). */
 internal const val WAVE_NO_SHUFFLE_HINT = "В «Моей волне» перемешивания нет"
 
@@ -483,12 +486,19 @@ private fun WavePlaying(
                 // перенесён в ряд кнопок по решению пользователя.
                 Spacer(Modifier.height(20.dp))
                 // Чужая очередь: вместо настроек — источник и крестик, что запускает волну.
+                // Волна по треку: вместо настроек — «Моя волна по треку «…»» и крестик, что возвращает
+                // обычную волну; выбор настроек в листе тоже запускает обычную.
+                val byTrack = !foreign && queue.waveSeed != null
                 WaveSettingsButton(
                     model,
                     player,
                     filled = true,
-                    label = if (foreign) queueSourceLabel(queue) else null,
-                    onClose = if (foreign) ({ model.startWave(player) }) else null,
+                    label = when {
+                        foreign -> queueSourceLabel(queue)
+                        byTrack -> queue.title
+                        else -> null
+                    },
+                    onClose = if (foreign || byTrack) ({ model.startWave(player) }) else null,
                 )
                 // Не меньше 12 dp до спектра; лишняя высота первой страницы уходит в распорку.
                 Spacer(Modifier.height(12.dp))

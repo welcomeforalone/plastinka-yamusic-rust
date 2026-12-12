@@ -17,6 +17,7 @@ use iced::advanced::renderer::{self, Quad, Renderer as _};
 use iced::advanced::widget::{self, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell, overlay};
 use iced::time::Instant;
+use iced::widget::{container, scrollable};
 use iced::{
     Border, Color, Element, Event, Length, Point, Rectangle, Size, Theme, Vector, mouse, window,
 };
@@ -579,6 +580,43 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for AtLeast<'_, Message> {
         self.content
             .as_widget_mut()
             .overlay(child, layout, renderer, viewport, translation)
+    }
+}
+
+/// Вид `scrollable` в карточках: тонкая ручка без жёлоба, под курсором ярче.
+pub fn thin(_: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let active = match status {
+        scrollable::Status::Active { .. } => false,
+        scrollable::Status::Hovered {
+            is_vertical_scrollbar_hovered,
+            ..
+        } => is_vertical_scrollbar_hovered,
+        scrollable::Status::Dragged { .. } => true,
+    };
+    let rail = scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: if active {
+                theme::text_secondary()
+            } else {
+                theme::surface_4()
+            }
+            .into(),
+            border: Border::default().rounded(THUMB_WIDTH),
+        },
+    };
+    scrollable::Style {
+        container: container::Style::default(),
+        vertical_rail: rail,
+        horizontal_rail: rail,
+        gap: None,
+        auto_scroll: scrollable::AutoScroll {
+            background: theme::surface_3().into(),
+            border: Border::default().rounded(super::widgets::ROUND),
+            shadow: super::widgets::raised_shadow(),
+            icon: theme::text_primary(),
+        },
     }
 }
 

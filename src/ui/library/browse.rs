@@ -20,8 +20,8 @@ use super::pages::{
     AlbumView, ArtistView, Entry, Load, Page, Paged, PlaylistTab, PlaylistView, ShelfId, Target,
 };
 use super::{
-    App, LIST_BOTTOM, LIST_TOP, Lib, Library, Message, OVERSCAN, PAGE_SIDE, PAGE_TOP, PluginMsg,
-    ROW, Section, list_header, skeleton, state_block,
+    App, LIST_BOTTOM, LIST_TOP, Lib, Library, Message, OVERSCAN, PAGE_SIDE, PAGE_TOP, ROW, Section,
+    TrackMenuMsg, list_header, skeleton, state_block,
 };
 use crate::api::{
     self, AlbumCard, AlbumKind, AllFound, ArtistCard, ArtistRef, Best, MonthTop, PlaylistCard,
@@ -461,6 +461,8 @@ impl Library {
             .map(|uri| (Grade::Medium, uri))
             .into_iter()
             .collect();
+        // Диалоги меню трека.
+        uris.extend(self.menu_covers());
         // Вкладка «История».
         if self.section == Section::History && self.stack.is_empty() {
             uris.extend(
@@ -771,6 +773,7 @@ impl Library {
         let art = self.art_track(track);
         let ai = self.ai_track(track);
         let replaced = self.replaced(track);
+        let menu_open = self.menu_on_row(key, index);
         let shown = self.shown(track);
         let make = |hovered: bool| -> Element<'a, App> {
             container(track_cells(
@@ -791,6 +794,7 @@ impl Library {
                     link,
                     ai,
                     replaced,
+                    menu_open,
                 },
             ))
             .height(ROW)
@@ -817,7 +821,7 @@ impl Library {
         ))
         .on_press(Lib(Message::Select(key.clone(), index)))
         .on_double_click(Lib(Message::PlayFrom(key.clone(), index)))
-        .on_right_press(Lib(Message::Plugin(PluginMsg::TrackMenu(
+        .on_right_press(Lib(Message::TrackMenu(TrackMenuMsg::Open(
             key.clone(),
             index,
         ))))
@@ -2092,6 +2096,8 @@ struct Flags<'a> {
     ai: bool,
     /// Ручная замена FckCensor.
     replaced: bool,
+    /// У этой строки открыто меню трека: кнопка «…» остаётся на месте.
+    menu_open: bool,
 }
 
 fn track_cells<'a>(
@@ -2190,6 +2196,13 @@ fn track_cells<'a>(
         Style::Secondary,
         theme::text_tertiary(),
     );
+    // «…» видна при наведении и пока открыто меню этой строки; место под
+    // неё занято всегда, поэтому вёрстка не сдвигается.
+    let more: Element<'a, App> = if flags.hovered || flags.menu_open {
+        super::track_menu::more_button(key, index)
+    } else {
+        Space::new().into()
+    };
     let cells = super::columns(
         index_cell,
         cover,
@@ -2197,6 +2210,7 @@ fn track_cells<'a>(
         album_link(track, other_color),
         like,
         duration.into(),
+        more,
     );
     if available {
         cells

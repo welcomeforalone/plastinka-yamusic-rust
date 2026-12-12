@@ -204,6 +204,15 @@ impl Track {
         }
     }
 
+    /// Ссылка на трек на сайте музыки: с альбомом
+    /// `https://music.yandex.ru/album/{альбом}/track/{id}`, без него
+    /// `https://music.yandex.ru/track/{id}`. Идентификатор трека бывает
+    /// `id:альбом` — берётся часть до двоеточия. Свои загруженные треки
+    /// (идентификатор не число) ссылки не имеют. Параметров и меток нет.
+    pub fn share_url(&self) -> Option<String> {
+        share_url(&self.id, self.album_id.as_deref())
+    }
+
     /// Название с версией: «Название (Live)».
     pub fn display_title(&self) -> String {
         let title = self.title.as_deref().unwrap_or("Без названия");
@@ -327,6 +336,74 @@ async fn write_likes(
         .header(AUTHORIZATION, auth_header(token)?)
         .header("X-Yandex-Music-Client", MUSIC_CLIENT)
         .form(&[("track-ids", form)])
+        .send()
+        .await
+        .map_err(NetError::from)?;
+    check_status(response.status())
+}
+
+/// Адрес трека на сайте музыки (см. [`Track::share_url`]).
+pub fn share_url(id: &str, album_id: Option<&str>) -> Option<String> {
+    let track = id.split(':').next().filter(|part| numeric_id_text(part))?;
+    Some(
+        match album_id.map(|album| album.split(':').next().unwrap_or(album)) {
+            Some(album) if numeric_id_text(album) => {
+                format!("https://music.yandex.ru/album/{album}/track/{track}")
+            }
+            _ => format!("https://music.yandex.ru/track/{track}"),
+        },
+    )
+}
+
+/// Идентификаторы треков из «Не нравится» пользователя `uid`
+/// (`GET /users/{uid}/dislikes/tracks`, ответ того же вида, что у лайков).
+/// С фальшивым токеном (отладочный хук) список пуст.
+pub async fn fetch_disliked_ids(
+    http: &reqwest::Client,
+    token: &str,
+    uid: u64,
+) -> Result<LikedIds, ApiError> {
+    #[cfg(debug_assertions)]
+    if crate::storage::test_hooks_active() {
+        return Ok(LikedIds {
+            revision: None,
+            ids: Vec::new(),
+            unreadable: 0,
+        });
+    }
+    let response = http
+        .get(format!("{API_BASE}/users/{uid}/dislikes/tracks"))
+        .header(AUTHORIZATION, auth_header(token)?)
+        .header("X-Yandex-Music-Client", MUSIC_CLIENT)
+        .send()
+        .await
+        .map_err(NetError::from)?;
+    let status = response.status();
+    let body = response.text().await.map_err(NetError::from)?;
+    parse_liked_ids(status, &body)
+}
+
+/// Снять «Не нравится» с треков `ids`: запись в аккаунт по явному нажатию
+/// пользователя (`POST /users/{uid}/dislikes/tracks/remove`).
+pub async fn remove_disliked_tracks(
+    http: &reqwest::Client,
+    token: &str,
+    uid: u64,
+    ids: &[String],
+) -> Result<(), ApiError> {
+    if ids.is_empty() || !ids.iter().all(|id| plausible_id(id)) {
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    if crate::storage::test_hooks_active() {
+        // С фальшивым токеном в аккаунт ничего не пишем.
+        return Ok(());
+    }
+    let response = http
+        .post(format!("{API_BASE}/users/{uid}/dislikes/tracks/remove"))
+        .header(AUTHORIZATION, auth_header(token)?)
+        .header("X-Yandex-Music-Client", MUSIC_CLIENT)
+        .form(&[("track-ids", ids.join(","))])
         .send()
         .await
         .map_err(NetError::from)?;
@@ -1189,6 +1266,37 @@ mod tests {
             check_status(StatusCode::BAD_GATEWAY),
             Err(ApiError::Server(502))
         ));
+    }
+
+    #[test]
+    fn share_link_uses_album_and_cuts_the_id() {
+        assert_eq!(
+            share_url("123", Some("456")).as_deref(),
+            Some("https://music.yandex.ru/album/456/track/123")
+        );
+        // Идентификатор «id:альбом» — в ссылку идёт часть до двоеточия.
+        assert_eq!(
+            share_url("123:456", Some("456")).as_deref(),
+            Some("https://music.yandex.ru/album/456/track/123")
+        );
+        assert_eq!(
+            share_url("123:456", None).as_deref(),
+            Some("https://music.yandex.ru/track/123")
+        );
+        // Непохожий на число альбом отбрасывается, ссылка остаётся.
+        assert_eq!(
+            share_url("123", Some("abc")).as_deref(),
+            Some("https://music.yandex.ru/track/123")
+        );
+    }
+
+    #[test]
+    fn own_uploads_have_no_link() {
+        let uuid = "0f6c8a5e-1b2c-4d3e-9f00-123456789abc";
+        assert_eq!(share_url(uuid, Some("5")), None);
+        assert_eq!(share_url("", None), None);
+        assert_eq!(share_url("abc:1", None), None);
+        assert_eq!(share_url(":5", Some("1")), None);
     }
 
     #[test]

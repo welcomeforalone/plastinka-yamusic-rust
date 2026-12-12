@@ -26,7 +26,13 @@ import java.io.File
 import java.util.concurrent.Executors
 
 /** Сессия «Моей волны», нужная, чтобы продолжить её после перезапуска (идентификаторы, не секреты). */
-data class WaveSnap(val session: String?, val batchId: String?, val from: String?)
+data class WaveSnap(
+    val session: String?,
+    val batchId: String?,
+    val from: String?,
+    /** Seed «Моей волны по треку» (`track:{id}`); `null` — обычная волна с настройками. */
+    val seed: String? = null,
+)
 
 /**
  * Снимок очереди для продолжения с кнопки наушников, когда приложение закрыто. Только метаданные
@@ -106,6 +112,7 @@ object QueueSnapshotStore {
                     w.session?.let { put("session", it) }
                     w.batchId?.let { put("batchId", it) }
                     w.from?.let { put("from", it) }
+                    w.seed?.let { put("seed", it) }
                 },
             )
         }
@@ -130,7 +137,12 @@ object QueueSnapshotStore {
                 context = decodeContext(root["context"]),
                 isWave = isWave,
                 wave = if (isWave) {
-                    WaveSnap(waveObj?.get("session").str(), waveObj?.get("batchId").str(), waveObj?.get("from").str())
+                    WaveSnap(
+                        waveObj?.get("session").str(),
+                        waveObj?.get("batchId").str(),
+                        waveObj?.get("from").str(),
+                        waveObj?.get("seed").str(),
+                    )
                 } else {
                     null
                 },
@@ -201,6 +213,7 @@ object QueueSnapshotStore {
         }
         if (t.explicit) put("explicit", true)
         if (t.clean) put("clean", true)
+        if (t.userQueued) put("user", true)
         t.version?.let { put("version", it) }
         t.lyrics?.let { l -> put("lyrics", buildJsonObject { put("synced", l.synced); put("text", l.text) }) }
     }
@@ -237,6 +250,7 @@ object QueueSnapshotStore {
             clean = o["clean"].bool() ?: false,
             version = o["version"].str(),
             lyrics = lyrics,
+            userQueued = o["user"].bool() ?: false,
         )
     }
 

@@ -173,6 +173,8 @@ private fun MainScreen(library: LibraryUi, model: AppViewModel) {
 
     val queue by QueueHolder.state.collectAsStateWithLifecycle()
     var showPlayer by remember { mutableStateOf(false) }
+    // «Показать текст песни» из меню трека: плеер открывается сразу с текстом.
+    var lyricsPending by remember { mutableStateOf(false) }
     val hasTrack = queue.currentTrack() != null
     // Очередь опустела: полноэкранный плеер закрывается, а не остаётся пустым слоем.
     LaunchedEffect(hasTrack) { if (!hasTrack) showPlayer = false }
@@ -247,7 +249,14 @@ private fun MainScreen(library: LibraryUi, model: AppViewModel) {
         selectTab(target)
         showPlayer = false
     }
-    androidx.compose.runtime.CompositionLocalProvider(LocalOpenRoute provides openRoute) {
+    androidx.compose.runtime.CompositionLocalProvider(
+        LocalOpenRoute provides openRoute,
+        LocalAppModel provides model,
+        LocalOpenCurrentLyrics provides {
+            lyricsPending = true
+            showPlayer = true
+        },
+    ) {
         Box(Modifier.fillMaxSize().background(Pl.bg)) {
             Column(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f).fillMaxWidth().statusBarsPadding()) {
@@ -329,6 +338,8 @@ private fun MainScreen(library: LibraryUi, model: AppViewModel) {
                         player = player,
                         model = model,
                         onClose = { showPlayer = false },
+                        lyricsPending = lyricsPending,
+                        onLyricsShown = { lyricsPending = false },
                         backEnabled = transition.targetState == EnterExitState.Visible,
                         onMiniPlayer = if (pipSupported) {
                             { Pip.enter(activity, playing, likedNow) }

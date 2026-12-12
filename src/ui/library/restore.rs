@@ -297,6 +297,7 @@ mod tests {
             wave: Some(queue_store::WaveState {
                 items,
                 repeat_one: false,
+                seed: None,
             }),
             ..snapshot(library, count, index)
         }

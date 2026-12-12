@@ -4,6 +4,11 @@
 //! Источник никогда не ждёт: нет данных — отдаёт тишину. Пауза, громкость и
 //! остановка меняются плавно, без щелчков. После тишины звук продолжается,
 //! только когда в очереди есть запас: иначе он рвался бы на кусочки.
+//!
+//! Сеанс не привязан к звуковому устройству: к микшеру устройства его
+//! подключает [`Outlet`]. Устройство пропало (сменили наушники) — розетка
+//! отключает источник, очередь и позиция остаются, а новое устройство
+//! подхватывает тот же сеанс с того же места.
 
 use std::collections::VecDeque;
 use std::num::NonZero;
@@ -12,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rodio::Source;
+use rodio::mixer::Mixer;
 
 use super::buffer::StreamBuffer;
 use super::eq::{EqControl, Equalizer};
@@ -163,6 +169,8 @@ pub struct Shared {
     /// Декодер разобрал заголовок. До этого чтение не прерываем: перемотку
     /// он выполнит сам, когда начнёт декодировать.
     decoding: AtomicBool,
+    /// Звукового устройства сейчас нет: трек ждёт, позиция стоит.
+    no_device: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -200,6 +208,7 @@ impl Shared {
             starved: AtomicBool::new(true),
             started: AtomicBool::new(false),
             decoding: AtomicBool::new(false),
+            no_device: AtomicBool::new(false),
         })
     }
 
@@ -246,10 +255,11 @@ impl Shared {
         queue.base.saturating_add(played.unwrap_or_default())
     }
 
-    /// Звука нет, хотя он должен идти: ждём сеть или перемотку.
+    /// Звука нет, хотя он должен идти: ждём сеть, перемотку или устройство.
     pub fn buffering(&self) -> bool {
         !self.paused.load(Ordering::SeqCst)
-            && (lock(&self.seek).is_some()
+            && (self.no_device.load(Ordering::SeqCst)
+                || lock(&self.seek).is_some()
                 || !self.started.load(Ordering::SeqCst)
                 || self.starved.load(Ordering::SeqCst))
     }
@@ -364,6 +374,9 @@ pub struct Output {
     ready: bool,
     /// Сколько отсчётов нужно в очереди, чтобы начать.
     prebuffer: usize,
+    /// Розетка отключила источник (устройство пропало): он заканчивается,
+    /// не трогая очередь, а сеанс подхватит новый источник.
+    detached: Arc<AtomicBool>,
 }
 
 impl Output {
@@ -387,7 +400,14 @@ impl Output {
             silent: true,
             ready: false,
             prebuffer,
+            detached: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Источник кончится, когда флаг поднимут.
+    fn with_detach(mut self, detached: Arc<AtomicBool>) -> Self {
+        self.detached = detached;
+        self
     }
 
     fn target(&self) -> f32 {
@@ -409,6 +429,10 @@ impl Output {
     /// Новая порция. `false` — источник закончился.
     fn refill(&mut self) -> bool {
         self.pos = 0;
+        // Устройство пропало: очередь остаётся для нового источника.
+        if self.detached.load(Ordering::SeqCst) {
+            return false;
+        }
         // Трек остановили: доигрываем остаток очереди, пока звук затихает.
         let stopped = self.shared.stopped.load(Ordering::Relaxed);
         if stopped && (self.gain <= 0.0 || self.silent) {
@@ -510,6 +534,85 @@ impl Source for Output {
 
     fn total_duration(&self) -> Option<Duration> {
         None
+    }
+}
+
+/// Розетка сеанса: связывает его со звуковым устройством, которое может
+/// появляться и пропадать. Декодер сообщает формат ([`Outlet::announce`]),
+/// плеер подключает микшер устройства ([`Outlet::connect`]) и отключает его
+/// при потере ([`Outlet::disconnect`]). В микшере живёт не больше одного
+/// источника сеанса. Если трек уже доигран или остановлен, источник не
+/// создаётся.
+pub struct Outlet {
+    shared: Arc<Shared>,
+    state: Mutex<OutletState>,
+}
+
+#[derive(Default)]
+struct OutletState {
+    mixer: Option<Mixer>,
+    /// Каналы и частота, когда декодер их узнал.
+    format: Option<(NonZero<u16>, NonZero<u32>)>,
+    /// Флаг отключения текущего источника в микшере.
+    attached: Option<Arc<AtomicBool>>,
+}
+
+impl OutletState {
+    /// Прежний источник заканчивается.
+    fn detach(&mut self) {
+        if let Some(flag) = self.attached.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Добавляет источник в микшер, если есть что и куда добавлять.
+    fn attach(&mut self, shared: &Arc<Shared>) {
+        self.detach();
+        let (Some(mixer), Some((channels, rate))) = (&self.mixer, self.format) else {
+            return;
+        };
+        if shared.drained.load(Ordering::SeqCst) || shared.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        mixer.add(Output::new(shared.clone(), channels, rate).with_detach(flag.clone()));
+        self.attached = Some(flag);
+    }
+}
+
+impl Outlet {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self {
+            shared,
+            state: Mutex::new(OutletState::default()),
+        }
+    }
+
+    /// Декодер узнал формат: запоминаем, а если устройство уже подключено,
+    /// сразу начинаем играть.
+    pub fn announce(&self, channels: NonZero<u16>, rate: NonZero<u32>) {
+        let mut state = lock(&self.state);
+        state.format = Some((channels, rate));
+        if state.mixer.is_some() {
+            state.attach(&self.shared);
+        }
+    }
+
+    /// Подключено устройство: сеанс играет в его микшер с того же места.
+    pub fn connect(&self, mixer: Mixer) {
+        let mut state = lock(&self.state);
+        state.detach();
+        state.mixer = Some(mixer);
+        self.shared.no_device.store(false, Ordering::SeqCst);
+        state.attach(&self.shared);
+    }
+
+    /// Устройства нет: сеанс ждёт, очередь и позиция сохраняются.
+    pub fn disconnect(&self) {
+        let mut state = lock(&self.state);
+        state.detach();
+        state.mixer = None;
+        self.shared.no_device.store(true, Ordering::SeqCst);
     }
 }
 
@@ -652,6 +755,165 @@ mod tests {
         let samples: Vec<f32> = out.by_ref().take(5000).collect();
         let last = samples.last().copied().unwrap_or(0.0);
         assert!((last - 0.501).abs() < 0.01, "{last}");
+    }
+
+    fn nz16(value: u16) -> NonZero<u16> {
+        NonZero::new(value).unwrap()
+    }
+
+    fn nz32(value: u32) -> NonZero<u32> {
+        NonZero::new(value).unwrap()
+    }
+
+    /// Микшер «устройства» с заданной частотой и его источник.
+    fn device(rate: u32) -> (Mixer, rodio::mixer::MixerSource) {
+        rodio::mixer::mixer(nz16(2), nz32(rate))
+    }
+
+    /// Забирает звук из «устройства», пока не выполнится условие.
+    fn pull(source: &mut rodio::mixer::MixerSource, limit: usize, done: impl Fn() -> bool) {
+        for _ in 0..limit {
+            if done() {
+                return;
+            }
+            let _ = source.next();
+        }
+    }
+
+    /// Устройство сменилось на другое (с другой частотой): позиция не
+    /// сбросилась, трек доигрывает до конца.
+    #[test]
+    fn session_survives_device_change() {
+        let shared = shared();
+        shared.set_rate(1000);
+        shared.push(&vec![1.0; 20_000]);
+        shared.finish();
+        let outlet = Outlet::new(shared.clone());
+        let (first, mut first_source) = device(1000);
+        outlet.connect(first);
+        outlet.announce(nz16(2), nz32(1000));
+        pull(&mut first_source, 6000, || {
+            shared.position() >= Duration::from_secs(2)
+        });
+        let before = shared.position();
+        assert!(before >= Duration::from_secs(2), "{before:?}");
+        assert!(!shared.buffering());
+        // Устройство пропало: источник заканчивается, трек ждёт.
+        outlet.disconnect();
+        assert!(shared.buffering());
+        pull(&mut first_source, 5000, || false);
+        let stuck = shared.position();
+        assert!(stuck >= before && stuck < before + Duration::from_millis(100));
+        assert!(!shared.finished());
+        pull(&mut first_source, 5000, || false);
+        assert_eq!(shared.position(), stuck);
+        // Появилось другое устройство с другой частотой.
+        let (second, mut second_source) = device(2000);
+        outlet.connect(second);
+        pull(&mut second_source, 100_000, || shared.finished());
+        assert!(shared.finished());
+        assert!(shared.position() >= stuck);
+        assert!(shared.position() >= Duration::from_secs(9));
+    }
+
+    /// Формат объявлен до подключения микшера и наоборот: источник один.
+    #[test]
+    fn format_and_mixer_in_any_order() {
+        for announce_first in [true, false] {
+            let shared = shared();
+            shared.set_rate(1000);
+            shared.push(&vec![1.0; 4000]);
+            let outlet = Outlet::new(shared.clone());
+            let (mixer, mut source) = device(1000);
+            if announce_first {
+                outlet.announce(nz16(2), nz32(1000));
+                assert!(lock(&outlet.state).attached.is_none());
+                outlet.connect(mixer);
+            } else {
+                outlet.connect(mixer);
+                assert!(lock(&outlet.state).attached.is_none());
+                outlet.announce(nz16(2), nz32(1000));
+            }
+            assert!(lock(&outlet.state).attached.is_some());
+            pull(&mut source, 3000, || shared.queued() < 4000);
+            assert!(shared.queued() < 4000, "{announce_first}");
+        }
+    }
+
+    /// Без устройства трек ждёт, на паузе — нет.
+    #[test]
+    fn buffering_without_device_but_not_when_paused() {
+        let shared = shared();
+        shared.set_rate(1000);
+        shared.push(&vec![1.0; 4000]);
+        let outlet = Outlet::new(shared.clone());
+        let (mixer, mut source) = device(1000);
+        outlet.connect(mixer);
+        outlet.announce(nz16(2), nz32(1000));
+        pull(&mut source, 3000, || {
+            shared.position() > Duration::from_millis(500)
+        });
+        assert!(!shared.buffering());
+        outlet.disconnect();
+        assert!(shared.buffering());
+        shared.set_paused(true);
+        assert!(!shared.buffering());
+        shared.set_paused(false);
+        assert!(shared.buffering());
+    }
+
+    /// Устройство вернулось после конца декодирования с остатком очереди:
+    /// остаток доигрывается, трек заканчивается, а не виснет.
+    #[test]
+    fn device_returns_after_decoder_finished() {
+        let shared = shared();
+        shared.set_rate(1000);
+        let outlet = Outlet::new(shared.clone());
+        outlet.announce(nz16(2), nz32(1000));
+        shared.push(&vec![1.0; 600]);
+        shared.finish();
+        outlet.disconnect();
+        assert!(!shared.finished());
+        assert_eq!(shared.queued(), 600);
+        let (mixer, mut source) = device(1000);
+        outlet.connect(mixer);
+        pull(&mut source, 10_000, || shared.finished());
+        assert!(shared.finished());
+        assert_eq!(shared.queued(), 0);
+        assert_eq!(shared.position(), Duration::from_millis(300));
+    }
+
+    /// Пустая очередь и конец данных: новый источник сам ставит «доиграно».
+    #[test]
+    fn device_returns_with_empty_finished_queue() {
+        let shared = shared();
+        shared.set_rate(1000);
+        let outlet = Outlet::new(shared.clone());
+        outlet.announce(nz16(2), nz32(1000));
+        shared.finish();
+        let (mixer, mut source) = device(1000);
+        outlet.connect(mixer);
+        pull(&mut source, 1000, || shared.finished());
+        assert!(shared.finished());
+    }
+
+    /// Доигранному или остановленному сеансу источник не добавляется.
+    #[test]
+    fn no_source_for_drained_or_stopped_session() {
+        let shared = shared();
+        let outlet = Outlet::new(shared.clone());
+        outlet.announce(nz16(2), nz32(1000));
+        shared.drained.store(true, Ordering::SeqCst);
+        let (mixer, _source) = device(1000);
+        outlet.connect(mixer);
+        assert!(lock(&outlet.state).attached.is_none());
+        let shared = self::shared();
+        let outlet = Outlet::new(shared.clone());
+        outlet.announce(nz16(2), nz32(1000));
+        shared.stop();
+        let (mixer, _source) = device(1000);
+        outlet.connect(mixer);
+        assert!(lock(&outlet.state).attached.is_none());
     }
 
     #[test]

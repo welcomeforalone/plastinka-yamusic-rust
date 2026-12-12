@@ -85,9 +85,15 @@ pub enum WaveEvent {
 }
 
 /// Тело `POST /rotor/session/new`: seeds по настройкам волны.
+#[cfg(test)]
 fn new_session_body(settings: &WaveSettings) -> Value {
+    session_body(&settings.seeds())
+}
+
+/// Тело `POST /rotor/session/new` с готовыми seeds.
+fn session_body(seeds: &[String]) -> Value {
     json!({
-        "seeds": settings.seeds(),
+        "seeds": seeds,
         "queue": [],
         "includeTracksInResponse": true,
         "includeWaveModel": true,
@@ -103,7 +109,25 @@ pub async fn start_wave(
     token: &str,
     settings: &WaveSettings,
 ) -> Result<WaveBatch, ApiError> {
-    let body = new_session_body(settings);
+    start_wave_seeds(http, token, &settings.seeds()).await
+}
+
+/// Seed «Моей волны по треку»: `track:{id}`. Идентификатор — часть до
+/// двоеточия (`id:albumId` в seed не нужен); не число — `None`.
+pub fn track_seed(track_id: &str) -> Option<String> {
+    let id = track_id.split(':').next()?;
+    let valid = (1..=20).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit());
+    valid.then(|| format!("track:{id}"))
+}
+
+/// Запускает волну с произвольными seeds (волна по треку) и возвращает
+/// первую порцию. В аккаунт ничего не пишется.
+pub async fn start_wave_seeds(
+    http: &reqwest::Client,
+    token: &str,
+    seeds: &[String],
+) -> Result<WaveBatch, ApiError> {
+    let body = session_body(seeds);
     let (status, text) = send(http, token, "rotor/session/new", &body, Call::New).await?;
     match parse_batch(status, &text, None)? {
         WaveTracks::Batch(batch) => Ok(batch),
@@ -608,6 +632,18 @@ mod tests {
             WaveTracks::Batch(batch) => batch,
             WaveTracks::Expired => panic!("ожидалась порция"),
         }
+    }
+
+    #[test]
+    fn track_seed_takes_the_numeric_part() {
+        assert_eq!(track_seed("123").as_deref(), Some("track:123"));
+        assert_eq!(track_seed("123:456").as_deref(), Some("track:123"));
+        assert_eq!(track_seed("abc"), None);
+        assert_eq!(track_seed(""), None);
+        assert_eq!(
+            session_body(&["track:5".to_owned()])["seeds"],
+            json!(["track:5"])
+        );
     }
 
     #[test]

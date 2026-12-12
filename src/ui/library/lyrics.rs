@@ -17,6 +17,7 @@ use super::super::lyrics_view::{Anchor, Colors, lyrics_view};
 use super::super::theme::{self, Style};
 use super::super::widgets::{self, Kind, Size};
 use super::{App, Effect, Lib, Library, Message};
+use crate::api::Track;
 use crate::lyrics::{self, Lyrics, LyricsError, Outcome, Request};
 
 /// Ширина панели.
@@ -226,6 +227,47 @@ impl Library {
             duration: shown.duration,
             hint,
         })
+    }
+
+    /// Загрузка текста для `track` без панели (диалог меню трека): источники
+    /// и настройки те же, что у панели. `done` превращает ответ в сообщение.
+    /// `None` — сетевого соединения нет.
+    pub(super) fn lyrics_task_for(
+        &self,
+        track: &Track,
+        done: impl Fn(Result<Outcome, LyricsError>) -> Message + Send + 'static,
+    ) -> Option<Task<Message>> {
+        let http = self.http.clone()?;
+        let shown = self.shown(track);
+        let (track_id, hint) = self.lyrics_source(track);
+        let request = Request {
+            track_id,
+            title: shown.title.clone().unwrap_or_default(),
+            artist: shown
+                .artists
+                .first()
+                .map(|artist| artist.name.clone())
+                .unwrap_or_default(),
+            album: shown.album_title.clone(),
+            duration: shown.duration,
+            hint,
+        };
+        let token = self.token.clone();
+        let lrclib = self.lyrics.lrclib;
+        let genius = self.lyrics.genius.then(|| self.lyrics.genius_token.clone());
+        Some(Task::perform(
+            async move {
+                lyrics::load(
+                    &http,
+                    &token.access_token,
+                    &request,
+                    lrclib,
+                    genius.as_deref(),
+                )
+                .await
+            },
+            done,
+        ))
     }
 
     /// Запускает загрузку текста, если он виден и ещё не запрошен. Зовётся

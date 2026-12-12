@@ -49,6 +49,29 @@ pub enum ListKey {
     Restored,
 }
 
+impl ListKey {
+    /// Ключ очереди после вставки в неё трека: очередь больше не совпадает
+    /// со списком на экране, поэтому она отвязывается (иначе подсветка
+    /// играющей строки поедет). У волны, восстановленной очереди, истории и
+    /// ведомого «Слушать вместе» ключ прежний.
+    pub fn after_insert(&self) -> Self {
+        match self {
+            Self::Liked
+            | Self::LikedFound(_)
+            | Self::Album(_)
+            | Self::Playlist(_)
+            | Self::ArtistPopular(_)
+            | Self::ArtistTracks(_)
+            | Self::TopTracks(_)
+            | Self::SearchTracks(_)
+            | Self::SearchAll(_)
+            | Self::SearchBest(_)
+            | Self::Detached => Self::Detached,
+            Self::Wave | Self::Remote | Self::History | Self::Restored => self.clone(),
+        }
+    }
+}
+
 /// Простой генератор xorshift: для перемешивания его хватает.
 pub struct Rng(u64);
 
@@ -171,6 +194,80 @@ impl Queue {
             fresh.swap(i, j);
         }
         self.order.extend(fresh);
+    }
+
+    /// Вставляет `track` по номеру `at`: номера в порядке перемешивания и
+    /// номер текущего трека сдвигаются вместе со списком. Список общий со
+    /// страницей (`Arc`), поэтому он копируется, а не меняется на месте.
+    fn insert_at(&mut self, at: usize, track: Track) {
+        let was_empty = self.tracks.is_empty();
+        let tracks = Arc::make_mut(&mut self.tracks);
+        let at = at.min(tracks.len());
+        tracks.insert(at, track);
+        for index in &mut self.order {
+            if *index >= at {
+                *index += 1;
+            }
+        }
+        if !was_empty && at <= self.current {
+            self.current += 1;
+        }
+    }
+
+    /// При перемешивании у очереди должен быть порядок с текущим треком:
+    /// иначе вставленный трек потом встал бы в него случайно.
+    fn ensure_order(&mut self, shuffle: bool, rng: &mut Rng, playable: &dyn Fn(&Track) -> bool) {
+        if shuffle && !self.order.contains(&self.current) {
+            self.shuffle(Some(self.current), rng, playable);
+        }
+    }
+
+    /// «Играть следующим»: трек встаёт сразу за играющим, а при
+    /// перемешивании — сразу за ним в порядке перемешивания. Текущий трек не
+    /// меняется. Возвращает номер вставленного трека в списке.
+    pub fn insert_next(
+        &mut self,
+        track: Track,
+        shuffle: bool,
+        rng: &mut Rng,
+        playable: &dyn Fn(&Track) -> bool,
+    ) -> usize {
+        self.ensure_order(shuffle, rng, playable);
+        let usable = playable(&track);
+        let at = if self.tracks.is_empty() {
+            0
+        } else {
+            self.current.saturating_add(1)
+        };
+        self.insert_at(at, track);
+        if usable && !self.order.is_empty() {
+            let place = self
+                .order
+                .iter()
+                .position(|index| *index == self.current)
+                .map_or(self.order.len(), |place| place + 1);
+            self.order.insert(place, at);
+        }
+        at
+    }
+
+    /// «В конец очереди»: в конец списка и в конец порядка перемешивания.
+    /// Возвращает номер вставленного трека.
+    pub fn insert_last(
+        &mut self,
+        track: Track,
+        shuffle: bool,
+        rng: &mut Rng,
+        playable: &dyn Fn(&Track) -> bool,
+    ) -> usize {
+        self.ensure_order(shuffle, rng, playable);
+        let usable = playable(&track);
+        let at = self.tracks.len();
+        self.insert_at(at, track);
+        if usable && !self.order.is_empty() {
+            self.order.push(at);
+        }
+        at
     }
 
     /// Какие треки пойдут после текущего (до `limit`): по порядку
@@ -319,6 +416,145 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    fn one(id: &str) -> Track {
+        Track {
+            id: id.to_owned(),
+            ..tracks(&[true]).first().cloned().unwrap()
+        }
+    }
+
+    fn ids(queue: &Queue) -> Vec<String> {
+        queue.tracks.iter().map(|track| track.id.clone()).collect()
+    }
+
+    /// Порядок перемешивания — перестановка номеров всех доступных треков.
+    fn order_is_complete(queue: &Queue) -> bool {
+        let mut order = queue.order.clone();
+        order.sort_unstable();
+        let all: Vec<usize> = (0..queue.tracks.len())
+            .filter(|index| queue.available(*index, &ok))
+            .collect();
+        order == all
+    }
+
+    #[test]
+    fn insert_next_goes_right_after_the_current_track() {
+        let mut rng = Rng::seeded(3);
+        let list = Arc::new(vec![one("a"), one("b"), one("c")]);
+        let mut queue = Queue::new(ListKey::Album(1), list.clone(), 1);
+        let at = queue.insert_next(one("x"), false, &mut rng, &ok);
+        assert_eq!(at, 2);
+        assert_eq!(ids(&queue), ["a", "b", "x", "c"]);
+        assert_eq!(queue.current, 1);
+        assert_eq!(queue.upcoming(false, &ok, 10), vec![2, 3]);
+        // Список страницы остался как был.
+        assert_eq!(list.len(), 3);
+    }
+
+    #[test]
+    fn insert_when_the_last_track_plays() {
+        let mut rng = Rng::seeded(3);
+        let mut queue = Queue::new(ListKey::Liked, Arc::new(vec![one("a"), one("b")]), 1);
+        assert_eq!(queue.insert_next(one("x"), false, &mut rng, &ok), 2);
+        assert_eq!(ids(&queue), ["a", "b", "x"]);
+        assert_eq!(queue.insert_last(one("y"), false, &mut rng, &ok), 3);
+        assert_eq!(ids(&queue), ["a", "b", "x", "y"]);
+        assert_eq!(queue.current, 1);
+        assert_eq!(queue.upcoming(false, &ok, 10), vec![2, 3]);
+        // Повтор списка: после последнего идёт первый.
+        assert_eq!(
+            queue.neighbour(3, true, false, true, &mut rng, &ok),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn insert_last_goes_to_the_end_of_the_list() {
+        let mut rng = Rng::seeded(3);
+        let mut queue = Queue::new(ListKey::Liked, tracks(&[true, true, true]), 0);
+        queue.insert_last(one("x"), false, &mut rng, &ok);
+        assert_eq!(queue.tracks.len(), 4);
+        assert_eq!(queue.upcoming(false, &ok, 10), vec![1, 2, 3]);
+        assert_eq!(queue.tracks.last().map(|t| t.id.as_str()), Some("x"));
+    }
+
+    #[test]
+    fn shuffled_insert_next_is_next_in_the_order() {
+        let mut rng = Rng::seeded(11);
+        let mut queue = Queue::new(ListKey::Album(1), tracks(&[true; 6]), 2);
+        queue.shuffle(Some(2), &mut rng, &ok);
+        let at = queue.insert_next(one("x"), true, &mut rng, &ok);
+        assert_eq!(queue.upcoming(true, &ok, 1), vec![at]);
+        assert!(order_is_complete(&queue));
+        assert_eq!(queue.current, 2);
+        // Следующий по кругу порядка действительно идёт после текущего.
+        assert_eq!(
+            queue.neighbour(2, true, true, false, &mut rng, &ok),
+            Some(at)
+        );
+    }
+
+    #[test]
+    fn shuffled_insert_builds_the_order_first() {
+        let mut rng = Rng::seeded(5);
+        // Порядка ещё нет (перемешивание включили на ходу).
+        let mut queue = Queue::new(ListKey::Album(1), tracks(&[true; 5]), 3);
+        let at = queue.insert_next(one("x"), true, &mut rng, &ok);
+        assert_eq!(queue.upcoming(true, &ok, 1), vec![at]);
+        assert!(order_is_complete(&queue));
+        let mut other = Queue::new(ListKey::Album(1), tracks(&[true; 5]), 3);
+        let last = other.insert_last(one("y"), true, &mut rng, &ok);
+        assert_eq!(other.upcoming(true, &ok, 10).last().copied(), Some(last));
+        assert!(order_is_complete(&other));
+    }
+
+    #[test]
+    fn shuffled_insert_last_goes_to_the_end_of_the_order() {
+        let mut rng = Rng::seeded(9);
+        let mut queue = Queue::new(ListKey::Album(1), tracks(&[true; 6]), 0);
+        queue.shuffle(Some(0), &mut rng, &ok);
+        let at = queue.insert_last(one("x"), true, &mut rng, &ok);
+        assert_eq!(queue.upcoming(true, &ok, 10).last().copied(), Some(at));
+        assert_eq!(queue.order.len(), 7);
+        assert!(order_is_complete(&queue));
+    }
+
+    #[test]
+    fn unplayable_track_stays_out_of_the_order() {
+        let mut rng = Rng::seeded(2);
+        let mut queue = Queue::new(ListKey::Album(1), tracks(&[true; 3]), 0);
+        queue.shuffle(Some(0), &mut rng, &ok);
+        let mut gone = one("g");
+        gone.available = false;
+        queue.insert_next(gone, true, &mut rng, &ok);
+        assert_eq!(queue.order.len(), 3);
+        assert!(order_is_complete(&queue));
+    }
+
+    #[test]
+    fn insert_into_an_empty_queue_keeps_current_at_zero() {
+        let mut rng = Rng::seeded(2);
+        let mut queue = Queue::new(ListKey::Detached, Arc::new(Vec::new()), 0);
+        assert_eq!(queue.insert_next(one("x"), false, &mut rng, &ok), 0);
+        assert_eq!(queue.current, 0);
+        assert_eq!(queue.track().map(|t| t.id.as_str()), Some("x"));
+    }
+
+    #[test]
+    fn editing_unbinds_only_list_queues() {
+        assert_eq!(ListKey::Album(4).after_insert(), ListKey::Detached);
+        assert_eq!(ListKey::Liked.after_insert(), ListKey::Detached);
+        assert_eq!(
+            ListKey::LikedFound("a".to_owned()).after_insert(),
+            ListKey::Detached
+        );
+        assert_eq!(ListKey::SearchBest(1).after_insert(), ListKey::Detached);
+        assert_eq!(ListKey::Wave.after_insert(), ListKey::Wave);
+        assert_eq!(ListKey::Remote.after_insert(), ListKey::Remote);
+        assert_eq!(ListKey::Restored.after_insert(), ListKey::Restored);
+        assert_eq!(ListKey::History.after_insert(), ListKey::History);
     }
 
     #[test]

@@ -9,8 +9,10 @@ mod catalog;
 mod history;
 mod lyrics;
 mod play_audio;
+mod playlist_edit;
 mod rotor;
 mod stream;
+mod track_details;
 mod track_meta;
 mod tracks;
 mod wave_settings;
@@ -31,7 +33,7 @@ pub use catalog::{
     MonthTop, MyAlbums, MyArtists, MyPlaylists, Page, Playlist, PlaylistCard, SEARCH_LAST_PAGE,
     SearchKind, SearchResult, TopArtist, Trend, compact_number, fetch_album, fetch_artist,
     fetch_artist_tracks, fetch_month_top, fetch_my_albums, fetch_my_artists, fetch_my_playlists,
-    fetch_playlist, search, set_artist_liked, total_duration,
+    fetch_own_playlists, fetch_playlist, search, set_artist_liked, total_duration,
 };
 #[cfg(debug_assertions)]
 pub use history::history_check;
@@ -41,19 +43,21 @@ pub use history::{
 pub(crate) use history::{civil_from_days, days_from_civil, parse_date};
 pub use lyrics::{LyricsFormat, fetch_lyrics_text};
 pub use play_audio::{PlayReport, Tracker as PlayTracker, new_play_id, send_quietly};
+pub use playlist_edit::{Added, add_to_playlist, create_playlist};
 pub use rotor::{
     QUEUE_LEN, WaveBatch, WaveColors, WaveEvent, WaveTrack, WaveTracks, fetch_activities,
-    fetch_wave_tracks, queue_id, send_wave_feedback, start_wave,
+    fetch_wave_tracks, queue_id, send_wave_feedback, start_wave, start_wave_seeds, track_seed,
 };
 pub use stream::{
     AudioQuality, Codec, StreamError, StreamInfo, StreamSource, fetch_mp3_source,
     fetch_stream_source,
 };
+pub use track_details::{TrackDetails, fetch_track_details};
 pub use track_meta::{TrackMeta, fetch_track_meta};
 pub use tracks::{
     ArtistRef, LikedIds, Loudness, LyricsInfo, TRACKS_BATCH, Track, Warning, add_disliked_tracks,
-    add_liked_tracks, artists_text, fetch_liked_ids, fetch_tracks, normalization_gain,
-    remove_liked_tracks,
+    add_liked_tracks, artists_text, fetch_disliked_ids, fetch_liked_ids, fetch_tracks,
+    normalization_gain, remove_disliked_tracks, remove_liked_tracks,
 };
 pub(crate) use tracks::{clean, numeric_id, parse_artist_refs, plausible_id};
 pub use wave_settings::{Activity, Diversity, Language, Mood, WaveSettings};

@@ -25,6 +25,10 @@ use crate::{APP_NAME, DISCLAIMER};
 
 /// Где оформить подписку.
 const PLUS_URL: &str = "https://plus.yandex.ru";
+/// Поля внутри карточки диалога.
+const CARD_PAD: f32 = 24.0;
+/// Просвет между карточкой и краем окна, не меньше.
+const CARD_GAP: f32 = 16.0;
 
 // ---------------------------------------------------------------- состояние
 
@@ -665,6 +669,7 @@ pub fn dialog<'a>(
     shown: f32,
     interactive: bool,
     detail: &str,
+    window: iced::Size,
 ) -> Element<'a, Message> {
     let body: Element<'a, Message> = match dialog {
         Dialog::Licenses => licenses(),
@@ -673,17 +678,24 @@ pub fn dialog<'a>(
         Dialog::SloplessConsent => slopless_consent(),
         Dialog::ConfirmListenReset => confirm_listen_reset(),
         Dialog::ConfirmListenRestore => confirm_listen_restore(detail.to_owned()),
-        Dialog::WhatsNew => whats_new(),
+        Dialog::WhatsNew => whats_new(window.height),
+    };
+    // У «Что нового» поля внутри: список идёт до края карточки, и его полоса
+    // прокрутки не сужает текст с одной стороны.
+    let (width, side) = match dialog {
+        Dialog::WhatsNew => (520.0, 0.0),
+        _ => (460.0, CARD_PAD),
     };
     let close = right(widgets::icon_button(
         Icon::Close,
         Size::S,
         false,
         Some(Message::CloseDialog),
-    ));
+    ))
+    .padding(Padding::default().right(CARD_PAD - side));
     let card = container(stack![body, close])
-        .width(460)
-        .padding(24)
+        .width(f32::min(width, window.width - 2.0 * CARD_GAP))
+        .padding(Padding::from([CARD_PAD, side]))
         .style(move |_| container::Style {
             background: Some(theme::surface_2().into()),
             border: Border {
@@ -883,39 +895,64 @@ fn confirm_listen_restore<'a>(detail: String) -> Element<'a, Message> {
 
 /// «Что нового в X.Y.Z»: пункты установленной версии, прокрутка, если не
 /// влезают, и переход ко всему списку.
-fn whats_new<'a>() -> Element<'a, Message> {
+/// `height` — высота окна в единицах раскладки.
+fn whats_new<'a>(height: f32) -> Element<'a, Message> {
     let Some(release) = crate::changelog::current() else {
         return Space::new().into();
     };
-    let items = scrollable(super::settings::changelog_items(&release.items))
+    let items = container(super::settings::changelog_items(&release.items))
+        .width(Length::Fill)
+        .padding(Padding::from([0.0, CARD_PAD]));
+    let items = scrollable(items)
+        .width(Length::Fill)
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::new()
                 .width(4)
                 .scroller_width(4)
-                .margin(2),
+                .margin(8),
         ))
-        .spacing(8);
-    column![
+        .style(scroll::thin);
+    let title = column![
         theme::line(
             format!("Что нового в {}", release.version),
             Style::Title,
             theme::text_primary()
         ),
-        container(items).max_height(380),
-        row![
-            widgets::action(Kind::Primary, None, "Понятно", Some(Message::CloseDialog)),
-            widgets::action(
-                Kind::Secondary,
-                None,
-                "Все изменения",
-                Some(Message::OpenWhatsNew)
-            ),
-        ]
-        .spacing(12),
+        theme::line(
+            release.date.as_str(),
+            Style::Secondary,
+            theme::text_tertiary()
+        ),
     ]
-    .spacing(16)
-    .padding(Padding::default().top(4))
+    .spacing(4)
+    .width(Length::Fill)
+    .align_x(Alignment::Center);
+    let buttons = row![
+        widgets::wide_action(
+            Kind::Secondary,
+            None,
+            "Все изменения",
+            Some(Message::OpenWhatsNew)
+        ),
+        widgets::wide_action(Kind::Primary, None, "Понятно", Some(Message::CloseDialog)),
+    ]
+    .spacing(12)
+    .padding(Padding::from([0.0, CARD_PAD]));
+    column![
+        title,
+        container(scroll::smooth(items)).max_height(whats_new_list(height)),
+        buttons
+    ]
+    .spacing(20)
     .into()
+}
+
+/// Высота списка «Что нового» в окне высотой `height`: карточка с кнопками
+/// всегда помещается в окно целиком.
+fn whats_new_list(height: f32) -> f32 {
+    // Поля карточки и окна, заголовок с датой, кнопки и промежутки.
+    const AROUND: f32 = 2.0 * (CARD_PAD + CARD_GAP) + 56.0 + 40.0 + 40.0;
+    (height - AROUND).clamp(64.0, 460.0)
 }
 
 fn confirm_logout<'a>() -> Element<'a, Message> {
@@ -941,4 +978,19 @@ fn confirm_logout<'a>() -> Element<'a, Message> {
     .spacing(16)
     .padding(Padding::default().top(4))
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whats_new_fits_window() {
+        // 300 — самое маленькое окно при масштабе 200 %: карточка ниже окна.
+        for height in [300.0, 480.0, 600.0, 1400.0] {
+            let card = whats_new_list(height) + 2.0 * CARD_PAD + 136.0;
+            assert!(card + 2.0 * CARD_GAP <= height, "{height}: {card}");
+        }
+        assert!(whats_new_list(1400.0) <= 460.0);
+    }
 }

@@ -956,7 +956,7 @@ fn auto_update_entry<'a>(prefs: Prefs, managed: Option<Manager>) -> Entry<'a> {
         None => {
             return item(
                 "Проверять обновления автоматически",
-                "При запуске и раз в 6 часов. Скачивается только с GitHub проекта, файл сверяется по SHA-256"
+                "При запуске и раз в 6 часов. Файл — только из релиза проекта, подпись и SHA-256 проверяются"
                     .to_owned(),
                 KEYWORDS,
                 switch(prefs.auto_update, |_| App::ToggleAutoUpdate),
@@ -1010,6 +1010,15 @@ fn update_controls<'a>(update: &'a UpdateState) -> Element<'a, App> {
                     Some(App::OpenUrl(found.page_url.clone())),
                 )
             },
+            check(true),
+        ],
+        UpdateState::Failed(_) => vec![
+            widgets::action(
+                Kind::Secondary,
+                None,
+                "Страница релизов",
+                Some(App::OpenUrl(crate::update::latest_page())),
+            ),
             check(true),
         ],
         _ => vec![check(true)],

@@ -31,7 +31,8 @@ use super::{
 };
 use crate::api::{
     self, Activity, Diversity, Language, Mood, QUEUE_LEN, Track, WaveBatch, WaveColors, WaveEvent,
-    WaveSettings, WaveTracks, fetch_activities, fetch_wave_tracks, send_wave_feedback, start_wave,
+    WaveSettings, WaveTracks, fetch_activities, fetch_wave_tracks, send_wave_feedback,
+    start_wave_seeds,
 };
 use crate::plugins::vibe;
 use iced::animation::Animation;
@@ -130,6 +131,8 @@ enum Phase {
 #[derive(Clone)]
 struct Meta {
     session: String,
+    /// Порция, в которой пришёл трек. Пустая — трек вставил пользователь
+    /// («Играть следующим», «В конец очереди»): о нём событий волне не шлём.
     batch_id: String,
     from: Option<String>,
     liked: bool,
@@ -364,9 +367,37 @@ pub(super) struct Wave {
     pub(super) source: String,
     /// Выбор в меню настроек (в `config.toml`, не в аккаунте).
     settings: WaveSettings,
+    /// «Моя волна по треку»: seed вместо настроек. Хранится, пока волна не
+    /// запущена обычным способом или не выбраны настройки; по нему же
+    /// создаётся новая сессия, если прежняя протухла.
+    seed: Option<TrackSeed>,
     /// Меню настроек: открыто или закрыто (плавно).
     menu: Animation<bool>,
     stations: Stations,
+}
+
+/// Трек, по которому запущена волна.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TrackSeed {
+    /// Номер трека (без `:альбом`).
+    pub id: String,
+    /// Название для подписи.
+    pub title: String,
+}
+
+/// Подпись волны: «Моя волна по треку «…»», с настройками — выбранное кратко.
+fn wave_caption(seed: Option<&TrackSeed>, settings: &WaveSettings) -> String {
+    match seed {
+        Some(seed) => format!("Моя волна по треку «{}»", seed.title),
+        None => settings.label(),
+    }
+}
+
+/// Seeds новой сессии: по треку или по настройкам.
+fn session_seeds(seed: Option<&TrackSeed>, settings: &WaveSettings) -> Vec<String> {
+    seed.and_then(|seed| api::track_seed(&seed.id))
+        .map(|seed| vec![seed])
+        .unwrap_or_else(|| settings.seeds())
 }
 
 impl Wave {
@@ -390,6 +421,7 @@ impl Wave {
             tint: Tint::new(theme::accent()),
             source: String::new(),
             settings: WaveSettings::default(),
+            seed: None,
             menu: anim::popover(false),
             stations: Stations::Idle,
         }
@@ -633,6 +665,10 @@ impl Library {
         let (Some(track), Some(meta)) = (queue.track(), self.wave.items.get(queue.current)) else {
             return;
         };
+        // Вставленный пользователем трек волне не объявляем.
+        if meta.batch_id.is_empty() {
+            return;
+        }
         if let Some(pending) = self.wave.tracker.started(meta, api::queue_id(track)) {
             self.wave.feedback.push(pending);
         }
@@ -729,6 +765,15 @@ impl Library {
         self.wave.items = vec![meta; count];
     }
 
+    /// Для тестов: данные трека `index` без порции (его вставил пользователь).
+    #[cfg(test)]
+    pub(super) fn test_wave_silent(&self, index: usize) -> bool {
+        self.wave
+            .items
+            .get(index)
+            .is_some_and(|meta| meta.batch_id.is_empty())
+    }
+
     /// Для тестов: сессия, число данных треков, идёт ли догрузка, есть ли
     /// неотправленные события.
     #[cfg(test)]
@@ -763,6 +808,10 @@ impl Library {
         Some(queue_store::WaveState {
             items,
             repeat_one: self.wave.repeat_one,
+            seed: self.wave.seed.as_ref().map(|seed| queue_store::WaveSeed {
+                id: seed.id.clone(),
+                title: seed.title.clone(),
+            }),
         })
     }
 
@@ -798,6 +847,10 @@ impl Library {
         self.wave.waiting = false;
         self.wave.resume_at = 0;
         self.wave.repeat_one = state.repeat_one;
+        self.wave.seed = state.seed.map(|seed| TrackSeed {
+            id: seed.id,
+            title: seed.title,
+        });
         self.wave.tracker = Tracker::default();
     }
 
@@ -868,9 +921,9 @@ impl Library {
         let http = self.http.clone()?;
         let token = self.token.clone();
         let serial = self.wave.serial;
-        let settings = self.wave.settings.clone();
+        let seeds = session_seeds(self.wave.seed.as_ref(), &self.wave.settings);
         Some(Task::perform(
-            async move { start_wave(&http, &token.access_token, &settings).await },
+            async move { start_wave_seeds(&http, &token.access_token, &seeds).await },
             move |result| Message::Wave(Msg::Renewed(serial, result.map_err(Failure::from))),
         ))
     }
@@ -879,7 +932,11 @@ impl Library {
 
     pub(super) fn wave_update(&mut self, msg: Msg) -> (Task<Message>, Option<Effect>) {
         match msg {
-            Msg::Start => self.wave_start(),
+            Msg::Start => {
+                // Обычный запуск: «по треку» кончается.
+                self.wave.seed = None;
+                self.wave_start()
+            }
             Msg::Menu => {
                 let open = !self.wave.menu.value();
                 self.wave.menu.go_mut(open, Instant::now());
@@ -1006,12 +1063,69 @@ impl Library {
         self.wave.fetching = false;
         let token = self.token.clone();
         let serial = self.wave.serial;
-        let settings = self.wave.settings.clone();
+        let seeds = session_seeds(self.wave.seed.as_ref(), &self.wave.settings);
         let task = Task::perform(
-            async move { start_wave(&http, &token.access_token, &settings).await },
+            async move { start_wave_seeds(&http, &token.access_token, &seeds).await },
             move |result| Message::Wave(Msg::Started(serial, result.map_err(Failure::from))),
         );
         (task, None)
+    }
+
+    /// «Моя волна по треку»: новая сессия с seed `track:{id}`. Идёт прежний
+    /// запуск — он отменяется номером сессии. Настройки волны не меняются.
+    pub(super) fn wave_start_track(&mut self, track: &Track) -> (Task<Message>, Option<Effect>) {
+        let Some(id) = track
+            .id
+            .split(':')
+            .next()
+            .filter(|id| api::track_seed(id).is_some())
+        else {
+            let toast = Effect::Toast("Для этого трека «Моя волна» недоступна".to_owned());
+            return (Task::none(), Some(toast));
+        };
+        self.wave.seed = Some(TrackSeed {
+            id: id.to_owned(),
+            title: self.shown(track).display_title(),
+        });
+        if matches!(self.wave.phase, Phase::Starting) {
+            self.wave.phase = Phase::Idle;
+        }
+        self.wave_start()
+    }
+
+    /// Подпись волны для таблетки.
+    pub(super) fn wave_label(&self) -> String {
+        wave_caption(self.wave.seed.as_ref(), &self.wave.settings)
+    }
+
+    /// В очередь волны под номером `at` вставили `track`: данные рядом с
+    /// очередью, чтобы они не разошлись. Данные берутся у играющего трека
+    /// (та же сессия), порция пустая — событий о треке нет. Повтор из
+    /// сервера этот трек больше не пришлёт.
+    pub(super) fn wave_inserted(&mut self, at: usize, track: &Track) {
+        let current = self.queue.as_ref().map_or(0, |queue| queue.current);
+        let mut meta = self
+            .wave
+            .items
+            .get(current)
+            .or_else(|| self.wave.items.last())
+            .cloned()
+            .unwrap_or_else(|| Meta {
+                session: self.wave.session.clone().unwrap_or_default(),
+                batch_id: String::new(),
+                from: None,
+                liked: false,
+                hue: None,
+                colors: None,
+            });
+        meta.batch_id = String::new();
+        meta.from = None;
+        meta.hue = None;
+        meta.colors = None;
+        meta.liked = self.liked.contains(&track.id);
+        let at = at.min(self.wave.items.len());
+        self.wave.items.insert(at, meta);
+        self.wave.seen.insert(&track.id);
     }
 
     /// Занятия для меню: заранее при запуске окна (чтобы первое открытие
@@ -1038,10 +1152,12 @@ impl Library {
     /// пишется.
     fn wave_pick(&mut self, pick: Pick) -> (Task<Message>, Option<Effect>) {
         let next = picked(&self.wave.settings, pick);
-        if next == self.wave.settings {
+        // Волна по треку сменяется обычной и при тех же настройках.
+        if next == self.wave.settings && self.wave.seed.is_none() {
             return (Task::none(), None);
         }
         self.wave.settings = next.clone();
+        self.wave.seed = None;
         // Прежний запуск (если ещё идёт) отменяется номером сессии.
         if matches!(self.wave.phase, Phase::Starting) {
             self.wave.phase = Phase::Idle;
@@ -1560,10 +1676,7 @@ impl Library {
             .align_y(Alignment::Center)
             .into()
         } else {
-            source_pill(
-                self.wave.settings.label(),
-                Some(Lib(Message::Wave(Msg::Menu))),
-            )
+            source_pill(self.wave_label(), Some(Lib(Message::Wave(Msg::Menu))))
         };
         center(
             column![
@@ -2319,5 +2432,52 @@ mod tests {
         assert_eq!(batches, ["b1", "b2"]);
         assert!(fresh.get(1).is_some_and(|(_, meta)| meta.liked));
         assert!(fresh.iter().all(|(_, meta)| meta.session == "s1"));
+    }
+
+    #[test]
+    fn wave_by_track_has_its_own_seeds_and_caption() {
+        let seed = TrackSeed {
+            id: "42".to_owned(),
+            title: "Название".to_owned(),
+        };
+        let settings = WaveSettings::default();
+        assert_eq!(session_seeds(Some(&seed), &settings), vec!["track:42"]);
+        assert_eq!(session_seeds(None, &settings), settings.seeds());
+        assert_eq!(
+            wave_caption(Some(&seed), &settings),
+            "Моя волна по треку «Название»"
+        );
+        assert_eq!(wave_caption(None, &settings), "Моя волна");
+        // Непохожий на число номер — запрос по настройкам, а не мусор в seeds.
+        let broken = TrackSeed {
+            id: "abc".to_owned(),
+            title: "x".to_owned(),
+        };
+        assert_eq!(session_seeds(Some(&broken), &settings), settings.seeds());
+    }
+
+    #[test]
+    fn the_track_seed_lives_until_a_plain_start_or_a_pick() {
+        let mut library = super::super::tests::test_library();
+        let track = super::super::tests::plain_track("42");
+        let _ = library.wave_start_track(&track);
+        assert_eq!(library.wave_label(), "Моя волна по треку «Трек 42»");
+        // «Повторить» после сбоя продолжает ту же волну.
+        let _ = library.wave_update(Msg::Retry);
+        assert!(library.wave.seed.is_some());
+        // Выбор в меню настроек — обычная волна, даже если выбор тот же.
+        let _ = library.wave_update(Msg::Pick(Pick::Reset));
+        assert!(library.wave.seed.is_none());
+        assert_eq!(library.wave_label(), "Моя волна");
+        let _ = library.wave_start_track(&track);
+        assert!(library.wave.seed.is_some());
+        // Кнопка «Моя волна» без трека — тоже обычная.
+        let _ = library.wave_update(Msg::Start);
+        assert!(library.wave.seed.is_none());
+        // Трек не из каталога: волны нет, seed не появляется.
+        let upload = super::super::tests::plain_track("0f6c8a5e-1b2c-4d3e-9f00-123456789abc");
+        let (_, effect) = library.wave_start_track(&upload);
+        assert!(matches!(effect, Some(Effect::Toast(_))));
+        assert!(library.wave.seed.is_none());
     }
 }

@@ -320,7 +320,7 @@ private fun CopyNameCard() {
     GroupCard {
         ToggleRow(
             title = "CopyTrackName",
-            subtitle = "Пункт «Скопировать название» в меню трека (кнопка «…») и в плеере",
+            subtitle = "Свой формат для «Поделиться» → «Скопировать название» в меню трека. Без плагина название копируется как «Исполнитель — Название»",
             checked = Prefs.copyName,
             onChange = Prefs::changeCopyName,
         )

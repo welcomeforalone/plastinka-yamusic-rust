@@ -1,11 +1,9 @@
 package ru.plastinka.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
-import android.os.Build
 import android.widget.Toast
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,11 +13,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -27,10 +28,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -38,33 +41,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.plastinka.PlastinkaApp
 import ru.plastinka.R
 import ru.plastinka.data.ArtistRef
-import ru.plastinka.data.CopyName
 import ru.plastinka.data.FckCensor
-import ru.plastinka.data.ReplaceOutcome
 import ru.plastinka.data.Prefs
+import ru.plastinka.data.ReplaceOutcome
 import ru.plastinka.data.Track
+import ru.plastinka.data.TrackShare
 import ru.plastinka.download.platform.DownloadHolder
 import ru.plastinka.playback.AccountHolder
-
-/**
- * Что действие меню может сделать: контекст, открыть страницу (альбом, исполнитель),
- * лист «Исполнители», лист замены, выбор файла, убрать замену.
- */
-class TrackActionHost(
-    val context: Context,
-    val openRoute: ((CollectionRoute) -> Unit)?,
-    val openArtists: () -> Unit,
-    val openReplace: () -> Unit,
-    val pickFile: () -> Unit,
-    val clearReplacement: () -> Unit,
-)
-
-/** Одно действие меню трека. */
-class TrackAction(
-    @DrawableRes val icon: Int,
-    val title: String,
-    val run: (TrackActionHost) -> Unit,
-)
+import ru.plastinka.playback.PlaybackService
+import ru.plastinka.playback.QueueHolder
+import ru.plastinka.playback.currentTrack
 
 /** Пункт меню про исполнителей трека: нет ссылок, одна страница сразу или лист выбора. */
 internal sealed interface ArtistMenuEntry {
@@ -87,66 +73,44 @@ internal fun artistMenuEntry(track: Track): ArtistMenuEntry {
     }
 }
 
+/** Модель приложения для действий меню (лайк, «Не нравится», волна по треку); задаёт `MainScreen`. */
+val LocalAppModel = staticCompositionLocalOf<AppViewModel?> { null }
+
 /**
- * Действия меню трека в порядке десктопа. Новые действия добавляются здесь, в одном месте.
- * Меню есть у каждого трека: переходы появляются, если есть куда идти ([canNavigate] —
- * задан `LocalOpenRoute`). Читает настройки плагинов, поэтому при смене переключателя
- * интерфейс перерисовывается сам.
+ * Открыть текст песни играющего трека на экране плеера; задаёт `MainScreen` (из списка — открывает
+ * плеер) и сам плеер (текст поверх него). `null` — открыть нечем, текст покажет лист.
  */
-fun trackActions(track: Track, canNavigate: Boolean): List<TrackAction> = buildList {
-    // «Скачать» — первым пунктом, как на десктопе; только с подтверждённым Плюсом (правило 2).
-    if (AccountHolder.uid != null) {
-        add(TrackAction(R.drawable.ic_download, "Скачать") { _ -> DownloadHolder.request(listOf(track)) })
-    }
-    if (Prefs.copyName) {
-        add(TrackAction(R.drawable.ic_copy, "Скопировать название") { host -> copyTrackName(host.context, track) })
-    }
-    if (canNavigate) {
-        albumRouteOf(track)?.let { route ->
-            add(TrackAction(R.drawable.ic_album, "Перейти к альбому") { host -> host.openRoute?.invoke(route) })
-        }
-        when (val entry = artistMenuEntry(track)) {
-            ArtistMenuEntry.None -> Unit
-            is ArtistMenuEntry.Single -> add(
-                TrackAction(R.drawable.ic_artist, "К исполнителю: ${entry.artist.name}") { host ->
-                    host.openRoute?.invoke(entry.route)
-                },
-            )
-            ArtistMenuEntry.Many -> add(
-                TrackAction(R.drawable.ic_artist, "К исполнителю…") { host -> host.openArtists() },
-            )
-        }
-    }
-    // FckCensor: ручные замены звука (как в меню трека на десктопе).
-    if (Prefs.fckCensor) {
-        add(TrackAction(R.drawable.ic_search, "Заменить на…") { host -> host.openReplace() })
-        add(TrackAction(R.drawable.ic_plus, "Свой файл…") { host -> host.pickFile() })
-        FckCensor.current?.replacementLabel(track.id)?.let { label ->
-            add(TrackAction(R.drawable.ic_close, "Убрать замену ($label)") { host -> host.clearReplacement() })
-        }
-    }
+val LocalOpenCurrentLyrics = staticCompositionLocalOf<(() -> Unit)?> { null }
+
+private fun toastShort(context: Context, text: String) {
+    Toast.makeText(context.applicationContext, text, Toast.LENGTH_SHORT).show()
 }
 
-/** CopyTrackName: «Исполнитель — Название» (или свой формат) в буфер обмена. */
-private fun copyTrackName(context: Context, track: Track) {
-    val text = CopyName.format(Prefs.copyFormat, track)
-    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    try {
-        clipboard.setPrimaryClip(ClipData.newPlainText("Название трека", text))
-    } catch (_: Exception) {
-        Toast.makeText(context, "Не удалось скопировать", Toast.LENGTH_SHORT).show()
-        return
-    }
-    // Начиная с Android 13 система сама показывает подсказку о копировании.
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-        Toast.makeText(context, "Скопировано", Toast.LENGTH_SHORT).show()
+/**
+ * «Играть следующим» и «Добавить в конец очереди». Очереди нет — трек просто включается; ведомый
+ * «Слушать вместе» очередью не управляет. Результат — короткий тост.
+ */
+private fun enqueueTrack(context: Context, track: Track, next: Boolean) {
+    val result = PlaybackService.instance?.enqueue(track, next) ?: PlaybackService.EnqueueResult.NoQueue
+    when (result) {
+        PlaybackService.EnqueueResult.Done ->
+            toastShort(context, if (next) "Сыграет следующим" else "Добавлено в конец очереди")
+        PlaybackService.EnqueueResult.Slave -> toastShort(context, "Очередью управляет ведущее устройство")
+        PlaybackService.EnqueueResult.NoQueue -> {
+            val player = PlayerHolder.current
+            if (player == null) {
+                toastShort(context, "Плеер ещё не готов, попробуйте через секунду")
+            } else {
+                player.playQueue(listOf(track), 0, track.displayTitle, exact = true)
+            }
+        }
     }
 }
 
 /**
- * Кнопка «…» с нижним листом действий трека: есть у каждого трека, даже
- * недоступного. Если список пуст (нет ни плагинов, ни переходов), лист
- * открывается без пунктов.
+ * Кнопка «…» с нижним листом действий трека: есть у каждого трека, даже недоступного. Состав листа
+ * считает [menuTiles] и [menuEntries]; здесь только показ и запуск действий. Читает настройки
+ * плагинов, поэтому при смене переключателя лист перерисовывается сам.
  */
 @Composable
 fun TrackMoreButton(
@@ -156,27 +120,48 @@ fun TrackMoreButton(
     tint: Color = Pl.text2,
 ) {
     val openRoute = LocalOpenRoute.current
-    val actions = trackActions(track, canNavigate = openRoute != null)
+    val model = LocalAppModel.current
+    val openCurrentLyrics = LocalOpenCurrentLyrics.current
     var open by remember { mutableStateOf(false) }
     var artists by remember { mutableStateOf(false) }
     var replacing by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
+    var sharing by remember { mutableStateOf(false) }
+    var playlists by remember { mutableStateOf(false) }
+    var lyrics by remember { mutableStateOf(false) }
+    var about by remember { mutableStateOf(false) }
     val context = LocalContext.current
-    val host = remember(track.id, context, openRoute) {
-        TrackActionHost(
-            context = context,
-            openRoute = openRoute,
-            openArtists = { artists = true },
-            openReplace = { replacing = true },
-            pickFile = { picking = true },
-            clearReplacement = {
+
+    val perform: (MenuAction) -> Unit = { action ->
+        when (action) {
+            MenuAction.PlayNext -> enqueueTrack(context, track, next = true)
+            MenuAction.AddToQueue -> enqueueTrack(context, track, next = false)
+            MenuAction.WaveByTrack -> {
+                toastShort(context, "Запускаем «Мою волну» по треку")
+                model?.startWave(PlayerHolder.current, restart = true, seedTrack = track)
+            }
+            MenuAction.AddToPlaylist -> playlists = true
+            MenuAction.ShowLyrics -> {
+                // Играющий трек — экран текста плеера; любой другой — лист с текстом.
+                val playing = QueueHolder.state.value.currentTrack()?.id == track.id
+                if (playing && openCurrentLyrics != null) openCurrentLyrics() else lyrics = true
+            }
+            MenuAction.GoAlbum -> albumRouteOf(track)?.let { route -> openRoute?.invoke(route) }
+            MenuAction.GoArtist -> (artistMenuEntry(track) as? ArtistMenuEntry.Single)?.let { openRoute?.invoke(it.route) }
+            MenuAction.GoArtists -> artists = true
+            MenuAction.About -> about = true
+            MenuAction.ReplaceWith -> replacing = true
+            MenuAction.PickFile -> picking = true
+            MenuAction.ClearReplacement -> {
                 val fck = (context.applicationContext as? PlastinkaApp)?.fckCensor
                 fck?.replaceAsync({ fck.clearReplacement(track.id) }) { outcome: ReplaceOutcome ->
                     Toast.makeText(context.applicationContext, outcome.message, Toast.LENGTH_LONG).show()
                 }
-            },
-        )
+            }
+            MenuAction.Report -> openUrl(context, TrackShare.REPORT_URL)
+        }
     }
+
     Box(
         modifier
             .size(40.dp)
@@ -187,7 +172,29 @@ fun TrackMoreButton(
         PlIcon(R.drawable.ic_more, iconSize, tint)
     }
     if (open) {
-        TrackMenuSheet(track, actions, host, onDismiss = { open = false })
+        val input = MenuInput(
+            track = track,
+            canNavigate = openRoute != null,
+            signedIn = AccountHolder.uid != null,
+            queueable = isQueueable(track),
+            fckCensor = Prefs.fckCensor,
+            replacementLabel = FckCensor.current?.replacementLabel(track.id),
+        )
+        TrackMenuSheet(
+            track = track,
+            tiles = menuTiles(input),
+            entries = menuEntries(input),
+            onTile = { tile ->
+                when (tile) {
+                    MenuTile.Like -> model?.toggleLike(track)
+                    MenuTile.Dislike -> model?.dislikeTrack(track)
+                    MenuTile.Share -> sharing = true
+                    MenuTile.Download -> DownloadHolder.request(listOf(track))
+                }
+            },
+            onEntry = perform,
+            onDismiss = { open = false },
+        )
     }
     if (artists && openRoute != null) {
         ArtistsSheet(linkableArtists(track), onDismiss = { artists = false }) { route ->
@@ -197,39 +204,115 @@ fun TrackMoreButton(
     }
     if (replacing) ReplaceSheet(track, onDismiss = { replacing = false })
     if (picking) FilePickHost(track.id, onFinished = { picking = false })
+    if (sharing) ShareSheet(track, onDismiss = { sharing = false })
+    if (playlists) AddToPlaylistSheet(track, onDismiss = { playlists = false })
+    if (lyrics) TrackLyricsSheet(track, onDismiss = { lyrics = false })
+    if (about) AboutSheet(track, onDismiss = { about = false })
 }
+
+/** Плитки, которые сами закрывают лист: «Нравится» остаётся открытым — можно переключать. */
+private fun MenuTile.closesSheet(): Boolean = this != MenuTile.Like
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TrackMenuSheet(track: Track, actions: List<TrackAction>, host: TrackActionHost, onDismiss: () -> Unit) {
+private fun TrackMenuSheet(
+    track: Track,
+    tiles: List<MenuTile>,
+    entries: List<MenuEntry>,
+    onTile: (MenuTile) -> Unit,
+    onEntry: (MenuAction) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val liked by QueueHolder.likedIds.collectAsStateWithLifecycle()
+    val isLiked = liked.contains(track.id)
+    // Лист не выше 90 % экрана: длинное меню (с FckCensor) прокручивается.
+    val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.9f).dp
     PlBottomSheet(onDismiss) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 8.dp)) {
-            Column(
-                Modifier.padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxHeight)
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(bottom = 8.dp),
+        ) {
+            // Шапка: обложка, название, исполнители.
+            Row(
+                Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                PlText(track.displayTitle, PlType.headline, maxLines = 1)
-                PlText(track.artistNames, PlType.secondary, Pl.text2, maxLines = 1)
+                Cover(track.artUrl("100x100"), track.id, 48.dp, 8.dp)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    PlText(track.displayTitle, PlType.headline, maxLines = 1)
+                    PlText(track.artistNames, PlType.secondary, Pl.text2, maxLines = 1)
+                }
             }
-            for (action in actions) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                        .clickable {
-                            action.run(host)
-                            onDismiss()
-                        }
-                        .padding(horizontal = 20.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+            // Ряд плиток одинаковой ширины.
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (tile in tiles) {
+                    val (icon, label, color) = when (tile) {
+                        MenuTile.Like -> Triple(
+                            if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart,
+                            "Нравится",
+                            if (isLiked) Pl.accent else Pl.text,
+                        )
+                        MenuTile.Dislike -> Triple(R.drawable.ic_dislike, "Не нравится", Pl.text)
+                        MenuTile.Share -> Triple(R.drawable.ic_share, "Поделиться", Pl.text)
+                        MenuTile.Download -> Triple(R.drawable.ic_download, "Скачать", Pl.text)
+                    }
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .height(72.dp)
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Pl.surface2, RoundedCornerShape(20.dp))
+                            .clickable {
+                                onTile(tile)
+                                if (tile.closesSheet()) onDismiss()
+                            }
+                            .padding(horizontal = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        PlIcon(icon, 24.dp, color)
+                        Spacer(Modifier.height(6.dp))
+                        PlText(label, PlType.caption, Pl.text, maxLines = 1)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            for (entry in entries) {
+                MenuRow(
+                    icon = iconOf(entry.action),
+                    title = entry.title,
+                    chevron = entry.action == MenuAction.AddToPlaylist,
                 ) {
-                    PlIcon(action.icon, 22.dp, Pl.text)
-                    Spacer(Modifier.width(16.dp))
-                    PlText(action.title, PlType.body)
+                    onEntry(entry.action)
+                    onDismiss()
                 }
             }
         }
     }
+}
+
+@DrawableRes
+private fun iconOf(action: MenuAction): Int = when (action) {
+    MenuAction.PlayNext -> R.drawable.ic_list_start
+    MenuAction.AddToQueue -> R.drawable.ic_list_end
+    MenuAction.WaveByTrack -> R.drawable.ic_radio
+    MenuAction.AddToPlaylist -> R.drawable.ic_list_plus
+    MenuAction.ShowLyrics -> R.drawable.ic_lyrics
+    MenuAction.GoAlbum -> R.drawable.ic_album
+    MenuAction.GoArtist, MenuAction.GoArtists -> R.drawable.ic_artist
+    MenuAction.About -> R.drawable.ic_about
+    MenuAction.ReplaceWith -> R.drawable.ic_search
+    MenuAction.PickFile -> R.drawable.ic_plus
+    MenuAction.ClearReplacement -> R.drawable.ic_close
+    MenuAction.Report -> R.drawable.ic_flag
 }
 
 // ----------------------------------------------------------------- Slopless

@@ -35,6 +35,26 @@ API GitHub — из официальной документации REST API.
   `tag_name` — «Не удалось разобрать ответ GitHub». Сетевые ошибки — `NetError`.
 - Размер ответа ограничен 1 МБ.
 
+## Запасные адреса
+
+Часть адресов GitHub у российских провайдеров не отвечает. Нет ответа 4 с
+(`BACKUP_AFTER`) или сетевая ошибка — параллельно спрашивается следующий адрес,
+берётся первый удачный ответ:
+
+1. `api.github.com` (выше);
+2. `GET https://github.com/{UPDATE_REPO}/releases/latest` — редирект на
+   `…/releases/tag/<тег>`, тег берётся из адреса;
+3. `GET https://welcomeforalone.github.io/plastinka-yamusic-rust/latest.json` —
+   `{"tag_name":"v1.0.2"}`.
+
+По одному тегу адреса файлов известны: имена в релизе постоянны. Тег, не похожий
+на версию, отбрасывается. Каждый файл релиза (`.sha256`, `.sig`, сам файл) при
+молчании GitHub берётся с `https://welcomeforalone.github.io/plastinka-yamusic-rust/dl/<тег>/<файл>`.
+Проверки подписи и суммы те же. `latest.json` и `dl/` кладёт на сайт `pages.yml`
+после выхода релиза. Не ответил ни один адрес — «GitHub не отвечает. Если другие
+сайты открываются, его замедляет провайдер: включите VPN или повторите позже».
+При хуке `PLASTINKA_TEST_UPDATE_URL` запасных адресов нет.
+
 ## Файлы релиза
 
 | Платформа | Файл | Контрольная сумма | Подпись |
@@ -64,7 +84,7 @@ API GitHub — из официальной документации REST API.
 
 - `GET browser_download_url` (редирект на `*.githubusercontent.com`). Редиректы:
   только `https` и хосты `github.com`, `api.github.com`, `*.githubusercontent.com`,
-  не больше 5; иное — ошибка. `browser_download_url` и `html_url` из ответа тоже
+  `welcomeforalone.github.io`, не больше 5; иное — ошибка. `browser_download_url` и `html_url` из ответа тоже
   проверяются на хост; чужой `html_url` заменяется ссылкой на `/releases/latest`.
 - `connect_timeout` 10 с, `read_timeout` 30 с, общего таймаута нет. Размер файла
   ограничен 300 МБ, `.sha256` — 4 КБ, `.sig` — 1 КБ.

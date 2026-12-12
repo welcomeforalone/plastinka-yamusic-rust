@@ -1,5 +1,9 @@
 package ru.plastinka.data
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -61,7 +65,7 @@ class UpdateTest {
         val check = evaluate(rel, "1.0.1") as Check.Available
         assertEquals("1.0.2", check.found.version)
         assertEquals("https://github.com/o/r/releases/tag/v1.0.2", check.found.pageUrl)
-        assertEquals(UpdatePackage("plastinka-android.apk", apk, sum, 48_000_000), check.found.apk)
+        assertEquals(UpdatePackage("plastinka-android.apk", apk, sum, 48_000_000, "v1.0.2"), check.found.apk)
     }
 
     @Test
@@ -207,5 +211,156 @@ class UpdateTest {
         assertEquals("Скачиваем… 1,0 МБ", UpdateState.Downloading(found, 1024L * 1024, 0).status())
         assertTrue(UpdateState.Ready(found, true).status().startsWith("Разрешите Plastinka"))
         assertEquals("У вас последняя версия 1.0.2", UpdateState.UpToDate("1.0.2").status())
+    }
+
+    // ---------------------------------------------------------- запасные адреса
+
+    @Test
+    fun mirrorHostIsExactMatch() {
+        assertTrue(hostAllowed("welcomeforalone.github.io"))
+        assertTrue(hostAllowed("WelcomeForAlone.GitHub.io"))
+        assertFalse(hostAllowed("github.io"))
+        assertFalse(hostAllowed("evil.welcomeforalone.github.io"))
+        assertFalse(hostAllowed("welcomeforalone.github.io.evil.org"))
+        assertTrue(urlAllowed(updateMirrorUrl()))
+        assertFalse(urlAllowed("http://welcomeforalone.github.io/x"))
+    }
+
+    @Test
+    fun tagFromPageReadsReleaseTag() {
+        assertEquals("v1.0.2", tagFromPage("https://github.com/o/r/releases/tag/v1.0.2"))
+        assertEquals("v1.0.2", tagFromPage("https://github.com/o/r/releases/tag/v1.0.2?x=1"))
+        assertNull(tagFromPage("https://github.com/o/r/releases/latest"))
+        assertNull(tagFromPage("https://github.com/o/r/releases/tag/"))
+        assertNull(tagFromPage("https://github.com/o/r/releases/tag/v1/x"))
+        assertNull(tagFromPage("не адрес"))
+    }
+
+    @Test
+    fun releaseByTagBuildsKnownUrls() {
+        val rel = releaseByTag("v1.0.2")!!
+        assertEquals("v1.0.2", rel.tag)
+        assertEquals("https://github.com/$UPDATE_REPO/releases/tag/v1.0.2", rel.htmlUrl)
+        val found = (evaluate(rel, "1.0.1") as Check.Available).found
+        assertEquals("1.0.2", found.version)
+        val pkg = found.apk!!
+        assertEquals("https://github.com/$UPDATE_REPO/releases/download/v1.0.2/plastinka-android.apk", pkg.url)
+        assertEquals("${pkg.url}.sha256", pkg.shaUrl)
+        assertEquals("v1.0.2", pkg.tag)
+    }
+
+    @Test
+    fun badTagsAreRejected() {
+        for (bad in listOf("", "latest", "v1/../x", "v1.0.2/evil", "1.0 2", "v1.0.2?x", "abc")) {
+            assertNull(bad, releaseByTag(bad))
+            assertNull(bad, mirrorFileUrl(bad, "f"))
+        }
+    }
+
+    @Test
+    fun mirrorFileUrlUsesTagAndName() {
+        assertEquals(
+            "https://welcomeforalone.github.io/plastinka-yamusic-rust/dl/v1.0.2/plastinka-android.apk.sha256",
+            mirrorFileUrl("v1.0.2", "plastinka-android.apk.sha256"),
+        )
+        assertEquals("https://welcomeforalone.github.io/plastinka-yamusic-rust/latest.json", updateMirrorUrl())
+    }
+
+    @Test
+    fun unreachableReplacesOnlyNetworkErrors() {
+        assertEquals(UpdateTexts.UNREACHABLE, unreachable(UpdateException(UpdateTexts.NETWORK, network = true)).message)
+        assertEquals(UpdateTexts.RATE_LIMITED, unreachable(UpdateException(UpdateTexts.RATE_LIMITED)).message)
+        assertEquals(UpdateTexts.NOT_FOUND, unreachable(UpdateException(UpdateTexts.NOT_FOUND)).message)
+        assertEquals(UpdateTexts.BAD_RESPONSE, unreachable(UpdateException(UpdateTexts.BAD_RESPONSE)).message)
+        assertTrue(UpdateTexts.UNREACHABLE.contains("VPN"))
+    }
+
+    @Test
+    fun mainAnswerWinsWithoutStartingBackup() = runBlocking {
+        var backupStarted = false
+        val result = withBackup(
+            200,
+            { "main" },
+            {
+                backupStarted = true
+                "backup"
+            },
+        )
+        assertEquals("main", result)
+        delay(300)
+        assertFalse(backupStarted)
+    }
+
+    @Test
+    fun backupStartsRightAfterMainError() = runBlocking {
+        val result = withTimeout(2_000) {
+            withBackup(60_000, { throw UpdateException("main", network = true) }, { "backup" })
+        }
+        assertEquals("backup", result)
+    }
+
+    @Test
+    fun silentMainStartsBackupAfterWaitAndLosesToIt() = runBlocking {
+        var mainCancelled = false
+        val result = withTimeout(3_000) {
+            withBackup(
+                100,
+                {
+                    try {
+                        delay(60_000)
+                        "main"
+                    } catch (e: CancellationException) {
+                        mainCancelled = true
+                        throw e
+                    }
+                },
+                { "backup" },
+            )
+        }
+        assertEquals("backup", result)
+        assertTrue(mainCancelled)
+    }
+
+    @Test
+    fun slowMainStillWinsIfFirstToAnswer() = runBlocking {
+        val result = withBackup(
+            50,
+            {
+                delay(150)
+                "main"
+            },
+            {
+                delay(5_000)
+                "backup"
+            },
+        )
+        assertEquals("main", result)
+    }
+
+    @Test
+    fun bothFailGivesMainError() = runBlocking {
+        val error = try {
+            withBackup<String>(
+                50,
+                { throw UpdateException("главный", network = true) },
+                { throw UpdateException("запасной") },
+            )
+            null
+        } catch (e: UpdateException) {
+            e
+        }
+        assertEquals("главный", error?.message)
+    }
+
+    @Test
+    fun nestedBackupsGoInOrder() = runBlocking {
+        val result = withTimeout(3_000) {
+            withBackup(
+                60_000,
+                { throw UpdateException("api", network = true) },
+                { withBackup(60_000, { throw UpdateException("page", network = true) }, { "mirror" }) },
+            )
+        }
+        assertEquals("mirror", result)
     }
 }

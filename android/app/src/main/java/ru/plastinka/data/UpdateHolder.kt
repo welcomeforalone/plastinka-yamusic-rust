@@ -10,9 +10,13 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -54,9 +58,6 @@ object UpdateHolder {
         private set
 
     private var job: Job? = null
-
-    @Volatile
-    private var call: Call? = null
 
     private fun dir(context: Context) = File(context.cacheDir, TAG_DIR)
 
@@ -102,7 +103,7 @@ object UpdateHolder {
         }
         scope.launch {
             val result = try {
-                Result.success(evaluate(fetchRelease(), installedVersion))
+                Result.success(evaluate(latestRelease(), installedVersion))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: UpdateException) {
@@ -124,12 +125,73 @@ object UpdateHolder {
         }
     }
 
-    private fun fetchRelease(): Release {
+    /**
+     * Последний релиз: API GitHub, через 4 с молчания (или сразу при ошибке) параллельно страница
+     * `releases/latest`, ещё через 4 с — сайт проекта. Берётся первый удачный ответ, остальные запросы
+     * отменяются. Не ответил ни один адрес — [UpdateTexts.UNREACHABLE].
+     */
+    private suspend fun latestRelease(): Release = try {
+        withBackup(
+            UPDATE_BACKUP_AFTER_MS,
+            { releaseFromApi() },
+            { withBackup(UPDATE_BACKUP_AFTER_MS, { releaseFromPage() }, { releaseFromMirror() }) },
+        )
+    } catch (e: UpdateException) {
+        throw unreachable(e)
+    }
+
+    private suspend fun releaseFromApi(): Release {
         val bytes = fetch(updateApiUrl(), "application/vnd.github+json", UPDATE_API_LIMIT)
         return parseRelease(String(bytes, Charsets.UTF_8)) ?: throw UpdateException(UpdateTexts.BAD_RESPONSE)
     }
 
+    /** Страница `releases/latest` переадресует на страницу последнего релиза: тег — в её адресе. Тело не читаем. */
+    private suspend fun releaseFromPage(): Release = blocking { slot ->
+        open(slot, updateLatestPage(), "text/html").use { response ->
+            tagFromPage(response.request.url.toString())?.let(::releaseByTag)
+                ?: throw UpdateException(UpdateTexts.NOT_FOUND)
+        }
+    }
+
+    /** Сайт проекта: в `latest.json` только тег, остальное известно по нему. */
+    private suspend fun releaseFromMirror(): Release {
+        val bytes = fetch(updateMirrorUrl(), "application/json", UPDATE_API_LIMIT)
+        val tag = parseRelease(String(bytes, Charsets.UTF_8))?.tag
+        return tag?.let(::releaseByTag) ?: throw UpdateException(UpdateTexts.BAD_RESPONSE)
+    }
+
     // --------------------------------------------------------------- сеть
+
+    /** Текущий вызов OkHttp операции: по отмене корутины его прерывают, иначе блокирующее чтение не остановить. */
+    private class CallSlot {
+        @Volatile
+        var call: Call? = null
+
+        @Volatile
+        var cancelled = false
+
+        fun cancel() {
+            cancelled = true
+            call?.cancel()
+        }
+    }
+
+    /** Блокирующая сетевая работа в потоке ввода-вывода; отмена корутины отменяет и вызов OkHttp. */
+    private suspend fun <T> blocking(block: (CallSlot) -> T): T = coroutineScope {
+        val slot = CallSlot()
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                slot.cancel()
+            }
+        }
+        try {
+            withContext(Dispatchers.IO) { block(slot) }
+        } finally {
+            watcher.cancel()
+        }
+    }
 
     private fun request(url: String, accept: String): Request =
         Request.Builder()
@@ -140,22 +202,27 @@ object UpdateHolder {
             .get()
             .build()
 
+    /** Сбой ввода-вывода: отмена — [CancellationException], иначе адрес не ответил. */
+    private fun networkFailure(slot: CallSlot): Exception =
+        if (slot.cancelled) CancellationException("отмена") else UpdateException(UpdateTexts.NETWORK, network = true)
+
     /**
      * GET без токена с ручными редиректами: до 5, https и хост из списка на каждом шаге.
      * Вызывающий закрывает ответ. Коды 404, 403 и 429 и прочие ошибки — [UpdateException].
      */
-    private fun open(url: String, accept: String): Response {
+    private fun open(slot: CallSlot, url: String, accept: String): Response {
         val http = client ?: throw UpdateException(UpdateTexts.NETWORK)
         var target = url
         var hops = 0
         while (true) {
             if (!urlAllowed(target)) throw UpdateException(UpdateTexts.FOREIGN_REDIRECT)
             val newCall = http.newCall(request(target, accept))
-            call = newCall
+            slot.call = newCall
+            if (slot.cancelled) newCall.cancel()
             val response = try {
                 newCall.execute()
             } catch (e: IOException) {
-                throw if (newCall.isCanceled()) CancellationException("отмена") else UpdateException(UpdateTexts.NETWORK)
+                throw networkFailure(slot)
             }
             if (response.code in intArrayOf(301, 302, 303, 307, 308)) {
                 val next = response.header("Location")?.let { response.request.url.resolve(it) }
@@ -180,8 +247,8 @@ object UpdateHolder {
     }
 
     /** Тело не больше [limit] байт. */
-    private fun fetch(url: String, accept: String, limit: Int): ByteArray =
-        open(url, accept).use { response ->
+    private suspend fun fetch(url: String, accept: String, limit: Int): ByteArray = blocking { slot ->
+        open(slot, url, accept).use { response ->
             val body = response.body ?: throw UpdateException(UpdateTexts.BAD_RESPONSE)
             if (body.contentLength() > limit) throw UpdateException(UpdateTexts.BAD_RESPONSE)
             try {
@@ -197,9 +264,28 @@ object UpdateHolder {
                 }
                 out.toByteArray()
             } catch (e: IOException) {
-                throw UpdateException(UpdateTexts.NETWORK)
+                throw networkFailure(slot)
             }
         }
+    }
+
+    /**
+     * Маленький файл релиза (`.sha256`): с GitHub, а через 4 с молчания или сразу при ошибке
+     * параллельно с сайта проекта (первый удачный ответ, второй запрос отменяется).
+     */
+    private suspend fun fetchSmall(pkg: UpdatePackage, url: String, name: String, limit: Int): ByteArray {
+        val accept = "application/octet-stream"
+        val mirror = mirrorFileUrl(pkg.tag, name)
+        return try {
+            if (mirror == null) {
+                fetch(url, accept, limit)
+            } else {
+                withBackup(UPDATE_BACKUP_AFTER_MS, { fetch(url, accept, limit) }, { fetch(mirror, accept, limit) })
+            }
+        } catch (e: UpdateException) {
+            throw unreachable(e)
+        }
+    }
 
     // ---------------------------------------------------------- скачивание
 
@@ -236,7 +322,7 @@ object UpdateHolder {
 
     /** Отмена скачивания: частичный файл удаляется, остаётся «Доступна версия». */
     fun cancel() {
-        call?.cancel()
+        // Отмена корутины отменяет и вызов OkHttp (см. `blocking`), откуда бы ни шло скачивание.
         job?.cancel()
     }
 
@@ -250,48 +336,73 @@ object UpdateHolder {
 
     private suspend fun runDownload(folder: File, pkg: UpdatePackage, found: UpdateAvailable) {
         cleanup(folder)
-        if (!folder.mkdirs() && !folder.isDirectory) throw UpdateException(UpdateTexts.WRITE)
-        val expected = parseSha256(String(fetch(pkg.shaUrl, "application/octet-stream", UPDATE_SHA_LIMIT), Charsets.UTF_8))
+        if (!folder.mkdirs() && !folder.isDirectory) throw UpdateException(UpdateTexts.WRITE, local = true)
+        val expected = parseSha256(String(fetchSmall(pkg, pkg.shaUrl, "${pkg.name}.sha256", UPDATE_SHA_LIMIT), Charsets.UTF_8))
             ?: throw UpdateException(UpdateTexts.BAD_CHECKSUM_FILE)
         if (pkg.size > UPDATE_PACKAGE_LIMIT) throw UpdateException(UpdateTexts.TOO_BIG)
         checkSpace(folder, pkg.size)
         val part = File(folder, PART_NAME)
-        val digest = MessageDigest.getInstance("SHA-256")
-        open(pkg.url, "application/octet-stream").use { response ->
-            val body = response.body ?: throw UpdateException(UpdateTexts.BAD_RESPONSE)
-            val total = body.contentLength().takeIf { it > 0 } ?: pkg.size
-            if (total > UPDATE_PACKAGE_LIMIT) throw UpdateException(UpdateTexts.TOO_BIG)
-            checkSpace(folder, total)
-            var done = 0L
-            var shownAt = 0L
-            val buffer = ByteArray(64 * 1024)
-            body.byteStream().use { input ->
-                part.outputStream().use { output ->
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        done += n
-                        if (done > UPDATE_PACKAGE_LIMIT) throw UpdateException(UpdateTexts.TOO_BIG)
-                        digest.update(buffer, 0, n)
-                        output.write(buffer, 0, n)
-                        val now = System.nanoTime()
-                        if (now - shownAt > 250_000_000L) {
-                            shownAt = now
-                            _state.value = UpdateState.Downloading(found, done, total)
+        // Сам файл параллельно не качаем: сначала GitHub, а ошибка или обрыв — сайт проекта, с нуля.
+        var first: UpdateException? = null
+        var hex: String? = null
+        for (url in listOfNotNull(pkg.url, mirrorFileUrl(pkg.tag, pkg.name))) {
+            try {
+                hex = streamApk(folder, part, url, pkg, found)
+                break
+            } catch (e: UpdateException) {
+                currentCoroutineContext().ensureActive()
+                if (e.local) throw e
+                if (first == null) first = e
+            }
+        }
+        if (hex == null) throw unreachable(first ?: UpdateException(UpdateTexts.NETWORK, network = true))
+        // Под настоящим именем файл появляется только после совпадения суммы.
+        if (!sha256Matches(hex, expected)) throw UpdateException(UpdateTexts.CORRUPT)
+        if (!part.renameTo(File(folder, UPDATE_APK_NAME))) throw UpdateException(UpdateTexts.WRITE, local = true)
+    }
+
+    /** Одна попытка скачать APK из [url] в `.part` с нуля (прогресс сбрасывается). Возвращает SHA-256 в hex. */
+    private suspend fun streamApk(folder: File, part: File, url: String, pkg: UpdatePackage, found: UpdateAvailable): String =
+        blocking { slot ->
+            val digest = MessageDigest.getInstance("SHA-256")
+            _state.value = UpdateState.Downloading(found, 0, pkg.size)
+            open(slot, url, "application/octet-stream").use { response ->
+                val body = response.body ?: throw UpdateException(UpdateTexts.BAD_RESPONSE)
+                val total = body.contentLength().takeIf { it > 0 } ?: pkg.size
+                if (total > UPDATE_PACKAGE_LIMIT) throw UpdateException(UpdateTexts.TOO_BIG, local = true)
+                checkSpace(folder, total)
+                var done = 0L
+                var shownAt = 0L
+                val buffer = ByteArray(64 * 1024)
+                body.byteStream().use { input ->
+                    part.outputStream().use { output ->
+                        while (true) {
+                            if (slot.cancelled) throw CancellationException("отмена")
+                            val n = try {
+                                input.read(buffer)
+                            } catch (e: IOException) {
+                                throw networkFailure(slot)
+                            }
+                            if (n < 0) break
+                            done += n
+                            if (done > UPDATE_PACKAGE_LIMIT) throw UpdateException(UpdateTexts.TOO_BIG, local = true)
+                            digest.update(buffer, 0, n)
+                            output.write(buffer, 0, n)
+                            val now = System.nanoTime()
+                            if (now - shownAt > 250_000_000L) {
+                                shownAt = now
+                                _state.value = UpdateState.Downloading(found, done, total)
+                            }
                         }
                     }
                 }
             }
+            toHex(digest.digest())
         }
-        // Под настоящим именем файл появляется только после совпадения суммы.
-        if (!sha256Matches(toHex(digest.digest()), expected)) throw UpdateException(UpdateTexts.CORRUPT)
-        if (!part.renameTo(File(folder, UPDATE_APK_NAME))) throw UpdateException(UpdateTexts.WRITE)
-    }
 
     /** Места нужно вдвое больше файла: сам файл и запас системе на установку. */
     private fun checkSpace(folder: File, size: Long) {
-        if (size > 0 && folder.usableSpace < size * 2) throw UpdateException(UpdateTexts.NO_SPACE)
+        if (size > 0 && folder.usableSpace < size * 2) throw UpdateException(UpdateTexts.NO_SPACE, local = true)
     }
 
     // ------------------------------------------------------------ установка

@@ -70,6 +70,29 @@ impl MiniPrefs {
     }
 }
 
+/// Сколько раз подряд возвращать окну его размер: оконный менеджер Linux может
+/// настаивать на своём, спорить с ним без конца нельзя.
+const MAX_RESIZES: u8 = 3;
+
+/// Окно стало не того размера (масштаб другого монитора, прилипание к краю) —
+/// пора вернуть `wanted`. `tries` — счётчик попыток подряд: верный размер его
+/// обнуляет.
+pub fn needs_resize(actual: Size, wanted: Size, tries: &mut u8) -> bool {
+    // Округление при дробном масштабе — меньше двух единиц.
+    let close = |a: f32, b: f32| (a - b).abs() < 2.0;
+    if close(actual.width, wanted.width) && close(actual.height, wanted.height) {
+        *tries = 0;
+        return false;
+    }
+    // Свёрнутое окно без рамки докладывает размер крошечной плашки.
+    let minimized = actual.height * 2.0 < wanted.height;
+    if minimized || *tries >= MAX_RESIZES {
+        return false;
+    }
+    *tries += 1;
+    true
+}
+
 /// Уровень окна: закреплённое — поверх остальных.
 pub fn level(pinned: bool) -> window::Level {
     if pinned {
@@ -212,6 +235,25 @@ mod tests {
         // Плохое значение прежнее положение не стирает.
         prefs.moved(Point::new(900_000.0, 0.0));
         assert_eq!(prefs.position, Some(Point::new(300.0, 200.0)));
+    }
+
+    #[test]
+    fn window_returns_to_its_size() {
+        let mut tries = 0;
+        assert!(!needs_resize(TALL, TALL, &mut tries));
+        // Дробный масштаб: округление не считается.
+        assert!(!needs_resize(Size::new(320.6, 439.2), TALL, &mut tries));
+        // Свёрнутое окно.
+        assert!(!needs_resize(Size::new(160.0, 28.0), TALL, &mut tries));
+        assert!(!needs_resize(Size::new(160.0, 28.0), COMPACT, &mut tries));
+        let grown = Size::new(640.0, 880.0);
+        for _ in 0..MAX_RESIZES {
+            assert!(needs_resize(grown, TALL, &mut tries));
+        }
+        // Система настаивает: больше не спорим, пока размер не станет верным.
+        assert!(!needs_resize(grown, TALL, &mut tries));
+        assert!(!needs_resize(TALL, TALL, &mut tries));
+        assert!(needs_resize(grown, TALL, &mut tries));
     }
 
     #[test]

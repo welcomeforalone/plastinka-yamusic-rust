@@ -555,6 +555,9 @@ fun FullPlayer(
     player: PlayerController?,
     model: AppViewModel,
     onClose: () -> Unit,
+    // Меню трека просило открыть текст песни: плеер сразу показывает его и сообщает через [onLyricsShown].
+    lyricsPending: Boolean = false,
+    onLyricsShown: () -> Unit = {},
     // Выключается на время анимации закрытия: уходящий плеер не перехватывает «назад».
     backEnabled: Boolean = true,
     // Кнопка «Мини-плеер» (PiP); `null` — режим на устройстве не поддерживается.
@@ -579,7 +582,14 @@ fun FullPlayer(
     var showLyrics by remember { mutableStateOf(false) }
     var showSound by remember { mutableStateOf(false) }
     var showSync by remember { mutableStateOf(false) }
+    var showShare by remember { mutableStateOf(false) }
     val syncLinked = syncLinked()
+    LaunchedEffect(lyricsPending) {
+        if (lyricsPending) {
+            showLyrics = true
+            onLyricsShown()
+        }
+    }
     // Плеер закрывается: листы и текст не должны пережить его, если его откроют снова.
     LaunchedEffect(backEnabled) {
         if (!backEnabled) {
@@ -587,6 +597,7 @@ fun FullPlayer(
             showLyrics = false
             showSound = false
             showSync = false
+            showShare = false
         }
     }
 
@@ -625,14 +636,30 @@ fun FullPlayer(
                 ) {
                     PlIcon(R.drawable.ic_chevron_down, 28.dp, Pl.text)
                 }
-                TrackMoreButton(
-                    track,
-                    Modifier.align(Alignment.CenterEnd),
-                    iconSize = 24.dp,
-                    tint = Pl.text,
-                )
+                // Справа «…», левее «Поделиться»; «Текст» из меню трека открывается поверх этого плеера.
+                androidx.compose.runtime.CompositionLocalProvider(
+                    LocalOpenCurrentLyrics provides { showLyrics = true },
+                ) {
+                    TrackMoreButton(
+                        track,
+                        Modifier.align(Alignment.CenterEnd),
+                        iconSize = 24.dp,
+                        tint = Pl.text,
+                    )
+                }
+                Box(
+                    Modifier
+                        .align(Alignment.CenterEnd)
+                        .offset(x = (-44).dp)
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable { showShare = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    PlIcon(R.drawable.ic_share, 22.dp, Pl.text)
+                }
                 Column(
-                    Modifier.align(Alignment.Center).padding(horizontal = 56.dp),
+                    Modifier.align(Alignment.Center).padding(horizontal = 100.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     PlText(
@@ -763,6 +790,9 @@ fun FullPlayer(
     }
     if (showSync) {
         SyncSheet(onDismiss = { showSync = false }, onOpenSettings = onOpenSyncSettings)
+    }
+    if (showShare) {
+        ShareSheet(track, onDismiss = { showShare = false })
     }
 }
 
@@ -1022,8 +1052,8 @@ private fun QueueSheet(
                                 Spacer(Modifier.height(2.dp))
                                 // Играем с этого трека, очередь не пересоздаётся.
                                 QueueRow(upcoming, current = false, soundOn = false, onClick = {
-                                    val index = queue.tracks.indexOfFirst { it.id == upcoming.id }
-                                    if (index >= 0) player?.seekTo(index, 0)
+                                    // Один трек может стоять в очереди дважды: берём место «Следующего», а не первый такой же.
+                                    player?.nextIndex()?.let { player.seekTo(it, 0) }
                                 })
                             }
                         }

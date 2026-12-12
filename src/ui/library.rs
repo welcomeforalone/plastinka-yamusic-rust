@@ -21,6 +21,7 @@ mod plugins;
 mod queue_panel;
 mod restore;
 mod together;
+mod track_menu;
 mod wave;
 
 use std::collections::HashSet;
@@ -73,8 +74,9 @@ pub use listen::Msg as ListenMsg;
 pub use pages::Target;
 use pages::{Collected, Collections, Entry, Loaded, PlaylistTab, SearchState, ShelfId};
 pub use plugins::Msg as PluginMsg;
-use plugins::{PluginIo, Replace, TrackMenu};
+use plugins::{PluginIo, Replace};
 pub use together::Msg as TogetherMsg;
+pub use track_menu::Msg as TrackMenuMsg;
 pub use wave::Msg as WaveMsg;
 use wave::{Leave, Wave};
 
@@ -427,8 +429,10 @@ pub enum Message {
     /// Открыть или закрыть полноэкранный плеер.
     Fullscreen(bool),
     Audio(audio::Event),
-    /// Плагины: загрузка данных, меню трека, замены.
+    /// Плагины: загрузка данных, замены.
     Plugin(plugins::Msg),
+    /// Меню трека и его диалоги.
+    TrackMenu(track_menu::Msg),
     /// Скачивание: «Скачать», «Скачать всё», папка.
     Download(downloads::Msg),
     /// «Моя волна».
@@ -626,7 +630,9 @@ pub struct Library {
     dl: downloads::Downloads,
     /// Где последний раз нажали мышь: там открывается меню трека.
     pointer: Point,
-    menu: Option<TrackMenu>,
+    menu: Option<track_menu::Menu>,
+    /// Диалоги меню трека и список «Не нравится».
+    tm: track_menu::State,
     replace: Option<Replace>,
     /// Трек, который включили вручную: Slopless его не пропускает.
     chosen: Option<String>,
@@ -770,8 +776,10 @@ fn still_volume(volume: f32) -> Animation<f32> {
 /// производительности); `liked-wave` — играть «Мне нравится» и открыть «Мою волну»; `wave` —
 /// запустить «Мою волну»; `lyrics` — играть «Мне нравится» и открыть панель
 /// текста; `queue` — то же с панелью очереди; `fullscreen` — то же с полноэкранным плеером; `wave-menu` —
-/// запустить «Мою волну» и открыть меню её настроек; `settings` — открыть
-/// «Настройки». Ничего не сохраняет.
+/// запустить «Мою волну» и открыть меню её настроек; `track-menu` — играть
+/// «Мне нравится» и открыть меню первого трека, `track-playlist` и
+/// `track-about` — сразу его диалоги; `settings` — открыть «Настройки».
+/// Ничего не сохраняет.
 #[cfg(debug_assertions)]
 fn test_start() -> Vec<Task<Message>> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -816,6 +824,25 @@ fn test_start() -> Vec<Task<Message>> {
             Task::done(Message::Nav(Section::Wave)),
             Task::done(Message::Wave(WaveMsg::Start)),
         ],
+        Ok(name @ ("track-menu" | "track-playlist" | "track-about")) => {
+            let mut steps = vec![
+                Task::done(Message::PlayList(ListKey::Liked)),
+                Task::done(Message::Nav(Section::Liked)),
+                Task::done(Message::Plugin(PluginMsg::Pointer(Point::new(
+                    900.0, 400.0,
+                )))),
+                Task::done(Message::TrackMenu(TrackMenuMsg::Open(ListKey::Liked, 0))),
+            ];
+            let action = match name {
+                "track-playlist" => Some(track_menu::Action::AddToPlaylist),
+                "track-about" => Some(track_menu::Action::About),
+                _ => None,
+            };
+            steps.extend(
+                action.map(|action| Task::done(Message::TrackMenu(TrackMenuMsg::Do(action)))),
+            );
+            steps
+        }
         _ => Vec::new(),
     }
 }
@@ -902,6 +929,7 @@ impl Library {
             dl: downloads::Downloads::default(),
             pointer: Point::ORIGIN,
             menu: None,
+            tm: track_menu::State::new(),
             replace: None,
             chosen: None,
             wave: Wave::new(),
@@ -1085,6 +1113,7 @@ impl Library {
             || self.history_loading()
             || self.listen_loading()
             || self.wave_animating()
+            || self.menu_loading()
     }
 
     /// Насколько выехал полноэкранный плеер: 0 — его нет, 1 — во всё окно.
@@ -1583,6 +1612,7 @@ impl Library {
             }
             Message::Audio(event) => self.audio_event(event),
             Message::Plugin(msg) => return self.plugin_update(msg),
+            Message::TrackMenu(msg) => return self.track_menu_update(msg),
             Message::Download(msg) => return self.download_update(msg),
             Message::Wave(msg) => return self.wave_update(msg),
             Message::ToggleLike(track) => return self.toggle_like(track),
@@ -2893,7 +2923,7 @@ impl Library {
                 .align_y(Alignment::Center)
                 .width(Length::Fill),
         )
-        .on_right_press(Lib(Message::Plugin(PluginMsg::PlayerMenu)));
+        .on_right_press(Lib(Message::TrackMenu(track_menu::Msg::OpenPlayer)));
         let split = split(bar_width, compact);
         let now_playing = container(now_playing).width(match (split.tight, compact) {
             (true, _) => Length::Fill,
@@ -3053,7 +3083,7 @@ impl Library {
                     Icon::More,
                     Size::S,
                     false,
-                    on(Message::Plugin(PluginMsg::PlayerMenu)),
+                    on(Message::TrackMenu(track_menu::Msg::OpenPlayer)),
                 ),
                 "Меню трека",
                 tooltip::Position::Top,
@@ -3719,7 +3749,7 @@ fn liked_header_at<'a>(tracks: &[Track], actions: Option<bool>, width: f32) -> E
 const HEADER_COVER: f32 = 176.0;
 
 /// Колонки строки: номер 32, обложка 40, название, альбом 240, «нравится» 32,
-/// длительность 44.
+/// длительность 44 и кнопка «…» 32.
 fn columns<'a>(
     index: Element<'a, App>,
     cover: Element<'a, App>,
@@ -3727,6 +3757,7 @@ fn columns<'a>(
     album: Element<'a, App>,
     like: Element<'a, App>,
     duration: Element<'a, App>,
+    more: Element<'a, App>,
 ) -> Element<'a, App> {
     row![
         container(index).center(32),
@@ -3734,7 +3765,13 @@ fn columns<'a>(
         container(title).width(Length::Fill).clip(true),
         container(album).width(240).clip(true),
         container(like).center(32),
-        container(duration).width(44).align_x(Alignment::End),
+        // Длительность и кнопка «…» вплотную: «…» не сдвигает вёрстку.
+        row![
+            container(duration).width(44).align_x(Alignment::End),
+            container(more).center(32),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center),
     ]
     .spacing(16)
     .align_y(Alignment::Center)
@@ -3831,6 +3868,7 @@ fn list_header<'a>() -> Element<'a, App> {
             caption("АЛЬБОМ").into(),
             Space::new().into(),
             icon(Icon::Clock, 16.0, theme::text_tertiary()).into(),
+            Space::new().into(),
         ))
         .height(36)
         .center_y(36)
@@ -4007,6 +4045,7 @@ fn skeleton<'a>(turn: f32) -> Element<'a, App> {
                 bar(if long { 160.0 } else { 120.0 }, 10.0),
                 Space::new().into(),
                 bar(32.0, 10.0),
+                Space::new().into(),
             ))
             .height(ROW)
             .center_y(ROW)

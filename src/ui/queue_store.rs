@@ -61,12 +61,20 @@ pub struct WaveItem {
     pub colors: Option<WaveColors>,
 }
 
+/// Трек, по которому запущена «Моя волна по треку».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveSeed {
+    pub id: String,
+    pub title: String,
+}
+
 /// Что нужно, чтобы продолжить волну: данные треков (по одному на трек
-/// очереди) и повтор трека.
+/// очереди), повтор трека и трек-seed, если волна по треку.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WaveState {
     pub items: Vec<WaveItem>,
     pub repeat_one: bool,
+    pub seed: Option<WaveSeed>,
 }
 
 /// Очередь, как её видит окно.
@@ -132,6 +140,11 @@ struct File {
     wave: bool,
     #[serde(default)]
     repeat_one: bool,
+    /// Волна по треку: номер и название трека.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed_title: Option<String>,
     tracks: Vec<StoredTrack>,
     #[serde(default)]
     items: Vec<StoredItem>,
@@ -303,6 +316,12 @@ fn encode(snapshot: &Snapshot) -> Result<Vec<u8>, String> {
         repeat: snapshot.repeat,
         wave: wave.is_some(),
         repeat_one: wave.is_some_and(|wave| wave.repeat_one),
+        seed_id: wave
+            .and_then(|wave| wave.seed.as_ref())
+            .map(|seed| seed.id.clone()),
+        seed_title: wave
+            .and_then(|wave| wave.seed.as_ref())
+            .map(|seed| seed.title.clone()),
         tracks: snapshot.tracks.iter().map(StoredTrack::from).collect(),
         items: wave
             .map(|wave| wave.items.iter().map(StoredItem::from).collect())
@@ -326,9 +345,14 @@ fn decode(bytes: &[u8]) -> Option<Snapshot> {
     for stored in file.tracks {
         tracks.push(stored.into_track()?);
     }
+    let seed = match (file.seed_id, file.seed_title) {
+        (Some(id), Some(title)) => Some(WaveSeed { id, title }),
+        _ => None,
+    };
     let wave = file.wave.then(|| WaveState {
         items: file.items.into_iter().map(WaveItem::from).collect(),
         repeat_one: file.repeat_one,
+        seed,
     });
     Some(Snapshot {
         uid: file.uid,
@@ -562,6 +586,10 @@ mod tests {
             wave: Some(WaveState {
                 items,
                 repeat_one: true,
+                seed: Some(WaveSeed {
+                    id: "42".to_owned(),
+                    title: "Трек".to_owned(),
+                }),
             }),
             ..snapshot(count)
         }

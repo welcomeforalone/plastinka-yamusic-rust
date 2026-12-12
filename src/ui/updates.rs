@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::texts::sentence;
 use crate::update::{Available, Check, Installed, Package};
 
 /// Что сейчас с обновлением. В `config.toml` не пишется.
@@ -110,7 +111,7 @@ impl State {
             Self::Downloading(_) => "Скачиваем…".to_owned(),
             Self::Installed(_) => "Обновление установлено. Перезапустите Plastinka".to_owned(),
             Self::Verified => "Файл скачан и проверен, замена не выполнялась (отладка)".to_owned(),
-            Self::Failed(text) => text.clone(),
+            Self::Failed(text) => sentence(text),
         }
     }
 }
@@ -180,7 +181,7 @@ mod tests {
         let mut failed = State::Available(found(true));
         assert!(failed.start_install().is_some());
         failed.installed(Err("Обновление не установлено".to_owned()));
-        assert_eq!(failed.status(), "Обновление не установлено");
+        assert_eq!(failed.status(), "Обновление не установлено.");
         assert_eq!(failed.restart_target(), None);
     }
 

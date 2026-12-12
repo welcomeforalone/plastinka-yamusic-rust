@@ -16,6 +16,7 @@ import ru.plastinka.Diagnostics
 import ru.plastinka.PlastinkaApp
 import ru.plastinka.data.AccountInfo
 import ru.plastinka.data.DeviceCode
+import ru.plastinka.data.PlaylistCard
 import ru.plastinka.data.Prefs
 import ru.plastinka.data.WaveActivity
 import ru.plastinka.data.WaveSettings
@@ -398,6 +399,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // Сервис воспроизведения получил 401 от потока: токен не принят.
         viewModelScope.launch { AuthEvents.relogin.collect { relogin() } }
         viewModelScope.launch { QueueHolder.likedIds.collect(::syncLikedList) }
+        // Трек добавлен в плейлист или плейлист создан из меню трека: коллекция и страница обновляются.
+        viewModelScope.launch { PlaylistChanges.events.collect(::onPlaylistChanged) }
         // Ошибка запуска волны устаревает, когда пользователь включил другой список:
         // иначе вкладка «Волна» так и показывала бы её вместо играющего трека.
         viewModelScope.launch {
@@ -418,14 +421,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * очередь. `restart` — смена настроек: прежний запуск (если ещё идёт) отменяется.
      */
     @Suppress("UNUSED_PARAMETER") // контроллер берётся в момент вызова из PlayerHolder, не тот, что был при нажатии
-    fun startWave(player: PlayerController?, restart: Boolean = false) {
+    fun startWave(player: PlayerController?, restart: Boolean = false, seedTrack: Track? = null) {
         val token = plastinka.tokenStore.load() ?: return
         if (_waveStarting.value && !restart) return
+        // «Моя волна по треку» — только для настоящего номера: у загруженного файла его нет.
+        val trackSeed = seedTrack?.takeIf { ru.plastinka.data.YandexApi.isNumericId(it.id) }?.let { "track:${it.id}" }
         waveJob?.cancel()
         val gen = ++waveGen
         _waveStarting.value = true
         _waveError.value = null
-        val seeds = Prefs.waveSettings.seeds()
+        val seeds = trackSeed?.let { listOf(it) } ?: Prefs.waveSettings.seeds()
+        val title = if (trackSeed != null && seedTrack != null) waveByTrackTitle(seedTrack) else "Моя волна"
         waveJob = viewModelScope.launch {
             try {
                 val batch = plastinka.api.startWave(token, seeds)
@@ -437,9 +443,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     Diagnostics.event("волна: запуск без подключённого контроллера, очередь не меняется")
                 } else {
                     ru.plastinka.playback.PlaybackService.waveStarted(
-                        batch.session, batch.batchId, batch.from,
+                        batch.session, batch.batchId, batch.from, trackSeed,
                     )
-                    live.playQueue(batch.tracks, 0, "Моя волна", isWave = true)
+                    live.playQueue(batch.tracks, 0, title, isWave = true, waveSeed = trackSeed)
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1016,6 +1022,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _collection.value = CollectionUi()
         _waveStations.value = WaveStations.Idle
         _login.value = LoginUi()
+    }
+
+    /** «Не нравится» из меню трека (запись в аккаунт по нажатию); играющему включается следующий. */
+    fun dislikeTrack(track: Track) {
+        ru.plastinka.playback.TrackActions.dislikeTrack(plastinka, viewModelScope, track, PlayerHolder.current?.controller)
+    }
+
+    /**
+     * Плейлисты изменились: новый встаёт в начало списка коллекции, у прежнего растёт число треков;
+     * открытая (или недавно открытая) страница этого плейлиста перечитывается в фоне.
+     */
+    private fun onPlaylistChanged(change: PlaylistChange) {
+        val old = _collection.value
+        val list = old.playlists
+        if (list != null) {
+            val updated = if (change.createdTitle != null) {
+                if (list.any { it.uid == change.uid && it.kind == change.kind }) {
+                    list
+                } else {
+                    listOf(PlaylistCard(change.uid, change.kind, change.createdTitle, null, 0)) + list
+                }
+            } else {
+                list.map { if (it.uid == change.uid && it.kind == change.kind) it.copy(trackCount = it.trackCount + 1) else it }
+            }
+            _collection.value = old.copy(playlists = updated)
+        }
+        if (change.createdTitle == null && playlist.state.value.key == "${change.uid}:${change.kind}") {
+            loadPlaylist(change.uid, change.kind, force = true)
+        }
     }
 
     fun toggleLike(track: Track) {

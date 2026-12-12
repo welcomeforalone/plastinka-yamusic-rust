@@ -35,6 +35,7 @@ mod theme;
 mod updates;
 mod visualizer;
 mod widgets;
+mod win_dpi;
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -495,6 +496,8 @@ pub enum Message {
     MiniMoved(window::Id, iced::Point),
     /// Системный дескриптор окна (только Windows) для таймера перетаскивания.
     NativeHandle(Option<isize>),
+    /// То же у мини-плеера.
+    MiniHandle(Option<isize>),
     /// Команда системного плеера (медиаклавиши, оверлей, MPRIS).
     Media(media_controls::Command),
     /// Значок в трее заводится на первом сообщении, уже в цикле окна.
@@ -698,6 +701,8 @@ pub struct App {
     mini: Option<window::Id>,
     /// Закреплено поверх других окон (по умолчанию да).
     mini_pinned: bool,
+    /// Сколько раз подряд мини-плееру возвращали его размер.
+    mini_resizes: u8,
     /// Положение и раскладка мини-плеера (`[mini_player]` в `config.toml`).
     mini_prefs: mini::MiniPrefs,
     /// Окно закрывается: статус Discord уже убран.
@@ -775,6 +780,7 @@ impl App {
             hwnd: None,
             mini: None,
             mini_pinned: true,
+            mini_resizes: 0,
             mini_prefs: mini::MiniPrefs::default(),
             closing: false,
             plugins: PluginSettings::default(),
@@ -1168,6 +1174,12 @@ impl App {
                 if self.window == Some(id) {
                     return self.handle(Message::WindowResized(size));
                 }
+                // Мини-плеер всегда своего размера, что бы с ним ни сделала система.
+                if self.mini == Some(id)
+                    && mini::needs_resize(size, self.mini_prefs.size(), &mut self.mini_resizes)
+                {
+                    return window::resize(id, self.mini_prefs.size());
+                }
             }
             Message::CloseRequested(id) => {
                 return if self.mini == Some(id) {
@@ -1198,8 +1210,16 @@ impl App {
             Message::NativeHandle(hwnd) => {
                 if let Some(hwnd) = hwnd {
                     drag_pulse::set_window(hwnd);
+                    win_dpi::install(hwnd);
                 }
                 self.hwnd = hwnd;
+            }
+            Message::MiniHandle(hwnd) => {
+                if let Some(hwnd) = hwnd {
+                    win_dpi::install(hwnd);
+                    // Запомненное место могло быть на мониторе, которого уже нет.
+                    win_dpi::pull_to_screen(hwnd);
+                }
             }
             Message::Media(command) => {
                 let http = self.http.as_ref().ok();
@@ -1962,13 +1982,15 @@ impl App {
         }
         let (id, open) = window::open(mini::settings(&self.mini_prefs, self.mini_pinned));
         self.mini = Some(id);
+        self.mini_resizes = 0;
         let http = self.http.as_ref().ok();
         let cover = match &self.screen {
             Screen::Main(library) => self.covers.want_big(library.mini_cover(), http),
             _ => Task::none(),
         };
         Task::batch([
-            open.map(|_| Message::Noop),
+            open.discard()
+                .chain(window::run(id, native_handle).map(Message::MiniHandle)),
             self.with_window(|main| window::minimize(main, true)),
             cover,
         ])
@@ -2925,7 +2947,7 @@ impl App {
             if let Some(menu) = library.wave_menu(self.now, window_size, self.moment().sidebar) {
                 layers = layers.push(menu);
             }
-            if let Some(overlay) = library.overlay(self.size) {
+            if let Some(overlay) = library.overlay(self.size, &self.covers, self.turn()) {
                 layers = layers.push(overlay);
             }
         }
@@ -2947,7 +2969,13 @@ impl App {
                 Screen::Main(library) => library.listen_restore_text(),
                 _ => "",
             };
-            layers = layers.push(gate::dialog(dialog, shown, self.dialog.is_some(), detail));
+            layers = layers.push(gate::dialog(
+                dialog,
+                shown,
+                self.dialog.is_some(),
+                detail,
+                self.size,
+            ));
         }
         // Переходам — кадры с частотой экрана, спиннерам и спектру хватает 30
         // в секунду. Когда ничего не движется, кадров нет вовсе.

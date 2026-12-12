@@ -14,6 +14,7 @@ import ru.plastinka.data.Prefs
 import ru.plastinka.data.UpdateHolder
 import ru.plastinka.data.UpdateState
 import ru.plastinka.data.status
+import ru.plastinka.data.updateLatestPage
 
 /** «Обновления»: версия, автопроверка, проверка и установка. Логика — в `data/UpdateHolder.kt`. */
 @Composable
@@ -25,8 +26,8 @@ fun UpdatesScreen(onBack: () -> Unit) {
             StatusRow("Установленная версия", "Установлена версия ${UpdateHolder.installedVersion}")
             ToggleRow(
                 title = "Проверять обновления автоматически",
-                subtitle = "При запуске, не чаще раза в 6 часов. Скачивается только с GitHub проекта, " +
-                    "файл сверяется по SHA-256",
+                subtitle = "При запуске, не чаще раза в 6 часов. Файл — только из релиза проекта, " +
+                    "SHA-256 проверяется",
                 checked = Prefs.autoUpdate,
                 onChange = Prefs::changeAutoUpdate,
             )
@@ -70,6 +71,17 @@ fun UpdatesScreen(onBack: () -> Unit) {
                                 onClick = { openUrl(context, s.found.pageUrl) },
                             )
                         }
+                        CheckPill(true)
+                    }
+                    is UpdateState.Failed -> {
+                        // GitHub у части провайдеров не отвечает: страницу релиза можно открыть в браузере.
+                        Pill(
+                            "Открыть страницу релиза",
+                            kind = PillKind.Tonal,
+                            height = 40.dp,
+                            fillWidth = true,
+                            onClick = { openUrl(context, updateLatestPage()) },
+                        )
                         CheckPill(true)
                     }
                     else -> CheckPill(true)

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Сборка сайта для GitHub Pages: страницы из site/, нужные скриншоты из
 # docs/screenshots, иконка из assets/app. Подставляет адрес сайта, версию
-# последнего релиза и дату.
+# последнего релиза и дату. Файлы релиза (`dl/`, `latest.json`) докладывает
+# pages.yml: в местной сборке ссылки на них никуда не ведут.
 #
 # Запуск: sh site/build.sh КАТАЛОГ АДРЕС_САЙТА ВЕРСИЯ
 # Пример: sh site/build.sh _site https://welcomeforalone.github.io/plastinka-yamusic-rust 1.0.0

@@ -26,8 +26,8 @@ use crate::plugins::slopless::{self, Label};
 use crate::plugins::{PluginSettings, copy_name, stale, unix_now};
 use crate::relink::{self, Relinks};
 use crate::texts::{plural, sentence};
-use crate::ui::icons::{Icon, icon};
-use crate::ui::queue::ListKey;
+use crate::ui::covers::Covers;
+use crate::ui::icons::Icon;
 use crate::ui::settings::Entry;
 use crate::ui::settings::controls::{segments, setting_row, switch};
 use crate::ui::theme::{self, Style};
@@ -36,11 +36,6 @@ use crate::ui::{Dialog, Failure, FailureKind, anim};
 
 /// Сколько ИИ-треков подряд пропускать, прежде чем сдаться.
 pub(super) const MAX_AI_SKIPS: usize = 50;
-/// Меню трека: ширина, высота пункта, поля.
-const MENU_WIDTH: f32 = 280.0;
-const MENU_ITEM: f32 = 36.0;
-const MENU_PAD: f32 = 6.0;
-const MENU_TITLE: f32 = 40.0;
 /// Сколько результатов показывать в диалоге замены.
 const REPLACE_RESULTS: usize = 8;
 const REPLACE_ID: &str = "replace-search";
@@ -59,12 +54,6 @@ pub(super) struct PluginIo {
     slop_saving: bool,
     explicit_dirty: bool,
     explicit_saving: bool,
-}
-
-/// Меню трека у курсора.
-pub(super) struct TrackMenu {
-    track: Track,
-    at: Point,
 }
 
 /// Диалог «Заменить на…»: поиск трека Яндекса или ссылка.
@@ -119,10 +108,6 @@ pub enum Msg {
     AlbumVolumes(u64, Result<Vec<Track>, Failure>),
     /// Где нажали мышь (см. `ui::pointer`).
     Pointer(Point),
-    TrackMenu(ListKey, usize),
-    PlayerMenu,
-    CloseMenu,
-    CopyName(Track),
     OpenReplace(Track),
     ReplaceInput(String),
     ReplaceSettled(u64),
@@ -363,13 +348,14 @@ impl Library {
     // ---------------------------------------------------------- звук
 
     /// Пропускать ли трек как ИИ: Slopless с автопропуском, трек не
-    /// включён вручную.
+    /// включён и не поставлен в очередь вручную.
     pub(super) fn skip_as_ai(&self, track: &Track) -> bool {
         // Ведомый играет то, что включил ведущий: ничего не пропускаем.
         !self.together_follower()
             && self.plugins.slopless
             && self.plugins.autoskip
             && self.chosen.as_deref() != Some(track.id.as_str())
+            && !self.tm.queued.contains(&track.id)
             && self.slop_label(track) == Label::Ai
     }
 
@@ -635,40 +621,6 @@ impl Library {
             Msg::Pointer(at) => {
                 self.pointer = at;
                 None
-            }
-            Msg::TrackMenu(key, index) => {
-                let track = self
-                    .list_tracks(&key)
-                    .and_then(|tracks| tracks.get(index).cloned());
-                if let Some(track) = track {
-                    self.selected = Some((key, index));
-                    self.menu = Some(TrackMenu {
-                        track,
-                        at: self.pointer,
-                    });
-                }
-                None
-            }
-            Msg::PlayerMenu => {
-                if let Some(track) = self.current().cloned() {
-                    self.menu = Some(TrackMenu {
-                        track,
-                        at: self.pointer,
-                    });
-                }
-                None
-            }
-            Msg::CloseMenu => {
-                self.menu = None;
-                None
-            }
-            Msg::CopyName(track) => {
-                self.menu = None;
-                let text = copy_name::format(&self.plugins.copy_format, self.shown(&track));
-                return (
-                    iced::clipboard::write(text.clone()),
-                    Some(Effect::Toast(format!("Скопировано: {text}"))),
-                );
             }
             Msg::OpenReplace(track) => {
                 self.menu = None;
@@ -949,9 +901,9 @@ impl Library {
 
     // ---------------------------------------------------------- поверх окна
 
-    /// Esc: закрыть меню или диалог замены. `false` — их не было.
+    /// Esc: закрыть меню, диалог меню или диалог замены. `false` — их не было.
     pub fn close_overlay(&mut self) -> bool {
-        if self.replace.take().is_some() {
+        if self.replace.take().is_some() || self.tm.dialog.take().is_some() {
             return true;
         }
         self.menu.take().is_some()
@@ -960,107 +912,18 @@ impl Library {
             || self.close_wave_menu()
     }
 
-    /// Меню трека или диалог замены поверх окна размером `window`.
-    pub fn overlay(&self, window: Size) -> Option<Element<'_, App>> {
+    /// Меню трека или диалог поверх окна размером `window`. `turn` — оборот
+    /// спиннеров.
+    pub fn overlay<'a>(
+        &'a self,
+        window: Size,
+        covers: &'a Covers,
+        turn: f32,
+    ) -> Option<Element<'a, App>> {
         if let Some(replace) = &self.replace {
             return Some(self.replace_view(replace));
         }
-        self.menu.as_ref().map(|menu| self.menu_view(menu, window))
-    }
-
-    fn menu_view<'a>(&'a self, menu: &'a TrackMenu, window: Size) -> Element<'a, App> {
-        let track = &menu.track;
-        let shown = self.shown(track);
-        let mut items: Vec<Element<'a, App>> = Vec::new();
-        if self.can_download() {
-            items.push(menu_item(
-                Icon::Download,
-                "Скачать".to_owned(),
-                Lib(Message::Download(super::downloads::Msg::Track(
-                    track.clone(),
-                ))),
-            ));
-        }
-        if self.plugins.copy_name {
-            items.push(menu_item(
-                Icon::Copy,
-                "Скопировать название".to_owned(),
-                Lib(plugin(Msg::CopyName(track.clone()))),
-            ));
-        }
-        if let Some(album) = &shown.album_id {
-            items.push(menu_item(
-                Icon::Album,
-                "Перейти к альбому".to_owned(),
-                Lib(Message::Open(super::Target::Album(album.clone()))),
-            ));
-        }
-        if let Some((id, name)) = shown
-            .artists
-            .iter()
-            .find_map(|artist| artist.id.as_ref().map(|id| (id, &artist.name)))
-        {
-            items.push(menu_item(
-                Icon::Artist,
-                format!("К исполнителю: {name}"),
-                Lib(Message::Open(super::Target::Artist(id.clone()))),
-            ));
-        }
-        if self.plugins.fckcensor {
-            items.push(menu_item(
-                Icon::Search,
-                "Заменить на…".to_owned(),
-                Lib(plugin(Msg::OpenReplace(track.clone()))),
-            ));
-            items.push(menu_item(
-                Icon::Plus,
-                "Свой файл…".to_owned(),
-                Lib(plugin(Msg::PickFile(track.clone()))),
-            ));
-            if let Some(replacement) = self.censor.replacements.tracks.get(&track.id) {
-                items.push(menu_item(
-                    Icon::Close,
-                    format!("Убрать замену ({})", replacement.label()),
-                    Lib(plugin(Msg::ClearReplacement(track.clone().id))),
-                ));
-            }
-        }
-        let count = items.len() as f32;
-        let height = MENU_TITLE + count * MENU_ITEM + 2.0 * MENU_PAD;
-        let title = container(theme::line(
-            format!("{} — {}", shown.artists_text(), shown.display_title()),
-            Style::Caption,
-            theme::text_tertiary(),
-        ))
-        .height(MENU_TITLE)
-        .center_y(MENU_TITLE)
-        .width(Length::Fill)
-        .padding([0.0, 12.0])
-        .clip(true);
-        let card = container(column![title].extend(items).width(Length::Fill))
-            .width(MENU_WIDTH)
-            .padding(MENU_PAD)
-            .style(|_| popover());
-        // У края окна меню отодвигается внутрь, у нижнего — раскрывается вверх.
-        let x = menu.at.x.min(window.width - MENU_WIDTH - 8.0).max(8.0);
-        let y = if menu.at.y + height + 8.0 > window.height {
-            (menu.at.y - height).max(8.0)
-        } else {
-            menu.at.y
-        };
-        let placed = container(opaque(card))
-            .padding(Padding {
-                top: y,
-                left: x,
-                ..Padding::ZERO
-            })
-            .width(Length::Fill)
-            .height(Length::Fill);
-        opaque(
-            mouse_area(placed)
-                .on_press(Lib(plugin(Msg::CloseMenu)))
-                .on_right_press(Lib(plugin(Msg::CloseMenu))),
-        )
+        self.track_menu_overlay(window, covers, turn)
     }
 
     fn replace_view<'a>(&'a self, replace: &'a Replace) -> Element<'a, App> {
@@ -1246,7 +1109,7 @@ impl Library {
             rows.into(),
         ));
 
-        let hint = "Пункт «Скопировать название» в меню трека (правый щелчок) и плеера";
+        let hint = "Свой формат для «Поделиться → Скопировать название» в меню трека";
         let mut rows = column![setting_row(
             "CopyTrackName",
             hint.to_owned(),
@@ -1565,50 +1428,7 @@ fn ago(at: u64) -> String {
     }
 }
 
-fn popover() -> container::Style {
-    container::Style {
-        background: Some(theme::surface_2().into()),
-        border: Border {
-            color: theme::outline(),
-            width: 1.0,
-            radius: widgets::RADIUS_M.into(),
-        },
-        shadow: widgets::popover_shadow(),
-        ..container::Style::default()
-    }
-}
-
-fn menu_item<'a>(name: Icon, caption: String, message: App) -> Element<'a, App> {
-    let content = row![
-        icon(name, 16.0, theme::text_secondary()),
-        theme::line(caption, Style::Body, theme::text_primary()),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center);
-    // Длинная подпись («Убрать замену (…)») обрезается краем пункта.
-    let item = button(container(content).center_y(Length::Fill).clip(true))
-        .width(Length::Fill)
-        .height(MENU_ITEM)
-        .padding([0, 12])
-        .style(|_, status| button::Style {
-            background: match status {
-                button::Status::Pressed => Some(theme::surface_4().into()),
-                _ => None,
-            },
-            border: Border::default().rounded(widgets::RADIUS_S),
-            ..button::Style::default()
-        })
-        .on_press(message);
-    anim::hover_fill(
-        item,
-        theme::clear(theme::surface_3()),
-        theme::surface_3(),
-        widgets::RADIUS_S,
-    )
-    .into()
-}
-
-fn note<'a>(text: &'a str) -> Element<'a, App> {
+pub(super) fn note<'a>(text: &'a str) -> Element<'a, App> {
     container(theme::label(
         text,
         Style::Secondary,
@@ -1618,7 +1438,7 @@ fn note<'a>(text: &'a str) -> Element<'a, App> {
     .into()
 }
 
-fn note_owned<'a>(text: String) -> Element<'a, App> {
+pub(super) fn note_owned<'a>(text: String) -> Element<'a, App> {
     container(theme::label(
         text,
         Style::Secondary,

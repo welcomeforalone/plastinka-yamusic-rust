@@ -3,6 +3,10 @@
 # main, после выхода релиза (версия на сайте — последний опубликованный релиз)
 # и вручную.
 #
+# Рядом со страницами лежит зеркало последнего релиза: `latest.json` с его
+# тегом и `dl/<тег>/` с файлами. К нему приложение обращается, когда GitHub не
+# отвечает (src/update.rs, MIRROR), с него же качают по ссылкам на сайте.
+#
 # Окружение github-pages разрешает публикацию только из main, а событие
 # release идёт на теге (v1.0.1 так и не опубликовался). Поэтому на release
 # сайт не собирается: job `on-release` перезапускает этот workflow на main.
@@ -58,6 +62,21 @@ jobs:
         run: |
           tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
           sh site/build.sh _site "$SITE_URL" "${tag#v}"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      # Не скачалось — сайт не публикуется и остаётся прежним: вместе с ним и
+      # прежнее зеркало, целое.
+      - name: Зеркало релиза
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "_site/dl/$TAG"
+          for file in Plastinka.exe plastinka-linux-x86_64.tar.gz plastinka-macos.zip plastinka-android.apk; do
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "_site/dl/$TAG" \
+              --pattern "$file" --pattern "$file.sha256" --pattern "$file.sig"
+            (cd "_site/dl/$TAG" && sha256sum --check "$file.sha256" && test -s "$file.sig")
+          done
+          printf '{"tag_name":"%s"}\n' "$TAG" > _site/latest.json
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:

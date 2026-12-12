@@ -718,6 +718,21 @@ pub async fn fetch_my_playlists(
     }
 }
 
+/// Свои плейлисты пользователя (без «Мне нравится»): куда можно добавить
+/// трек. Один запрос, без понравившихся и собранных сервисом.
+pub async fn fetch_own_playlists(
+    http: &reqwest::Client,
+    token: &str,
+    uid: u64,
+) -> Result<Vec<PlaylistCard>, ApiError> {
+    let value = fetch(http, token, &Request::MyPlaylists(uid)).await?;
+    let own = list_of(&value, "playlist", playlist_card)?;
+    Ok(own
+        .into_iter()
+        .filter(|card| card.kind != LIKED_PLAYLIST_KIND)
+        .collect())
+}
+
 /// Раздел «Альбомы»: понравившиеся (недавние первыми) и новые релизы.
 /// Релизы — дополнение: их ошибка раздел не портит.
 pub async fn fetch_my_albums(
@@ -1093,7 +1108,7 @@ fn artist_card(value: &Value) -> Option<ArtistCard> {
     })
 }
 
-fn playlist_card(value: &Value) -> Option<PlaylistCard> {
+pub(super) fn playlist_card(value: &Value) -> Option<PlaylistCard> {
     let owner = value.get("owner");
     let cover = value.get("cover");
     let cover_uri = cover_of(cover.and_then(|cover| cover.get("uri")))

@@ -96,6 +96,13 @@ class PlaybackService : MediaSessionService() {
         @Volatile
         var from: String? = null
 
+        /**
+         * Seed «Моей волны по треку» (`track:{id}`): им же начинается новая сессия, если прежняя
+         * протухла. `null` — обычная волна, seeds берутся из настроек.
+         */
+        @Volatile
+        var trackSeed: String? = null
+
         @Volatile
         var started = false
 
@@ -157,6 +164,7 @@ class PlaybackService : MediaSessionService() {
             session = snap?.session?.takeIf { it.isNotEmpty() }
             batchId = snap?.batchId
             from = snap?.from
+            trackSeed = snap?.seed?.takeIf { it.isNotEmpty() }
             restored = true
             resetSeen(ids)
         }
@@ -166,6 +174,7 @@ class PlaybackService : MediaSessionService() {
             session = null
             batchId = null
             from = null
+            trackSeed = null
             started = false
             gen += 1
             previousTrack = null
@@ -654,7 +663,7 @@ class PlaybackService : MediaSessionService() {
         val state = QueueHolder.state.value
         val playingId = player.currentMediaItem?.mediaId
         val position = if (playingId != null && playingId == state.currentTrack()?.id) player.currentPosition else 0L
-        val wave = if (state.isWave) WaveSnap(Wave.session, Wave.batchId, Wave.from) else null
+        val wave = if (state.isWave) WaveSnap(Wave.session, Wave.batchId, Wave.from, Wave.trackSeed) else null
         QueueSnapshotStore.windowed(
             state.tracks, state.current, position, state.title, state.context, state.isWave, wave,
         )?.let(QueueSnapshotStore::saveAsync)
@@ -742,7 +751,7 @@ class PlaybackService : MediaSessionService() {
 
     /** Применить снимок: очередь приложения, состояние волны и список для плеера. Главный поток. */
     private fun applyRestore(s: QueueSnapshot): MediaSession.MediaItemsWithStartPosition {
-        QueueHolder.set(s.tracks, s.index, s.title, s.isWave, s.context)
+        QueueHolder.set(s.tracks, s.index, s.title, s.isWave, s.context, s.wave?.seed)
         // Трек, к которому вернулись сами, Slopless не пропускает; в волне выбор не фиксируется.
         QueueHolder.chosenId = if (s.isWave) null else s.current?.id
         if (s.isWave) Wave.restore(s.wave, s.tracks.map { it.id })
@@ -795,6 +804,43 @@ class PlaybackService : MediaSessionService() {
             fromWindow = true,
         )
         return future
+    }
+
+    /** Чем кончилось добавление трека в очередь вручную. */
+    enum class EnqueueResult {
+        /** Трек встал в очередь. */
+        Done,
+
+        /** Очереди нет (плеер пуст): вызывающий включает трек сам. */
+        NoQueue,
+
+        /** Устройство — ведомое в «Слушать вместе»: очередью управляет ведущее. */
+        Slave,
+    }
+
+    /**
+     * «Играть следующим» ([next]) и «Добавить в конец очереди»: трек вставляется в плеер и в очередь
+     * приложения. Следующим — сразу за играющим, при перемешивании тоже; в конец — в самый конец, при
+     * перемешивании и в конец порядка. В «Моей волне» трек помечен [Track.userQueued]: событий rotor
+     * за него нет, в `queue` догрузки он не идёт; в список «уже было» волны его номер заносится,
+     * чтобы волна его не повторила. Ведомому очередь не принадлежит. Последняя очередь сохраняется,
+     * а «Далее» ведущего «Слушать вместе» пересчитывается: плеер меняем до очереди приложения, её
+     * изменение и будит связь. Главный поток.
+     */
+    fun enqueue(track: Track, next: Boolean): EnqueueResult {
+        if (isSlave) return EnqueueResult.Slave
+        val player = exo ?: return EnqueueResult.NoQueue
+        val count = player.mediaItemCount
+        if (count == 0 || QueueHolder.state.value.tracks.isEmpty()) return EnqueueResult.NoQueue
+        val queued = track.copy(userQueued = true)
+        val current = player.currentMediaItemIndex
+        val at = queueInsertIndex(next, current, count)
+        player.insertOrdered(mediaItemOf(queued), at, if (next) current else null)
+        if (QueueHolder.state.value.isWave) Wave.markSeen(track.id)
+        QueueHolder.insert(at, queued)
+        Diagnostics.event("очередь: добавлен вручную id ${track.id}, ${if (next) "следующим" else "в конец"}, место $at из ${count + 1}")
+        saveSnapshot(player)
+        return EnqueueResult.Done
     }
 
     // Служба поднята ресивером как служба переднего плана: уведомление нужно сразу, а настоящего
@@ -1345,7 +1391,8 @@ class PlaybackService : MediaSessionService() {
         val track = state.currentTrack() ?: return
         app.slopless.wantTracks(listOfNotNull(track, state.tracks.getOrNull(state.current + 1)))
         if (!Prefs.slopAutoskip) return
-        if (QueueHolder.chosenId == track.id || !app.slopless.isAi(track)) {
+        // Выбранный или добавленный в очередь вручную трек играет, даже если он ИИ.
+        if (QueueHolder.chosenId == track.id || track.userQueued || !app.slopless.isAi(track)) {
             aiSkips = 0
             return
         }
@@ -1515,6 +1562,8 @@ class PlaybackService : MediaSessionService() {
 
     /** Событие волны: ошибки молча глотаем, как на десктопе; порядок событий сохраняется. */
     private fun feedback(type: String, trackId: Track? = null, played: Double? = null) {
+        // Вручную добавленный трек не часть волны: обратной связи за него нет.
+        if (trackId?.userQueued == true) return
         val token = app.tokenStore.load() ?: return
         val session = Wave.session ?: return
         val batchId = Wave.batchId ?: return
@@ -1534,7 +1583,7 @@ class PlaybackService : MediaSessionService() {
         repeated: Boolean,
         disliked: Boolean,
     ) {
-        if (previousTrack == null || previousStart == null) return
+        if (previousTrack == null || previousStart == null || previousTrack.userQueued) return
         val length = previousTrack.durationMs?.let { it / 1000.0 }
         val played = if (repeated && length != null) length else (now - previousStart) / 1000.0
         val full = !disliked && (repeated || (length?.let { played >= 0.9 * it } ?: false))
@@ -1564,6 +1613,7 @@ class PlaybackService : MediaSessionService() {
         val state: QueueHolder.State,
         val waiting: Boolean,
         val session: String?,
+        val trackSeed: String?,
     )
 
     /** Ждём порцию: переход к первому новому треку сделает дописывание порции. */
@@ -1599,7 +1649,7 @@ class PlaybackService : MediaSessionService() {
         var failures = 0
         while (true) {
             val snap = onMain {
-                WaveSnapshot(Wave.gen, QueueHolder.state.value, Wave.advanceOnAppend, Wave.session)
+                WaveSnapshot(Wave.gen, QueueHolder.state.value, Wave.advanceOnAppend, Wave.session, Wave.trackSeed)
             }
             if (!snap.state.isWave) return
             if (startGen == null) startGen = snap.gen
@@ -1608,7 +1658,9 @@ class PlaybackService : MediaSessionService() {
             if (remaining > TOP_UP_AHEAD && !snap.waiting) return
             val applied: Int
             try {
-                val queueIds = snap.state.tracks.take(snap.state.current + 1).map(app.api::waveTrackId)
+                // Треки, добавленные пользователем вручную, в «queue» сервису не отправляем: они не из волны.
+                val queueIds = snap.state.tracks.take(snap.state.current + 1)
+                    .filter { !it.userQueued }.map(app.api::waveTrackId)
                 // Сессии нет (снимок без неё) или восстановленная сессия устарела на сервере (ошибка 4xx, кроме
                 // 401 и 429) — как `unknownSession`: начинаем новую с теми же настройками, без сообщений.
                 val batch = if (snap.session.isNullOrEmpty()) {
@@ -1621,7 +1673,10 @@ class PlaybackService : MediaSessionService() {
                     }
                 }
                 // Сессия кончилась: новая с нуля (с выбранными настройками), её треки догружаем.
-                val ready = batch ?: app.api.startWave(token, Prefs.waveSettings.seeds())
+                val ready = batch ?: app.api.startWave(
+                    token,
+                    snap.trackSeed?.let { listOf(it) } ?: Prefs.waveSettings.seeds(),
+                )
                 val renewed = batch == null
                 applied = onMain { applyBatch(player, snap.gen, ready, renewed) }
             } catch (e: CancellationException) {
@@ -1919,10 +1974,11 @@ class PlaybackService : MediaSessionService() {
         private const val IO_ERRORS_END = 2999
 
         /** Вызывается после старта волны: запомнить сессию до первого трека. */
-        fun waveStarted(session: String, batchId: String, from: String?) {
+        fun waveStarted(session: String, batchId: String, from: String?, trackSeed: String? = null) {
             Wave.session = session
             Wave.batchId = batchId
             Wave.from = from
+            Wave.trackSeed = trackSeed
             Wave.started = false
             Wave.dislikeSkip = false
             Wave.advanceOnAppend = false

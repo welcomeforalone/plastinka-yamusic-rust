@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rodio::mixer::Mixer;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CODEC_TYPE_NULL, Decoder, DecoderOptions};
 use symphonia::core::errors::Error;
@@ -18,7 +17,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 use super::buffer::Reader;
-use super::output::{Output, Shared};
+use super::output::{Outlet, Shared};
 use crate::api::Codec;
 
 /// Сколько секунд звука держать в очереди впереди.
@@ -29,16 +28,17 @@ const IDLE: Duration = Duration::from_millis(20);
 const FIRST_PACKETS: usize = 16;
 const UNREADABLE: &str = "не удалось прочитать звук: формат не поддерживается или файл повреждён";
 
-/// Декодирует сеанс до его остановки. Источник звука добавляет в `mixer`
-/// сам, когда узнаёт каналы и частоту. `extension` — расширение своего
+/// Декодирует сеанс до его остановки. Когда узнаёт каналы и частоту, сообщает
+/// их розетке `outlet`: источник звука создаётся там, как только есть и
+/// формат, и звуковое устройство. `extension` — расширение своего
 /// файла; без него формат берётся из кодека потока Яндекса (по умолчанию MP3).
-pub fn run(shared: Arc<Shared>, mixer: Mixer, extension: Option<String>) {
-    let with_output = decode(&shared, &mixer, extension.as_deref());
+pub fn run(shared: Arc<Shared>, outlet: Arc<Outlet>, extension: Option<String>) {
+    let with_output = decode(&shared, &outlet, extension.as_deref());
     shared.decoder_exited(with_output);
 }
 
-/// Возвращает, был ли создан источник звука.
-fn decode(shared: &Arc<Shared>, mixer: &Mixer, extension: Option<&str>) -> bool {
+/// Возвращает, был ли объявлен формат (то есть сеанс сможет играть).
+fn decode(shared: &Arc<Shared>, outlet: &Outlet, extension: Option<&str>) -> bool {
     let Some(mut reader) = Reader::open(shared.buffer.clone()) else {
         return false;
     };
@@ -159,7 +159,7 @@ fn decode(shared: &Arc<Shared>, mixer: &Mixer, extension: Option<&str>) -> bool 
         return false;
     };
     shared.set_rate(rate.get());
-    mixer.add(Output::new(shared.clone(), channels, rate));
+    outlet.announce(channels, rate);
     shared.start_decoding();
     trace!(
         shared.buffer,

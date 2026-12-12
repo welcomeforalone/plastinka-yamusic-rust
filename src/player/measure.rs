@@ -147,8 +147,10 @@ fn measure(path: &std::path::Path, resume: u64) {
     runtime.spawn(download::run(buffer, http, relink, |_| {}));
     let (mixer, mut source) =
         rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(44_100).unwrap());
+    let outlet = Arc::new(super::output::Outlet::new(shared.clone()));
+    outlet.connect(mixer);
     let decoder = shared.clone();
-    std::thread::spawn(move || decode::run(decoder, mixer, None));
+    std::thread::spawn(move || decode::run(decoder, outlet, None));
     // Забираем звук быстрее, чем он играет (как в `run_fake`).
     let drain = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));

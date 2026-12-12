@@ -2,8 +2,11 @@
 //! проверка подписи и SHA-256, замена программы. Логика без окна.
 //!
 //! Ходим только на GitHub (`api.github.com`, `github.com` и редиректы на
-//! `*.githubusercontent.com`) и без какого-либо токена. Скачанное держим в
-//! памяти; подпись и контрольная сумма проверяются до записи на диск.
+//! `*.githubusercontent.com`) и на сайт проекта там же (GitHub Pages), без
+//! какого-либо токена. Адресов несколько, потому что в России провайдеры
+//! замедляют часть из них: не ответил один — спрашиваем другой. У сайта свои
+//! серверы, и он часто доступен, когда `api.github.com` и `github.com` молчат.
+//! Скачанное держим в памяти; подпись и контрольная сумма проверяются до записи на диск.
 //! Контрольная сумма лежит в том же релизе и защищает только от битого файла.
 //! От подмены файлов в релизе защищает подпись Ed25519: её ставит CI ключом,
 //! открытая половина которого вшита в программу (`docs/RELEASING.md`). Спека
@@ -23,6 +26,16 @@ use crate::net::{self, NetError};
 
 /// Репозиторий с релизами. Его могут переименовать: строка живёт только здесь.
 pub const UPDATE_REPO: &str = "welcomeforalone/plastinka-yamusic-rust";
+
+/// Сайт проекта на GitHub Pages — запасной адрес: `latest.json` с номером
+/// последнего релиза и его файлы в `dl/<тег>/` (их кладёт `pages.yml`).
+/// Подмена файлов там ничего не даёт: подпись проверяется та же.
+const MIRROR_HOST: &str = "welcomeforalone.github.io";
+const MIRROR: &str = "https://welcomeforalone.github.io/plastinka-yamusic-rust";
+
+/// Сколько ждать ответа основного адреса, прежде чем параллельно спросить
+/// запасной.
+const BACKUP_AFTER: Duration = Duration::from_secs(4);
 
 /// Открытый ключ Ed25519 (32 байта в hex) для подписи файлов релиза. Закрытый
 /// ключ есть только в секрете CI `UPDATE_SIGNING_KEY` (`docs/RELEASING.md`).
@@ -60,6 +73,11 @@ const LINUX_BIN_NAME: &str = "Plastinka";
 pub enum UpdateError {
     #[error("{0}")]
     Net(#[from] NetError),
+    /// Не ответил ни один адрес.
+    #[error(
+        "GitHub не отвечает. Если другие сайты открываются, его замедляет провайдер: включите VPN или повторите позже"
+    )]
+    Unreachable,
     #[error("Релиз не найден: репозиторий закрыт или в нём ещё нет релизов")]
     NotFound,
     #[error("GitHub временно ограничил число проверок. Повторите позже")]
@@ -330,10 +348,13 @@ pub fn verify_signature(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
 
 // ------------------------------------------------------------------- адреса
 
-/// Хост из списка разрешённых: GitHub и его хранилища файлов.
+/// Хост из списка разрешённых: GitHub, его хранилища файлов и сайт проекта.
 pub fn host_allowed(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
-    host == "github.com" || host == "api.github.com" || host.ends_with(".githubusercontent.com")
+    host == "github.com"
+        || host == "api.github.com"
+        || host == MIRROR_HOST
+        || host.ends_with(".githubusercontent.com")
 }
 
 /// Можно ли ходить на адрес: https и разрешённый хост. При хуке — любой.
@@ -345,12 +366,53 @@ fn str_url_allowed(url: &str, hook: bool) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| url_allowed(&url, hook))
 }
 
-fn latest_page() -> String {
+/// Страница последнего релиза.
+pub fn latest_page() -> String {
     format!("https://github.com/{UPDATE_REPO}/releases/latest")
 }
 
 fn api_url() -> String {
     format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest")
+}
+
+/// Последний релиз по данным сайта проекта.
+fn mirror_url() -> String {
+    format!("{MIRROR}/latest.json")
+}
+
+/// Тот же файл релиза на сайте проекта. `None` — тег не похож на версию: в
+/// адрес его подставлять нельзя.
+fn mirror_file(tag: &str, name: &str) -> Option<String> {
+    parse_version(tag)?;
+    Some(format!("{MIRROR}/dl/{tag}/{name}"))
+}
+
+/// Релиз по одному тегу: имена файлов постоянны (`docs/RELEASING.md`), поэтому
+/// адреса известны и без API. Тег, не похожий на версию, не подходит.
+fn release_by_tag(tag: &str) -> Option<Release> {
+    parse_version(tag)?;
+    let base = format!("https://github.com/{UPDATE_REPO}/releases");
+    let assets = [WINDOWS_ASSET, LINUX_ASSET]
+        .into_iter()
+        .flat_map(|name| ["", ".sha256", ".sig"].map(|suffix| format!("{name}{suffix}")))
+        .map(|name| Asset {
+            browser_download_url: format!("{base}/download/{tag}/{name}"),
+            name,
+        })
+        .collect();
+    Some(Release {
+        tag_name: tag.to_owned(),
+        html_url: format!("{base}/tag/{tag}"),
+        draft: false,
+        prerelease: false,
+        assets,
+    })
+}
+
+/// Тег из адреса страницы релиза: `…/releases/tag/v1.0.2`.
+fn tag_from_page(url: &reqwest::Url) -> Option<&str> {
+    let (_, tag) = url.path().split_once("/releases/tag/")?;
+    (!tag.is_empty() && !tag.contains('/')).then_some(tag)
 }
 
 /// Решает, есть ли обновление и что можно скачать. `can_install` — эту
@@ -449,13 +511,125 @@ async fn fetch(
     Ok(net::read_limited(response, limit).await?)
 }
 
-/// Спрашивает GitHub о последнем релизе.
+/// Ответ `main`, а если он не пришёл за `wait` или пришёл с ошибкой — первый
+/// удачный из `main` и `backup`. Не удалось ничего — ошибка `main`.
+async fn with_backup<T, E>(
+    main: impl Future<Output = Result<T, E>>,
+    wait: Duration,
+    backup: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let mut main = std::pin::pin!(main);
+    let mut backup = std::pin::pin!(backup);
+    tokio::select! {
+        result = &mut main => {
+            return match result {
+                Ok(value) => Ok(value),
+                Err(error) => backup.await.map_err(|_| error),
+            };
+        }
+        () = tokio::time::sleep(wait) => {}
+    }
+    tokio::select! {
+        result = &mut main => match result {
+            Ok(value) => Ok(value),
+            Err(error) => backup.await.map_err(|_| error),
+        },
+        result = &mut backup => match result {
+            Ok(value) => Ok(value),
+            Err(_) => main.await,
+        },
+    }
+}
+
+/// Релиз из API GitHub или из файла с теми же полями.
+async fn release_from_json(client: &reqwest::Client, url: &str) -> Result<Release, UpdateError> {
+    let body = fetch(client, url, "application/vnd.github+json", API_LIMIT).await?;
+    parse_release(&body)
+}
+
+/// Релиз по странице `releases/latest`: она переадресует на страницу
+/// последнего релиза, тег — в её адресе. Тело не читаем.
+async fn release_from_page(client: &reqwest::Client) -> Result<Release, UpdateError> {
+    let response = client
+        .get(latest_page())
+        .send()
+        .await
+        .map_err(NetError::from)?;
+    if !response.status().is_success() {
+        return Err(UpdateError::Http(response.status().as_u16()));
+    }
+    tag_from_page(response.url())
+        .and_then(release_by_tag)
+        .ok_or(UpdateError::NotFound)
+}
+
+/// Релиз с сайта проекта: там только тег.
+async fn release_from_mirror(client: &reqwest::Client) -> Result<Release, UpdateError> {
+    let release = release_from_json(client, &mirror_url()).await?;
+    release_by_tag(&release.tag_name).ok_or(UpdateError::BadResponse)
+}
+
+/// Ошибка сети — для пользователя: не ответил ни один адрес.
+fn unreachable(error: UpdateError) -> UpdateError {
+    match error {
+        UpdateError::Net(_) => UpdateError::Unreachable,
+        other => other,
+    }
+}
+
+/// Последний релиз: API GitHub, затем страница релиза, затем сайт проекта.
+async fn latest_release(client: &reqwest::Client) -> Result<Release, UpdateError> {
+    with_backup(
+        release_from_json(client, &api_url()),
+        BACKUP_AFTER,
+        with_backup(
+            release_from_page(client),
+            BACKUP_AFTER,
+            release_from_mirror(client),
+        ),
+    )
+    .await
+    .map_err(unreachable)
+}
+
+/// Файл релиза: с GitHub, а не вышло — с сайта проекта.
+async fn fetch_file(
+    client: &reqwest::Client,
+    package: &Package,
+    url: &str,
+    suffix: &str,
+    limit: usize,
+) -> Result<Vec<u8>, UpdateError> {
+    const ACCEPT: &str = "application/octet-stream";
+    let main = fetch(client, url, ACCEPT, limit);
+    // При хуке файлы лежат на своём сервере, запасного адреса нет.
+    let mirror = match hook_url() {
+        Some(_) => None,
+        None => mirror_file(&package.tag, &format!("{}{suffix}", package.name)),
+    };
+    let Some(mirror) = mirror else {
+        return main.await;
+    };
+    // Саму программу (десятки мегабайт) параллельно не качаем: сайт — только
+    // когда GitHub ответил ошибкой или замолчал.
+    let wait = if suffix.is_empty() {
+        Duration::MAX
+    } else {
+        BACKUP_AFTER
+    };
+    with_backup(main, wait, fetch(client, &mirror, ACCEPT, limit))
+        .await
+        .map_err(unreachable)
+}
+
+/// Спрашивает о последнем релизе.
 pub async fn check() -> Result<Check, UpdateError> {
     let hook = hook_url();
     let client = client(hook.is_some())?;
-    let url = hook.clone().unwrap_or_else(api_url);
-    let body = fetch(&client, &url, "application/vnd.github+json", API_LIMIT).await?;
-    let release = parse_release(&body)?;
+    let release = match &hook {
+        Some(url) => release_from_json(&client, url).await?,
+        None => latest_release(&client).await?,
+    };
     let platform = Platform::current();
     Ok(evaluate(
         &release,
@@ -473,35 +647,17 @@ pub async fn install(package: Package) -> Result<Installed, UpdateError> {
     let platform = Platform::current();
     let target = target(platform).ok_or(UpdateError::NoTarget)?;
     let client = client(hook)?;
-    let sums = fetch(
-        &client,
-        &package.sha_url,
-        "application/octet-stream",
-        SHA_LIMIT,
-    )
-    .await?;
+    let sums = fetch_file(&client, &package, &package.sha_url, ".sha256", SHA_LIMIT).await?;
     let expected =
         parse_sha256(&String::from_utf8_lossy(&sums)).ok_or(UpdateError::BadChecksumFile)?;
     // Подпись проверяем до скачивания большого файла: чужая сумма не пройдёт.
-    let signature = fetch(
-        &client,
-        &package.sig_url,
-        "application/octet-stream",
-        SIG_LIMIT,
-    )
-    .await?;
+    let signature = fetch_file(&client, &package, &package.sig_url, ".sig", SIG_LIMIT).await?;
     let key = public_key().ok_or(UpdateError::BadSignature)?;
     let message = signed_message(&package.tag, &package.name, &expected);
     if !verify_signature(&key, message.as_bytes(), &signature) {
         return Err(UpdateError::BadSignature);
     }
-    let bytes = fetch(
-        &client,
-        &package.url,
-        "application/octet-stream",
-        PACKAGE_LIMIT,
-    )
-    .await?;
+    let bytes = fetch_file(&client, &package, &package.url, "", PACKAGE_LIMIT).await?;
     if !verify_sha256(&bytes, &expected) {
         return Err(UpdateError::Corrupt);
     }
@@ -983,6 +1139,91 @@ mod tests {
         assert_eq!(found.page_url, latest_page());
     }
 
+    /// Без API адреса файлов строятся по тегу, и обновление ставится как обычно.
+    #[test]
+    fn release_is_known_by_tag_alone() {
+        let page = |url: &str| {
+            let url = reqwest::Url::parse(url).expect("url");
+            tag_from_page(&url).map(str::to_owned)
+        };
+        let base = "https://github.com/o/r/releases";
+        assert_eq!(
+            page(&format!("{base}/tag/v1.0.3")).as_deref(),
+            Some("v1.0.3")
+        );
+        // Релизов нет: GitHub переадресует на общий список.
+        assert_eq!(page(base), None);
+        assert_eq!(page(&format!("{base}/tag/")), None);
+        assert_eq!(page(&format!("{base}/tag/v1/x")), None);
+
+        let release = release_by_tag("v1.0.3").expect("тег — версия");
+        for (platform, name) in [
+            (Platform::Windows, WINDOWS_ASSET),
+            (Platform::LinuxX64, LINUX_ASSET),
+        ] {
+            let Check::Available(found) = evaluate(&release, "1.0.2", platform, true, false) else {
+                panic!("обновление есть");
+            };
+            assert!(found.page_url.ends_with("/releases/tag/v1.0.3"));
+            let package = found.package.expect("файл есть");
+            assert_eq!(package.name, name);
+            assert!(package.url.ends_with(&format!("/download/v1.0.3/{name}")));
+            assert!(package.sha_url.ends_with(&format!("{name}.sha256")));
+            assert!(package.sig_url.ends_with(&format!("{name}.sig")));
+        }
+        // Чужое в адрес не попадает.
+        for tag in ["../evil", "latest", "", "v1.0/../../x", "1.0.3?x"] {
+            assert!(release_by_tag(tag).is_none(), "{tag}");
+            assert_eq!(mirror_file(tag, "a"), None, "{tag}");
+        }
+        assert_eq!(
+            mirror_file("v1.0.3", "Plastinka.exe.sig").as_deref(),
+            Some(
+                "https://welcomeforalone.github.io/plastinka-yamusic-rust/dl/v1.0.3/Plastinka.exe.sig"
+            )
+        );
+        assert!(str_url_allowed(&mirror_url(), false));
+    }
+
+    #[tokio::test]
+    async fn backup_helps_when_main_fails_or_is_silent() {
+        use std::future::{pending, ready};
+        type Answer = Result<u8, &'static str>;
+        let soon = Duration::from_millis(5);
+        let later = Duration::from_secs(600);
+        // Основной ответил: запасной не нужен.
+        let got = with_backup(ready(Answer::Ok(1)), later, pending()).await;
+        assert_eq!(got, Ok(1));
+        // Основной сразу с ошибкой: ждать не надо.
+        let got = with_backup(ready(Answer::Err("нет")), later, ready(Ok(2))).await;
+        assert_eq!(got, Ok(2));
+        // Основной молчит.
+        let got = with_backup(pending::<Answer>(), soon, ready(Ok(3))).await;
+        assert_eq!(got, Ok(3));
+        // Запасной не помог, но основной всё же ответил.
+        let slow = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Answer::Ok(4)
+        };
+        assert_eq!(with_backup(slow, soon, ready(Err("тоже"))).await, Ok(4));
+        // Не вышло ничего: ошибка основного.
+        let got = with_backup(ready(Answer::Err("нет")), soon, ready(Err("тоже"))).await;
+        assert_eq!(got, Err("нет"));
+    }
+
+    #[test]
+    fn network_errors_name_github() {
+        let text = unreachable(UpdateError::Net(NetError::Timeout)).to_string();
+        assert!(
+            text.contains("GitHub не отвечает") && text.contains("VPN"),
+            "{text}"
+        );
+        assert!(matches!(
+            unreachable(UpdateError::RateLimited),
+            UpdateError::RateLimited
+        ));
+    }
+
     #[test]
     fn broken_json_is_an_error() {
         assert!(matches!(
@@ -1035,6 +1276,8 @@ mod tests {
         assert!(host_allowed("api.github.com"));
         assert!(host_allowed("objects.githubusercontent.com"));
         assert!(host_allowed("GitHub.com"));
+        assert!(host_allowed("welcomeforalone.github.io"));
+        assert!(!host_allowed("someone.github.io"));
         assert!(!host_allowed("evilgithub.com"));
         assert!(!host_allowed("githubusercontent.com.evil.example"));
         assert!(!host_allowed("evilgithubusercontent.com"));

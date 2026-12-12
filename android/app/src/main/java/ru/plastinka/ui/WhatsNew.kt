@@ -2,6 +2,8 @@ package ru.plastinka.ui
 
 import android.content.Context
 import android.os.Build
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -10,16 +12,19 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import ru.plastinka.data.Changelog
 import ru.plastinka.data.Prefs
 
@@ -90,25 +95,48 @@ fun pendingWhatsNew(context: Context): Changelog.Release? {
     }
 }
 
-/** Окно «Что нового в X.Y.Z» один раз после обновления; закрытие запоминает версию. */
+/**
+ * Окно «Что нового в X.Y.Z» один раз после обновления; закрытие запоминает версию. Вид как на ПК:
+ * карточка по центру экрана, заголовок и дата по центру, список прокручивается, кнопка во всю
+ * ширину. Карточка не выше экрана: в альбомной ориентации сжимается список, а не кнопка.
+ */
 @Composable
 fun WhatsNewDialog(release: Changelog.Release, onDismiss: () -> Unit) {
     val close = {
         Prefs.markWhatsNewSeen(release.version)
         onDismiss()
     }
-    AlertDialog(
-        onDismissRequest = close,
-        containerColor = Pl.surface2,
-        title = { PlText("Что нового в ${release.version}", PlType.headline) },
-        text = {
+    val shape = RoundedCornerShape(20.dp)
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier
+                .padding(16.dp)
+                .widthIn(max = 460.dp)
+                .fillMaxWidth()
+                .clip(shape)
+                .background(Pl.surface2, shape)
+                .border(1.dp, Pl.outline, shape)
+                .padding(vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            Column(
+                Modifier.padding(horizontal = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                PlText("Что нового в ${release.version}", PlType.title, maxLines = 1)
+                PlText(release.date, PlType.secondary, Pl.text3, maxLines = 1)
+            }
             ChangelogItems(
                 release.items,
-                Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                Modifier
+                    .weight(1f, fill = false)
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 24.dp),
             )
-        },
-        confirmButton = {
-            TextButton(onClick = close) { PlText("Понятно", PlType.secondaryStrong, Pl.accent) }
-        },
-    )
+            Pill("Понятно", Modifier.padding(horizontal = 24.dp), fillWidth = true, onClick = close)
+        }
+    }
 }

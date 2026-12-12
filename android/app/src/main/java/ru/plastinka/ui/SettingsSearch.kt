@@ -149,8 +149,8 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
     ),
     SettingsEntry(
         SettingsPage.Plugins, "CopyTrackName",
-        "Пункт «Скопировать название» в меню трека (кнопка «…») и в плеере",
-        "копировать название формат artist title album буфер обмена плагин",
+        "Свой формат для «Поделиться» → «Скопировать название» в меню трека (кнопка «…»)",
+        "копировать название формат artist title album буфер обмена плагин поделиться",
     ),
     SettingsEntry(
         SettingsPage.Plugins, "VibeColorizer", "Цвет «Моей волны» и спектра под обложку играющего трека",
@@ -197,7 +197,7 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
     ),
     SettingsEntry(
         SettingsPage.Updates, "Проверять обновления автоматически",
-        "При запуске, не чаще раза в 6 часов. Скачивается только с GitHub проекта, файл сверяется по SHA-256",
+        "При запуске, не чаще раза в 6 часов. Файл — только из релиза проекта, SHA-256 проверяется",
         "обновление обновить версия автообновление автопроверка github релиз apk",
     ),
     SettingsEntry(

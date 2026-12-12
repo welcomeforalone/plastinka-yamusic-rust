@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import ru.plastinka.PlastinkaApp
+import ru.plastinka.data.Track
 import ru.plastinka.data.YandexApi
 import ru.plastinka.sync.SyncPlayback
 
@@ -60,7 +61,7 @@ object TrackActions {
     }
 
     /** Причина для сообщения: без текста исключений, где может оказаться адрес запроса. */
-    private fun failureReason(e: Exception): String = when {
+    internal fun failureReason(e: Exception): String = when {
         e is java.io.IOException -> "нет соединения с сервером"
         e is YandexApi.UnauthorizedException -> "вход больше не действует"
         e is YandexApi.HttpStatusException -> "сервер ответил ${e.code}"
@@ -78,7 +79,7 @@ object TrackActions {
      * `player` — плеер, которым управляет вызывающий (контроллер приложения или сам
      * ExoPlayer в сервисе); `null` — только запись.
      */
-    fun dislikeCurrent(app: PlastinkaApp, scope: CoroutineScope, player: Player?) {
+    fun dislikeCurrent(app: PlastinkaApp, scope: CoroutineScope, player: Player?, announce: Boolean = false) {
         // Ведомый: «Не нравится» выполняет ведущий как свою кнопку (запись в аккаунт и пропуск).
         SyncPlayback.current?.takeIf { it.isSlave }?.let {
             it.command("dislike")
@@ -94,14 +95,44 @@ object TrackActions {
             if (state.isWave) PlaybackService.markDislike(waitForNext = !hasNext)
             if (hasNext) player.seekToNextMediaItem() else player.pause()
         }
+        writeDislike(app, scope, token, uid, track.id, announce)
+    }
+
+    /**
+     * «Не нравится» любому треку из меню «…» (запись в аккаунт по явному нажатию). Играющий трек
+     * идёт как [dislikeCurrent] (сердце убрано, включается следующий); остальные — только запись и
+     * снятое сердце. Тост об успехе и тост с причиной ошибки.
+     */
+    fun dislikeTrack(app: PlastinkaApp, scope: CoroutineScope, track: Track, player: Player?) {
+        if (QueueHolder.state.value.currentTrack()?.id == track.id) {
+            dislikeCurrent(app, scope, player, announce = true)
+            return
+        }
+        val uid = AccountHolder.uid ?: return
+        val token = app.tokenStore.load() ?: return
+        QueueHolder.removeLike(track.id)
+        writeDislike(app, scope, token, uid, track.id, announce = true)
+    }
+
+    /** Запрос `add-multiple` в фоне; ошибка — тост с причиной, без текста исключения и адреса. */
+    private fun writeDislike(
+        app: PlastinkaApp,
+        scope: CoroutineScope,
+        token: String,
+        uid: Long,
+        trackId: String,
+        announce: Boolean,
+    ) {
         val job = scope.launch {
             try {
-                app.api.addDisliked(token, uid, track.id)
+                app.api.addDisliked(token, uid, trackId)
+                if (announce) toast(app, "Больше не будем его предлагать")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "не нравится не поставлено (трек ${track.id}): ${e.message}")
-                toast(app, "Не удалось поставить «Не нравится». Проверьте соединение.")
+                Log.w(TAG, "не нравится не поставлено (трек $trackId): ${e.javaClass.simpleName}")
+                if (e is YandexApi.UnauthorizedException) AuthEvents.needRelogin()
+                toast(app, "Не удалось поставить «Не нравится»: ${failureReason(e)}")
             }
         }
         AccountHolder.track(job)

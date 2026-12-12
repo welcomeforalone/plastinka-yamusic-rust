@@ -2219,4 +2219,21 @@ mod tests {
         ));
         assert!(matches!(library.together.status, Status::Connecting(_)));
     }
+
+    #[test]
+    fn follower_cannot_edit_the_queue_from_the_track_menu() {
+        let mut library = follower_playing();
+        let before = library.queue.as_ref().map(|queue| queue.tracks.len());
+        let (_, effect) = library.menu_enqueue(track("x"), true);
+        assert!(matches!(
+            effect,
+            Some(Effect::Toast(text)) if text == "Очередью управляет ведущее устройство"
+        ));
+        let (_, effect) = library.menu_enqueue(track("y"), false);
+        assert!(matches!(effect, Some(Effect::Toast(_))));
+        assert_eq!(
+            library.queue.as_ref().map(|queue| queue.tracks.len()),
+            before
+        );
+    }
 }

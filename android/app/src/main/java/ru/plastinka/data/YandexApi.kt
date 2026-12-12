@@ -209,9 +209,76 @@ class YandexApi(private val http: OkHttpClient) {
                     .header("X-Yandex-Music-Client", MUSIC_CLIENT)
                     .post(body).build(),
             ).execute().use { resp ->
-                if (!resp.isSuccessful) throw IllegalStateException("не нравится: ответ ${resp.code}")
+                when {
+                    resp.code == 401 || resp.code == 403 -> throw UnauthorizedException()
+                    // HttpStatusException — тоже IllegalStateException: прежние вызывающие не ломаются.
+                    !resp.isSuccessful -> throw HttpStatusException(resp.code)
+                }
             }
         }
+    }
+
+    // ------------------------------------------------------ правка плейлистов
+
+    /** Запрос записи в аккаунт: форма, заголовки как у остальных. Токен только в заголовке. */
+    private fun formRequest(token: String, url: String, form: FormBody): Request =
+        Request.Builder()
+            .url(url)
+            .header("Authorization", "OAuth $token")
+            .header("X-Yandex-Music-Client", MUSIC_CLIENT)
+            .post(form)
+            .build()
+
+    /** Порт для [PlaylistEdit.addTrack] поверх этого клиента (свои плейлисты, `uid` — владелец). */
+    fun playlistPort(token: String, uid: Long): PlaylistPort = object : PlaylistPort {
+        override suspend fun head(kind: Long): PlaylistHead = withContext(Dispatchers.IO) {
+            val obj = get(token, "$API_BASE/users/$uid/playlists/$kind")
+            PlaylistEdit.parseHead(obj) ?: throw IllegalStateException("неожиданный ответ сервиса")
+        }
+
+        override suspend fun insert(kind: Long, revision: Long, track: Track): Boolean = withContext(Dispatchers.IO) {
+            val form = FormBody.Builder()
+                .add("kind", kind.toString())
+                .add("revision", revision.toString())
+                .add("diff", PlaylistEdit.insertDiff(track))
+                .build()
+            http.newCall(formRequest(token, "$API_BASE/users/$uid/playlists/$kind/change", form)).execute().use { resp ->
+                when {
+                    resp.code == 401 || resp.code == 403 -> throw UnauthorizedException()
+                    // 412 wrong-revision: плейлист успели изменить, ревизию надо перечитать.
+                    resp.code == 412 -> false
+                    !resp.isSuccessful -> throw HttpStatusException(resp.code)
+                    else -> true
+                }
+            }
+        }
+    }
+
+    /**
+     * Новый приватный плейлист (`POST /users/{uid}/playlists/create`, поля `title`, `visibility`).
+     * Возвращает его номер (`kind`). Запись в аккаунт — только по нажатию пользователя.
+     */
+    suspend fun createPlaylist(token: String, uid: Long, title: String): Long = withContext(Dispatchers.IO) {
+        val form = FormBody.Builder()
+            .add("title", title)
+            .add("visibility", PlaylistEdit.NEW_VISIBILITY)
+            .build()
+        http.newCall(formRequest(token, "$API_BASE/users/$uid/playlists/create", form)).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            when {
+                resp.code == 401 || resp.code == 403 -> throw UnauthorizedException()
+                !resp.isSuccessful -> throw HttpStatusException(resp.code)
+                else -> PlaylistEdit.parseCreatedKind(json.parseToJsonElement(text) as? JsonObject)
+                    ?: throw IllegalStateException("неожиданный ответ сервиса")
+            }
+        }
+    }
+
+    /** Альбом трека для листа «О треке»: год, жанр, лейбл. Непохожий номер — пустые поля. */
+    suspend fun trackDetails(token: String, trackId: String): TrackDetails = withContext(Dispatchers.IO) {
+        if (!plausibleId(trackId)) return@withContext TrackDetails(null, null, null)
+        val text = postTracks(token, listOf(trackId)) ?: return@withContext TrackDetails(null, null, null)
+        TrackDetails.parse(json.parseToJsonElement(text) as? JsonObject)
     }
 
     // -------------------------------------------------------------- треки
@@ -809,6 +876,16 @@ class YandexApi(private val http: OkHttpClient) {
                 mine.none { it.uid == l.uid && it.kind == l.kind }
             }
         }
+
+    /** Только свои плейлисты (для выбора при добавлении трека): без «Мне нравится» и чужих. */
+    suspend fun ownPlaylists(token: String, uid: Long): List<PlaylistCard> = withContext(Dispatchers.IO) {
+        val arr = get(token, "$API_BASE/users/$uid/playlists/list")["result"] as? JsonArray
+            ?: throw IllegalStateException("нет result у плейлистов")
+        PlaylistEdit.ownPlaylists(
+            arr.mapNotNull { parsePlaylistCard(it, liked = false) }.distinctBy { it.uid to it.kind },
+            uid,
+        )
+    }
 
     /** Понравившиеся альбомы, недавние первыми. */
     suspend fun likedAlbums(token: String, uid: Long): List<AlbumCard> = withContext(Dispatchers.IO) {

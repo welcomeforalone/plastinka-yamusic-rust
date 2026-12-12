@@ -4,8 +4,13 @@
 //! успешной проверки подписки.
 //!
 //! Окно шлёт [`Command`] и получает [`Event`]. Внутри поток управления
-//! (звуковое устройство и сеанс трека), задача загрузки на своём рантайме
-//! tokio и поток декодера на каждый трек. Окно ничего не ждёт.
+//! (сеанс трека), поток звукового устройства, задача загрузки на своём
+//! рантайме tokio и поток декодера на каждый трек. Окно ничего не ждёт.
+//!
+//! Звуковое устройство сеанс не держит: наушники сменили или отключили —
+//! устройство открывается заново само, а трек не останавливается и ошибок не
+//! показывает. Пока устройства нет, трек «ждёт» (`buffering`), позиция стоит;
+//! появилось — звук идёт с того же места.
 
 /// Отладка: строка трассировки потока в stderr, когда задано
 /// `PLASTINKA_TRACE_STREAM=1` (только отладочная сборка). Время в строке —
@@ -23,6 +28,7 @@ macro_rules! trace {
 
 mod buffer;
 mod decode;
+mod device;
 mod download;
 pub mod eq;
 #[cfg(debug_assertions)]
@@ -34,19 +40,19 @@ mod output;
 
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rodio::{CpalError, CpalErrorKind, DeviceSinkBuilder, MixerDeviceSink};
 use tokio::sync::mpsc as async_mpsc;
 
 use crate::api::{self, AudioQuality, Codec, PlaybackPermit, StreamInfo};
 use crate::net;
 use crate::storage::token::StoredToken;
 use buffer::{Failure, LinkFailure, StreamBuffer};
+use device::{Devices, Ready};
 use eq::{EqControl, EqSettings};
-use output::{Shared, Volume};
+use output::{Outlet, Shared, Volume};
 pub use output::{TAP_LEN, Tap};
 
 /// Как часто поток управления сообщает позицию.
@@ -127,12 +133,6 @@ pub enum Event {
 /// Почему трек не играет. Тексты — для окна.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlayError {
-    #[error(
-        "не удалось открыть звуковое устройство. Проверьте, что наушники или колонки подключены"
-    )]
-    DeviceOpen,
-    #[error("звуковое устройство отключилось")]
-    DeviceLost,
     #[error("трек недоступен для прослушивания")]
     Unavailable,
     #[error("сервис музыки не принял токен")]
@@ -195,6 +195,8 @@ pub struct Player {
 
 enum Message {
     Command(Command),
+    /// Поток устройства ответил на попытку открыть устройство.
+    DeviceReady(Ready),
     Shutdown,
 }
 
@@ -245,6 +247,14 @@ impl Player {
             .build()
             .map_err(|err| PlayError::Internal(err.to_string()))?;
         let (commands, inbox) = mpsc::channel();
+        let wake = commands.clone();
+        let devices = Devices::new(
+            move |ready| {
+                let _ = wake.send(Message::DeviceReady(ready));
+            },
+            Instant::now(),
+        )
+        .map_err(|err| PlayError::Internal(err.to_string()))?;
         let (events_tx, events_rx) = async_mpsc::unbounded_channel();
         let tap = Arc::new(Tap::default());
         let control = Control {
@@ -253,8 +263,7 @@ impl Player {
             audio_http,
             token,
             events: events_tx,
-            device: None,
-            device_failed: Arc::new(AtomicBool::new(false)),
+            devices,
             volume: Arc::new(Volume::default()),
             eq: Arc::new(EqControl::default()),
             tap: tap.clone(),
@@ -298,17 +307,6 @@ impl Drop for Player {
     }
 }
 
-/// Ошибка вывода, после которой поток звука не восстановится сам. Смену
-/// устройства по умолчанию cpal переживает сам (`DeviceChanged`).
-fn device_lost(err: &CpalError) -> bool {
-    matches!(
-        err.kind(),
-        CpalErrorKind::DeviceNotAvailable
-            | CpalErrorKind::HostUnavailable
-            | CpalErrorKind::StreamInvalidated
-    )
-}
-
 /// Трек, который играет сейчас.
 struct Session {
     id: u64,
@@ -318,6 +316,8 @@ struct Session {
     /// Поток запрошен запасным путём (MP3 через `download-info`).
     mp3_only: bool,
     shared: Arc<Shared>,
+    /// Связь сеанса со звуковым устройством.
+    outlet: Arc<Outlet>,
     download: tokio::task::JoinHandle<()>,
 }
 
@@ -350,8 +350,7 @@ struct Control {
     audio_http: reqwest::Client,
     token: Arc<StoredToken>,
     events: async_mpsc::UnboundedSender<Event>,
-    device: Option<MixerDeviceSink>,
-    device_failed: Arc<AtomicBool>,
+    devices: Devices,
     volume: Arc<Volume>,
     eq: Arc<EqControl>,
     tap: Arc<Tap>,
@@ -365,6 +364,7 @@ impl Control {
         loop {
             match inbox.recv_timeout(TICK) {
                 Ok(Message::Command(command)) => self.handle(command),
+                Ok(Message::DeviceReady(ready)) => self.device_ready(ready),
                 Ok(Message::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -415,31 +415,26 @@ impl Control {
         }
     }
 
-    /// Устройство вывода: открывается при первом треке и заново, если
-    /// прежнее отвалилось (например, отключили наушники).
-    fn mixer(&mut self) -> Result<rodio::mixer::Mixer, PlayError> {
-        if self.device_failed.swap(false, Ordering::SeqCst) {
-            self.device = None;
+    /// Устройство вывода подготовлено потоком устройства: сеанс играет в
+    /// него с того же места.
+    fn device_ready(&mut self, ready: Ready) {
+        if let Some(mixer) = self.devices.on_ready(ready)
+            && let Some(session) = &self.session
+        {
+            session.outlet.connect(mixer);
         }
-        if let Some(device) = &self.device {
-            return Ok(device.mixer().clone());
+    }
+
+    /// Следит за устройством: потерянное отключает от сеанса, пока оно нужно
+    /// сеансу, просит открыть заново (первая попытка сразу, дальше по
+    /// расписанию). Трек при этом не останавливается.
+    fn pump_device(&mut self) {
+        let wanted = self.session.is_some();
+        if self.devices.update(wanted, Instant::now())
+            && let Some(session) = &self.session
+        {
+            session.outlet.disconnect();
         }
-        let failed = self.device_failed.clone();
-        let mut device = DeviceSinkBuilder::from_default_device()
-            .and_then(|builder| {
-                builder
-                    .with_error_callback(move |err: CpalError| {
-                        if device_lost(&err) {
-                            failed.store(true, Ordering::SeqCst);
-                        }
-                    })
-                    .open_sink_or_fallback()
-            })
-            .map_err(|_| PlayError::DeviceOpen)?;
-        device.log_on_drop(false);
-        let mixer = device.mixer().clone();
-        self.device = Some(device);
-        Ok(mixer)
     }
 
     /// Новое качество. Если сейчас играет поток Яндекса, трек перезапускается
@@ -484,10 +479,6 @@ impl Control {
             session.stop();
         }
         self.last_progress = None;
-        let mixer = match self.mixer() {
-            Ok(mixer) => mixer,
-            Err(error) => return self.emit(Event::Failed { id, error }),
-        };
         let shared = Shared::new(
             StreamBuffer::new(),
             self.volume.clone(),
@@ -518,10 +509,17 @@ impl Control {
             }
         };
 
+        // Устройство есть и живо — подключаем сразу, иначе трек ждёт его.
+        let outlet = Arc::new(Outlet::new(shared.clone()));
+        match self.devices.mixer() {
+            Some(mixer) => outlet.connect(mixer),
+            None => outlet.disconnect(),
+        }
         let decoder_shared = shared.clone();
+        let decoder_outlet = outlet.clone();
         let spawned = std::thread::Builder::new()
             .name("plastinka-decoder".to_owned())
-            .spawn(move || decode::run(decoder_shared, mixer, extension));
+            .spawn(move || decode::run(decoder_shared, decoder_outlet, extension));
         let session = Session {
             id,
             seeks,
@@ -529,6 +527,7 @@ impl Control {
             norm,
             mp3_only,
             shared,
+            outlet,
             download,
         };
         if let Err(err) = spawned {
@@ -539,6 +538,7 @@ impl Control {
             });
         }
         self.session = Some(session);
+        self.pump_device();
     }
 
     /// Загрузка трека Яндекса потоком в буфер сеанса.
@@ -598,21 +598,10 @@ impl Control {
 
     /// Позиция, конец трека, ошибки.
     fn poll(&mut self) {
+        self.pump_device();
         let Some(session) = &self.session else {
             return;
         };
-        // Устройство пропало: звук не выводится, позиция встала. Трек
-        // останавливаем, следующий откроет устройство заново.
-        if self.device_failed.load(Ordering::SeqCst) {
-            let id = session.id;
-            if let Some(session) = self.session.take() {
-                session.stop();
-            }
-            return self.emit(Event::Failed {
-                id,
-                error: PlayError::DeviceLost,
-            });
-        }
         let (id, seeks, shared) = (session.id, session.seeks, session.shared.clone());
         let result = if shared.finished() {
             Some(match (shared.buffer.failure(), shared.decode_error()) {
@@ -777,8 +766,10 @@ mod tests {
         });
         let (mixer, mut source) =
             rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(44_100).unwrap());
+        let outlet = Arc::new(Outlet::new(shared.clone()));
+        outlet.connect(mixer);
         let decoder = shared.clone();
-        std::thread::spawn(move || decode::run(decoder, mixer, None));
+        std::thread::spawn(move || decode::run(decoder, outlet, None));
         if let SeekAt::Start(to) = seek_at {
             std::thread::sleep(Duration::from_millis(50));
             shared.request_seek(to);
@@ -846,8 +837,10 @@ mod tests {
             local::run(&shared.buffer, &path);
             let (mixer, mut source) =
                 rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(44_100).unwrap());
+            let outlet = Arc::new(Outlet::new(shared.clone()));
+            outlet.connect(mixer);
             let decoder = shared.clone();
-            std::thread::spawn(move || decode::run(decoder, mixer, None));
+            std::thread::spawn(move || decode::run(decoder, outlet, None));
             let started = Instant::now();
             let mut seeked = false;
             while !shared.finished() && started.elapsed() < Duration::from_secs(30) {
