@@ -52,6 +52,8 @@ const COVER: f32 = 220.0;
 const ART: f32 = 380.0;
 const RAYS_INNER: f32 = 152.0;
 const RAYS_LENGTH: f32 = 36.0;
+/// Подпись выхода из «Моей волны по треку».
+const PLAIN_WAVE: &str = "Вернуть обычную волну";
 /// Ширина названия, исполнителя и подписи «Далее».
 const TEXT_WIDTH: f32 = 560.0;
 /// Период пульсации колец и размах масштаба.
@@ -933,8 +935,11 @@ impl Library {
     pub(super) fn wave_update(&mut self, msg: Msg) -> (Task<Message>, Option<Effect>) {
         match msg {
             Msg::Start => {
-                // Обычный запуск: «по треку» кончается.
-                self.wave.seed = None;
+                // Обычный запуск: «по треку» кончается, и ещё не пришедший
+                // ответ с ним отменяется номером сессии.
+                if self.wave.seed.take().is_some() && matches!(self.wave.phase, Phase::Starting) {
+                    self.wave.phase = Phase::Idle;
+                }
                 self.wave_start()
             }
             Msg::Menu => {
@@ -1287,12 +1292,12 @@ impl Library {
                 Phase::Failed(failure) => wave_problem(
                     "Не удалось запустить волну",
                     failure.text.clone(),
-                    Lib(Message::Wave(Msg::Retry)),
+                    self.wave.seed.is_some(),
                 ),
                 Phase::Empty => wave_problem(
                     "Волна пока не нашла треков",
                     "Попробуйте позже.".to_owned(),
-                    Lib(Message::Wave(Msg::Retry)),
+                    self.wave.seed.is_some(),
                 ),
             }
         };
@@ -1425,7 +1430,7 @@ impl Library {
             return wave_problem(
                 "Волна прервалась",
                 "Не удалось получить продолжение. Проверьте соединение.".to_owned(),
-                Lib(Message::Wave(Msg::Retry)),
+                self.wave.seed.is_some(),
             );
         }
         let accent = self.wave_color(now);
@@ -1649,18 +1654,25 @@ impl Library {
             marquee(track.display_title(), Style::Display, theme::text_primary()).centered(),
         )
         .width(TEXT_WIDTH);
-        // Над названием: «Моя волна» или (чужая очередь) таблетка источника
-        // и крестик, что запускает волну.
-        let head: Element<'a, App> = if foreign {
+        // Над названием: «Моя волна» или (чужая очередь, волна по треку)
+        // таблетка источника и крестик, что запускает обычную волну.
+        let close = if foreign {
             let label = if self.wave.source.is_empty() {
                 "Очередь"
             } else {
                 self.wave.source.as_str()
             };
+            Some((label.to_owned(), "Запустить «Мою волну»"))
+        } else if self.wave.seed.is_some() {
+            Some((self.wave_label(), PLAIN_WAVE))
+        } else {
+            None
+        };
+        let head: Element<'a, App> = if let Some((label, tip)) = close {
             row![
                 // Таблетка открывает то же меню, что и у волны: выбор
                 // запускает волну с этими настройками.
-                source_pill(label.to_owned(), Some(Lib(Message::Wave(Msg::Menu)))),
+                source_pill(label, Some(Lib(Message::Wave(Msg::Menu)))),
                 widgets::with_tooltip(
                     widgets::icon_button(
                         Icon::Close,
@@ -1668,7 +1680,7 @@ impl Library {
                         false,
                         Some(Lib(Message::Wave(Msg::Start))),
                     ),
-                    "Запустить «Мою волну»",
+                    tip,
                     iced::widget::tooltip::Position::Right,
                 ),
             ]
@@ -1989,13 +2001,35 @@ fn mouse_pointer<'a>(content: impl Into<Element<'a, App>>) -> Element<'a, App> {
         .into()
 }
 
-/// Ошибка или пустая волна: заголовок, пояснение, «Повторить».
-fn wave_problem<'a>(title: &'a str, text: String, retry: App) -> Element<'a, App> {
+/// Волна не запустилась или прервалась. У волны по треку (`by_track`) рядом с
+/// «Повторить» есть выход к обычной.
+fn wave_problem<'a>(title: &'a str, text: String, by_track: bool) -> Element<'a, App> {
+    let retry = widgets::action(
+        Kind::Primary,
+        Some(Icon::Retry),
+        "Повторить",
+        Some(Lib(Message::Wave(Msg::Retry))),
+    );
+    let buttons = if by_track {
+        row![
+            retry,
+            widgets::action(
+                Kind::Secondary,
+                None,
+                PLAIN_WAVE,
+                Some(Lib(Message::Wave(Msg::Start))),
+            ),
+        ]
+        .spacing(12)
+        .into()
+    } else {
+        retry
+    };
     state_block(
         widgets::badge(Icon::Wave, theme::text_secondary(), theme::surface_2()),
         title,
         text,
-        widgets::action(Kind::Primary, Some(Icon::Retry), "Повторить", Some(retry)),
+        buttons,
     )
 }
 
@@ -2471,9 +2505,16 @@ mod tests {
         assert_eq!(library.wave_label(), "Моя волна");
         let _ = library.wave_start_track(&track);
         assert!(library.wave.seed.is_some());
-        // Кнопка «Моя волна» без трека — тоже обычная.
+        // Крестик у подписи и кнопка «Моя волна» — обычная волна, даже если
+        // волна по треку ещё запускается: её ответ уже не ждут.
+        library.http = Some(reqwest::Client::new());
+        let _ = library.wave_start_track(&track);
+        assert!(matches!(library.wave.phase, Phase::Starting));
+        let serial = library.wave.serial;
         let _ = library.wave_update(Msg::Start);
         assert!(library.wave.seed.is_none());
+        assert!(matches!(library.wave.phase, Phase::Starting));
+        assert_ne!(library.wave.serial, serial);
         // Трек не из каталога: волны нет, seed не появляется.
         let upload = super::super::tests::plain_track("0f6c8a5e-1b2c-4d3e-9f00-123456789abc");
         let (_, effect) = library.wave_start_track(&upload);

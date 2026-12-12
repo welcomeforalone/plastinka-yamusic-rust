@@ -459,11 +459,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Выбор в настройках волны (как на десктопе): сохраняется на устройстве, в аккаунт ничего
-     * не пишется; любая смена сразу запускает новую волну. Тот же выбор — ничего не меняет.
+     * не пишется; любая смена сразу запускает новую волну. Тот же выбор — ничего не меняет, но волну
+     * по треку заменяет обычной.
      */
     @Suppress("UNUSED_PARAMETER")
     fun changeWaveSettings(player: PlayerController?, next: WaveSettings) {
-        if (next == Prefs.waveSettings) return
+        if (next == Prefs.waveSettings && QueueHolder.state.value.waveSeed == null) return
         Prefs.changeWaveSettings(next)
         startWave(player, restart = true)
     }

@@ -498,7 +498,8 @@ private fun WavePlaying(
                         byTrack -> queue.title
                         else -> null
                     },
-                    onClose = if (foreign || byTrack) ({ model.startWave(player) }) else null,
+                    // Волна по треку может ещё запускаться: крестик отменяет и этот запуск.
+                    onClose = if (foreign || byTrack) ({ model.startWave(player, restart = byTrack) }) else null,
                 )
                 // Не меньше 12 dp до спектра; лишняя высота первой страницы уходит в распорку.
                 Spacer(Modifier.height(12.dp))
