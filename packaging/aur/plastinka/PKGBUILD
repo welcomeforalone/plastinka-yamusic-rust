@@ -1,7 +1,7 @@
 # Maintainer: welcomeforalone <170097101+welcomeforalone@users.noreply.github.com>
 
 pkgname=plastinka
-pkgver=1.0.2
+pkgver=1.0.3
 pkgrel=1
 pkgdesc='Native Yandex Music player; unofficial client, not affiliated with Yandex LLC'
 arch=('x86_64')
@@ -30,7 +30,7 @@ optdepends=(
 # Cargo сам включает fat LTO в Cargo.toml; системный GCC -flto мешает сборке aws-lc-sys.
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('abeb1bdf824020e7af4314f226acd3a9b510021cc4e2e87408bf6b8719eb2263')
+sha256sums=('98759ad8c815bfa5b290edd28477cfc18c4d50d14d6bdc07645654c90c18e03c')
 
 prepare() {
   cd "plastinka-yamusic-rust-$pkgver"
