@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iced::widget::{
-    Space, button, center, column, container, hover, mouse_area, row, scrollable, slider, tooltip,
+    Space, button, center, column, container, mouse_area, row, scrollable, slider, tooltip,
     vertical_slider,
 };
 use iced::{
@@ -198,14 +198,17 @@ const BADGE_FRAME: f32 = 6.0 * 2.0 + 2.0;
 const CONTROLS_COMPACT: f32 = 290.0;
 /// Кнопки в середине плеера: сторона обычной и кнопки воспроизведения.
 const CONTROL: f32 = 34.0;
-const PLAY: f32 = 44.0;
+const PLAY: f32 = 42.0;
 /// До какой доли уменьшается уходящий значок «играть» или «пауза».
 const PLAY_GLYPH_MIN: f32 = 0.6;
 /// Промежуток между ними, обычный и в узком окне.
 const CONTROL_GAP: f32 = 8.0;
 const CONTROL_GAP_COMPACT: f32 = 6.0;
-/// Середина тесного плеера: ровно ряд кнопок узкого окна.
-const CONTROLS_TIGHT: f32 = 5.0 * CONTROL + PLAY + 5.0 * CONTROL_GAP_COMPACT;
+/// Ряд кнопок узкого окна: по три с каждой стороны от «играть», поэтому она
+/// ровно над серединой дорожки.
+const CONTROLS_ROW: f32 = 6.0 * CONTROL + PLAY + 6.0 * CONTROL_GAP_COMPACT;
+/// Тот же ряд без «Не нравится», когда названию совсем тесно.
+const CONTROLS_TIGHT: f32 = CONTROLS_ROW - CONTROL - CONTROL_GAP_COMPACT;
 /// Узкому плееру меньше этого места под название — плеер тесный
 /// (крупный масштаб): середина ужимается до кнопок, правый край — до
 /// [`TITLE_MIN`] под название.
@@ -220,12 +223,16 @@ const SOUND_PANEL_HEIGHT: f32 = 420.0;
 const SOUND_PANEL_MARGIN: f32 = 16.0;
 const SOUND_PANEL_GAP: f32 = 10.0;
 /// Высота плеера вместе с промежутками над островом и под ним.
-const PLAYER_HEIGHT: f32 = 80.0 + 2.0 * PAGE_GAP;
+const PLAYER_HEIGHT: f32 = 86.0 + 2.0 * PAGE_GAP;
 /// Поле внутри острова плеера и правый отступ содержимого от края окна.
 const PLAYER_PAD: f32 = 12.0;
 const PLAYER_SIDE: f32 = PAGE_GAP + PLAYER_PAD;
-/// Обложка в плеере и её скругление.
-const PLAYER_COVER: f32 = 56.0;
+/// Зазор между кнопками и полосой дорожки: взятая в руки она толще в три раза и
+/// не должна касаться паузы.
+const SEEK_GAP: f32 = 7.0;
+/// Обложка в плеере и её скругление. Поле вокруг неё — [`PLAYER_PAD`] со всех
+/// сторон.
+const PLAYER_COVER: f32 = 62.0;
 const PLAYER_COVER_RADIUS: f32 = 8.0;
 /// Насколько бледнеют название и кнопки, пока тянут дорожку.
 const SEEK_FADE: f32 = 0.75;
@@ -283,6 +290,8 @@ struct Split {
     extras: f32,
     /// Тесный плеер: правый край фиксированной ширины, остальное — названию.
     tight: bool,
+    /// Есть ли место кнопке «Не нравится».
+    dislike: bool,
 }
 
 impl Split {
@@ -295,11 +304,11 @@ impl Split {
             (false, true) => free * 3.0 / 5.0,
             (false, false) => free / 2.0,
         };
-        // В узком окне слева от кнопки на одну меньше, чем справа.
-        let shift = if compact {
-            (CONTROL + CONTROL_GAP_COMPACT) / 2.0
-        } else {
+        // Без «Не нравится» слева от кнопки на одну меньше, чем справа.
+        let shift = if self.dislike {
             0.0
+        } else {
+            (CONTROL + CONTROL_GAP_COMPACT) / 2.0
         };
         let x = PLAYER_PAD + title + 16.0 + self.controls / 2.0 - shift;
         let plate = bar_width - PAGE_GAP;
@@ -316,7 +325,7 @@ impl Split {
 /// `FillPortion` (1:1, а в узком окне 3:2). Если в узком окне названию
 /// остаётся меньше [`TITLE_ROOM`] (крупный масштаб), середина ужимается до
 /// кнопок, а краю достаётся не больше трети: название не сжимается до одной
-/// буквы.
+/// буквы. Мало и этого — уходит «Не нравится».
 fn split(bar_width: f32, compact: bool) -> Split {
     let controls = if compact { CONTROLS_COMPACT } else { CONTROLS };
     let free = (bar_width - PLAYER_CHROME - controls).max(0.0);
@@ -325,6 +334,7 @@ fn split(bar_width: f32, compact: bool) -> Split {
             controls,
             extras: free / 2.0,
             tight: false,
+            dislike: true,
         };
     }
     if free * 3.0 / 5.0 >= TITLE_ROOM {
@@ -332,17 +342,28 @@ fn split(bar_width: f32, compact: bool) -> Split {
             controls,
             extras: free * 2.0 / 5.0,
             tight: false,
+            dislike: true,
         };
     }
-    let free = (bar_width - PLAYER_CHROME - CONTROLS_TIGHT).max(0.0);
-    let extras = (free - TITLE_MIN)
-        .min(free / 3.0)
-        .max(VOLUME_ICON_SIDE)
-        .min(free);
-    Split {
-        controls: CONTROLS_TIGHT,
-        extras,
-        tight: true,
+    let tight = |controls: f32, dislike: bool| {
+        let free = (bar_width - PLAYER_CHROME - controls).max(0.0);
+        let extras = (free - TITLE_MIN)
+            .min(free / 3.0)
+            .max(VOLUME_ICON_SIDE)
+            .min(free);
+        let split = Split {
+            controls,
+            extras,
+            tight: true,
+            dislike,
+        };
+        (split, free - extras)
+    };
+    let (full, title) = tight(CONTROLS_ROW, true);
+    if title >= TITLE_ROOM {
+        full
+    } else {
+        tight(CONTROLS_TIGHT, false).0
     }
 }
 
@@ -771,6 +792,8 @@ pub struct Library {
     /// Диалоги меню трека и список «Не нравится».
     tm: track_menu::State,
     replace: Option<Replace>,
+    /// Диалог, который закрыли только что: тает.
+    leaving: Option<track_menu::Leaving>,
     /// Трек, который включили вручную: Slopless его не пропускает.
     chosen: Option<String>,
     /// «Моя волна»: сессия, данные очереди, события обратной связи.
@@ -853,7 +876,7 @@ impl PlayerMotion {
             seek_hover: anim::settled(false, anim::HOVER),
             seek_grab: anim::settled(false, anim::GRAB),
             playing: anim::settled(false, anim::FULLSCREEN),
-            sound_panel: anim::menu(),
+            sound_panel: anim::popover(false),
             volume_panel: Animation::new(false)
                 .duration(VOLUME_PANEL_FADE)
                 .easing(iced::animation::Easing::Linear),
@@ -1106,6 +1129,7 @@ impl Library {
             menu: None,
             tm: track_menu::State::new(),
             replace: None,
+            leaving: None,
             chosen: None,
             wave: Wave::new(),
             lyrics: lyrics::State::new(),
@@ -2288,7 +2312,7 @@ impl Library {
         now: Instant,
         window: iced::Size,
     ) -> Option<Element<'_, App>> {
-        let frame = anim::Popover::menu_at(&self.motion.sound_panel, now);
+        let frame = anim::Popover::at(&self.motion.sound_panel, now);
         if !frame.visible() {
             return None;
         }
@@ -2308,17 +2332,17 @@ impl Library {
         ]
         .align_y(Alignment::Center);
         let place = SoundPlace::new(window, self.sound_anchor);
-        // Появление — как у меню трека и волны: короткий сдвиг от значка без
-        // масштаба, чтобы строки не дрожали.
-        let content = anim::motion(column![header, settings::sound_options(prefs)].spacing(12))
-            .reveal(theme::popover(), frame.content);
+        let content = column![header, settings::sound_options(prefs)].spacing(12);
         let card = container(content)
             .width(place.width)
             .padding(20)
-            .style(move |_| widgets::menu_card(frame));
+            .style(|_| widgets::menu_card());
+        // Появление — как у меню трека и волны: короткий сдвиг от значка без
+        // масштаба, чтобы строки не дрожали.
         let shift = if place.above { 7.0 } else { -7.0 };
-        let card =
-            anim::motion(iced::widget::opaque(card)).offset(0.0, shift * (1.0 - frame.motion));
+        let card = anim::motion(iced::widget::opaque(card))
+            .fade(frame.fade)
+            .offset(0.0, shift * (1.0 - frame.motion));
         let placed = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -2824,7 +2848,7 @@ impl Library {
             .height(48)
             .center_y(48);
         let brand: Element<'_, App> = if compact {
-            hover(
+            anim::hover_reveal(
                 container(widgets::logo(34.0))
                     .center_x(Length::Fill)
                     .height(48)
@@ -2832,7 +2856,7 @@ impl Library {
                 toggle,
             )
         } else {
-            hover(
+            anim::hover_reveal(
                 row![
                     widgets::logo(34.0),
                     theme::line(super::APP_NAME, Style::Headline, theme::text_primary()),
@@ -3260,7 +3284,7 @@ impl Library {
                     ..container::Style::default()
                 });
             let cover = widgets::with_tooltip(
-                hover(cover, badge),
+                anim::hover_reveal(cover, badge),
                 "Полноэкранный плеер",
                 tooltip::Position::Top,
             );
@@ -3391,7 +3415,7 @@ impl Library {
             Icon::Repeat
         };
         // «Не нравится» работает в «Моей волне»: пропуск, отзыв и запись в
-        // аккаунт. В узком окне его нет: место нужнее названию трека.
+        // аккаунт. В самом тесном плеере его нет: место нужнее названию трека.
         let control = |name: Icon, glyph: f32, active: bool, on_press: Option<App>| {
             widgets::icon_button_sized(name, CONTROL, glyph, active, on_press)
         };
@@ -3401,7 +3425,7 @@ impl Library {
             CONTROL_GAP
         };
         let mut buttons = row![].spacing(gap).align_y(Alignment::Center);
-        if !compact {
+        if split.dislike {
             buttons = buttons.push(control(
                 Icon::Dislike,
                 18.0,
@@ -3439,6 +3463,7 @@ impl Library {
         // Края плеера одинаковой ширины, поэтому кнопки по центру. В узком
         // окне левому краю с названием отдаём больше.
         let controls = column![dark::faded(buttons, ink), seek]
+            .spacing(SEEK_GAP)
             .align_x(Alignment::Center)
             .width(split.controls);
 
@@ -3745,28 +3770,26 @@ impl Library {
                     border_color: Color::TRANSPARENT,
                 },
             });
-        let content = anim::motion(
-            column![
-                theme::line(
-                    format!("{percent}%"),
-                    Style::CaptionStrong,
-                    theme::text_secondary()
-                ),
-                slider,
-            ]
-            .spacing(12)
-            .align_x(Alignment::Center),
-        )
-        .reveal(theme::popover(), frame.content);
+        let content = column![
+            theme::line(
+                format!("{percent}%"),
+                Style::CaptionStrong,
+                theme::text_secondary()
+            ),
+            slider,
+        ]
+        .spacing(12)
+        .align_x(Alignment::Center);
         let card = container(content)
             .width(VOLUME_PANEL_WIDTH)
             .height(VOLUME_PANEL_HEIGHT)
             .padding([14.0, 0.0])
             .center_x(VOLUME_PANEL_WIDTH)
-            .style(move |_| widgets::popover_card(frame.shell, 12.0));
+            .style(|_| widgets::popover_card(1.0, 12.0));
         // Панель растёт вверх от значка. Область захвата ползунка неподвижна.
         let shrink = 0.12 * (1.0 - frame.motion);
         let card = anim::motion(card)
+            .fade(frame.fade)
             .offset(0.0, VOLUME_PANEL_HEIGHT * shrink / 2.0)
             .scale(1.0 - shrink);
         // Прозрачная полоса под панелью закрывает зазор до значка: курсор
@@ -4870,6 +4893,21 @@ mod tests {
         // Совсем тесно: ширины не отрицательные и не больше свободного.
         let tiny = split(200.0, true);
         assert!(tiny.extras >= 0.0 && tiny.extras <= 200.0);
+    }
+
+    /// Уронит: в узком окне слева от «играть» кнопок меньше, чем справа, и она
+    /// съезжает с середины дорожки.
+    #[test]
+    fn play_stays_over_the_middle_of_the_seek_bar() {
+        const { assert!(CONTROLS_ROW <= CONTROLS_COMPACT) };
+        // Самое узкое окно без масштаба и с масштабом 110 %.
+        for width in [728.0, 632.0] {
+            let split = split(width, true);
+            assert!(split.dislike, "{width}: {split:?}");
+            assert!(split.controls >= CONTROLS_ROW);
+        }
+        // Названию тесно: кнопка уступает ему место.
+        assert!(!split(520.0, true).dislike);
     }
 
     #[test]

@@ -294,10 +294,21 @@ fn close_without_tray_stays_in_the_dock() {
     assert!(app.hidden && app.paused() && !app.closing);
     assert_eq!(app.window, Some(id));
     assert_eq!(playback(&app), before);
-    // Система показала программу и вернула окну фокус.
+    // Окно гаснет, потом скрывается программа.
+    assert_eq!(app.docked, crate::ui::dock::Stage::Closing);
+    assert!(app.update(AppMessage::DockHide(true)).units() > 0);
+    assert_eq!(app.docked, crate::ui::dock::Stage::Hidden);
+    // Программу вернули: окно снова на виду и получает фокус.
+    assert!(app.update(AppMessage::DockBack(true)).units() > 0);
     let _ = app.update(AppMessage::Focus(id, true));
     assert!(!app.hidden && !app.paused() && app.focused());
     assert!(!library(&app).listen.minimized);
+
+    // Окно вернули, пока оно гасло: прятать программу уже нельзя.
+    let _ = app.update(AppMessage::CloseRequested(id));
+    let _ = app.show_window();
+    let _ = app.update(AppMessage::DockHide(true));
+    assert!(!app.hidden && app.docked == crate::ui::dock::Stage::Out);
 
     app.prefs.close_to_tray = false;
     let _ = app.update(AppMessage::CloseRequested(id));

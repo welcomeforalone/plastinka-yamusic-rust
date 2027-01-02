@@ -524,12 +524,21 @@ impl Library {
 
     pub(super) fn menu_transitioning(&self, now: Instant) -> bool {
         // Последний кадр нужен и при паузе, чтобы убрать закрытое меню.
-        self.menu
-            .as_ref()
-            .is_some_and(|menu| !menu.reveal.value() || menu.reveal.is_animating(now))
+        self.leaving.is_some()
+            || self
+                .menu
+                .as_ref()
+                .is_some_and(|menu| !menu.reveal.value() || menu.reveal.is_animating(now))
     }
 
     pub(super) fn finish_menu_transition(&mut self, now: Instant) {
+        if self
+            .leaving
+            .as_ref()
+            .is_some_and(|leaving| leaving.over(now))
+        {
+            self.leaving = None;
+        }
         if self
             .menu
             .as_ref()
@@ -543,7 +552,7 @@ impl Library {
         self.menu = Some(Menu {
             track,
             at: self.pointer,
-            reveal: anim::menu().go(true, Instant::now()),
+            reveal: anim::popover(false).go(true, Instant::now()),
             origin,
             page: Page::Main,
         });
@@ -616,7 +625,7 @@ impl Library {
                 self.menu_action(action, menu.track)
             }
             Msg::CloseDialog => {
-                self.tm.dialog = None;
+                self.close_menu_dialog();
                 (Task::none(), None)
             }
             Msg::PlaylistsLoaded(serial, result) => {
@@ -1142,8 +1151,18 @@ impl Library {
 
     fn playlist_close(&mut self, serial: u64) {
         if self.playlist_dialog(serial).is_some() {
-            self.tm.dialog = None;
+            self.close_menu_dialog();
         }
+    }
+
+    /// Закрывает диалог меню. `false` — его не было.
+    pub(super) fn close_menu_dialog(&mut self) -> bool {
+        let dialog = self.tm.dialog.take();
+        let open = dialog.is_some();
+        if let Some(dialog) = dialog {
+            self.leaving = Some(Leaving::now(Closed::Menu(dialog)));
+        }
+        open
     }
 
     /// Ошибка записи для показа. `created` — название только что созданного
@@ -1226,15 +1245,30 @@ impl Library {
         turn: f32,
     ) -> Option<Element<'a, App>> {
         if let Some(dialog) = &self.tm.dialog {
-            return Some(match dialog {
-                Dialog::Playlist(dialog) => self.playlist_view(dialog, window, covers, turn),
-                Dialog::Lyrics(dialog) => self.lyrics_view(dialog, window, turn),
-                Dialog::About(dialog) => self.about_view(dialog, window, covers, turn),
-            });
+            return Some(self.menu_dialog_view(dialog, true, window, covers, turn));
         }
         self.menu
             .as_ref()
             .map(|menu| self.menu_view(menu, window, now, covers))
+    }
+
+    /// Диалог меню. `open: false` — уже закрыт и тает.
+    pub(super) fn menu_dialog_view<'a>(
+        &'a self,
+        dialog: &'a Dialog,
+        open: bool,
+        window: Size,
+        covers: &'a Covers,
+        turn: f32,
+    ) -> Element<'a, App> {
+        dialog_shell(
+            match dialog {
+                Dialog::Playlist(dialog) => self.playlist_view(dialog, window, covers, turn),
+                Dialog::Lyrics(dialog) => self.lyrics_view(dialog, window, turn),
+                Dialog::About(dialog) => self.about_view(dialog, window, covers, turn),
+            },
+            open,
+        )
     }
 
     fn menu_view<'a>(
@@ -1312,15 +1346,16 @@ impl Library {
                 .direction(scroll::bar(2.0))
                 .style(scroll::thin),
         );
-        let motion = anim::Popover::menu_at(&menu.reveal, now);
-        let content = anim::motion(column![title, list].width(Length::Fill))
-            .reveal(theme::popover(), motion.content);
+        let motion = anim::Popover::at(&menu.reveal, now);
+        let content = column![title, list].width(Length::Fill);
         let card = container(content)
             .width(MENU_WIDTH)
             .height(frame.height)
             .padding(MENU_PAD)
-            .style(move |_| widgets::menu_card(motion));
-        let card = anim::motion(card).offset(0.0, frame.slide(menu.at, motion.motion));
+            .style(|_| widgets::menu_card());
+        let card = anim::motion(card)
+            .fade(motion.fade)
+            .offset(0.0, frame.slide(menu.at, motion.motion));
         let placed = container(opaque(card))
             .padding(Padding {
                 top: frame.y,
@@ -1580,7 +1615,7 @@ impl Library {
             ],
         ]
         .spacing(12);
-        dialog_shell(content.into())
+        content.into()
     }
 
     fn lyrics_view<'a>(
@@ -1656,7 +1691,7 @@ impl Library {
             ],
         ]
         .spacing(12);
-        dialog_shell(content.into())
+        content.into()
     }
 
     fn about_view<'a>(
@@ -1734,7 +1769,7 @@ impl Library {
             ],
         ]
         .spacing(14);
-        dialog_shell(content.into())
+        content.into()
     }
 }
 
@@ -1785,21 +1820,50 @@ fn item<'a>(name: Icon, caption: String, message: App, submenu: bool) -> Element
     .into()
 }
 
+/// Диалог, который закрыли, но он ещё тает.
+pub(super) struct Leaving {
+    pub(super) what: Closed,
+    since: Instant,
+}
+
+pub(super) enum Closed {
+    Menu(Dialog),
+    Replace(super::plugins::Replace),
+    Pairing(super::together::Pairing),
+}
+
+impl Leaving {
+    pub(super) fn now(what: Closed) -> Self {
+        Self {
+            what,
+            since: Instant::now(),
+        }
+    }
+
+    fn over(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= anim::POPOVER
+    }
+}
+
 /// Карточка диалога по центру окна под вуалью; щелчок мимо закрывает.
-fn dialog_shell<'a>(content: Element<'a, App>) -> Element<'a, App> {
+fn dialog_shell<'a>(content: Element<'a, App>, open: bool) -> Element<'a, App> {
     let card = container(content)
         .width(Length::Fill)
         .max_width(DIALOG_WIDTH)
         .padding(24)
         .style(|_| widgets::popover_card(1.0, widgets::RADIUS_XL));
-    let scrim = container(opaque(card))
-        .center(Length::Fill)
-        .padding(EDGE)
-        .style(|_| iced::widget::container::Style {
-            background: Some(theme::scrim().into()),
-            ..iced::widget::container::Style::default()
-        });
-    opaque(mouse_area(scrim).on_press(tm(Msg::CloseDialog)))
+    let scrim = container(
+        anim::appear(opaque(card))
+            .open(open)
+            .rise(anim::DIALOG_RISE),
+    )
+    .center(Length::Fill)
+    .padding(EDGE)
+    .style(|_| iced::widget::container::Style {
+        background: Some(theme::scrim().into()),
+        ..iced::widget::container::Style::default()
+    });
+    opaque(anim::appear(mouse_area(scrim).on_press(tm(Msg::CloseDialog))).open(open))
 }
 
 /// Строка плейлиста в диалоге: обложка, название, число треков.

@@ -79,6 +79,8 @@ pub struct Renderer {
     default_font: Font,
     default_text_size: Pixels,
     layers: layer::Stack,
+    // Plastinka: непрозрачность всего, что рисуется сейчас.
+    opacity: f32,
 
     quad: quad::State,
     triangle: triangle::State,
@@ -105,6 +107,7 @@ impl Renderer {
             default_font,
             default_text_size,
             layers: layer::Stack::new(),
+            opacity: 1.0,
 
             quad: quad::State::new(),
             triangle: triangle::State::new(
@@ -676,6 +679,21 @@ impl Renderer {
     }
 }
 
+impl Renderer {
+    /// Plastinka: всё, что рисует `draw`, бледнеет вместе, `opacity` — доля
+    /// обычной непрозрачности. Вложенные вызовы перемножаются.
+    pub fn with_opacity(
+        &mut self,
+        opacity: f32,
+        draw: impl FnOnce(&mut Self),
+    ) {
+        let before = self.opacity;
+        self.opacity = before * opacity.clamp(0.0, 1.0);
+        draw(self);
+        self.opacity = before;
+    }
+}
+
 impl core::Renderer for Renderer {
     fn start_layer(&mut self, bounds: Rectangle) {
         self.layers.push_clip(bounds);
@@ -695,11 +713,14 @@ impl core::Renderer for Renderer {
 
     fn fill_quad(
         &mut self,
-        quad: core::renderer::Quad,
+        mut quad: core::renderer::Quad,
         background: impl Into<Background>,
     ) {
+        quad.border.color = quad.border.color.scale_alpha(self.opacity);
+        quad.shadow.color = quad.shadow.color.scale_alpha(self.opacity);
+        let background = background.into().scale_alpha(self.opacity);
         let (layer, transformation) = self.layers.current_mut();
-        layer.draw_quad(quad, background.into(), transformation);
+        layer.draw_quad(quad, background, transformation);
     }
 
     fn reset(&mut self, new_bounds: Rectangle) {
@@ -749,6 +770,7 @@ impl core::text::Renderer for Renderer {
         color: Color,
         clip_bounds: Rectangle,
     ) {
+        let color = color.scale_alpha(self.opacity);
         let (layer, transformation) = self.layers.current_mut();
 
         layer.draw_paragraph(
@@ -767,6 +789,7 @@ impl core::text::Renderer for Renderer {
         color: Color,
         clip_bounds: Rectangle,
     ) {
+        let color = color.scale_alpha(self.opacity);
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_editor(editor, position, color, clip_bounds, transformation);
     }
@@ -778,6 +801,7 @@ impl core::text::Renderer for Renderer {
         color: Color,
         clip_bounds: Rectangle,
     ) {
+        let color = color.scale_alpha(self.opacity);
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_text(text, position, color, clip_bounds, transformation);
     }
@@ -811,10 +835,11 @@ impl core::image::Renderer for Renderer {
 
     fn draw_image(
         &mut self,
-        image: core::Image,
+        mut image: core::Image,
         bounds: Rectangle,
         clip_bounds: Rectangle,
     ) {
+        image.opacity *= self.opacity;
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_raster(image, bounds, clip_bounds, transformation);
     }
@@ -828,10 +853,11 @@ impl core::svg::Renderer for Renderer {
 
     fn draw_svg(
         &mut self,
-        svg: core::Svg,
+        mut svg: core::Svg,
         bounds: Rectangle,
         clip_bounds: Rectangle,
     ) {
+        svg.opacity *= self.opacity;
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_svg(svg, bounds, clip_bounds, transformation);
     }

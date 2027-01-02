@@ -6,8 +6,8 @@
 //!   перерисовывается.
 //! - [`motion`] — сдвиг, масштаб и «вуаль» (полупрозрачный слой поверх) для
 //!   появления экранов, диалогов, сообщений и полноэкранного плеера.
-//!   Прозрачности целого поддерева в iced нет, поэтому появление из чёрного —
-//!   это вуаль цвета фона, которая тает.
+//!   Прозрачность целого поддерева — [`Motion::fade`] (своя правка
+//!   `iced_wgpu`, в iced её нет).
 //!
 //! Длительности — в `docs/ui/stage-6.5.md`.
 
@@ -61,82 +61,49 @@ pub fn progress(animation: &Animation<bool>, now: Instant) -> f32 {
 
 // ---------------------------------------------------------------- всплывающие панели
 
-/// Появление и уход всплывающей панели (меню волны, «Настройки звука»).
-pub const POPOVER: Duration = Duration::from_millis(240);
+/// Появление и уход всплывающих окошек: меню трека и волны, «Настройки звука»,
+/// «Слушать вместе», громкость. Закон у всех один.
+pub const POPOVER: Duration = Duration::from_millis(220);
 
-/// Переход всплывающей панели в покое. Время идёт линейно, кривые
-/// накладывает [`Popover`]: так открытие идёт с ease-out, а закрытие — то же
-/// движение в обратную сторону, то есть с ease-in.
+/// Переход всплывающей панели в покое. Время идёт линейно, кривые накладывает
+/// [`Popover`]: закрытие — то же движение в обратную сторону, поэтому его можно
+/// прервать на любом кадре без скачка.
 pub fn popover(value: bool) -> Animation<bool> {
     Animation::new(value)
         .duration(POPOVER)
         .easing(Easing::Linear)
 }
 
-/// Высокое меню открывается коротким сдвигом по вертикали. Масштаб
-/// текста не меняется, поэтому строки не «плывут» на дробном DPI.
-pub fn menu() -> Animation<bool> {
-    popover(false).duration(Duration::from_millis(175))
-}
-
-/// Кадр всплывающей панели.
-///
-/// Прозрачности целого поддерева в iced нет, а вуаль цвета фона поверх
-/// карточки даёт чёрный прямоугольник в первых и последних кадрах. Поэтому
-/// панель проявляется в два слоя: сначала карточка (фон, рамка, тень — их
-/// прозрачность задаётся прямо в стиле), а когда она уже почти непрозрачна —
-/// содержимое, из-под вуали цвета самой карточки. Закрытие идёт в обратном
-/// порядке.
+/// Кадр всплывающей панели: карточка проявляется вместе со всем, что на ней
+/// лежит ([`Motion::fade`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Popover {
-    /// Непрозрачность фона, рамки и тени карточки.
-    pub shell: f32,
-    /// Насколько проступило содержимое: 0 — не видно, 1 — как есть.
-    pub content: f32,
+    /// Непрозрачность карточки с содержимым.
+    pub fade: f32,
     /// Доля сдвига и масштаба: 0 — исходное положение, 1 — на месте.
     pub motion: f32,
 }
-
-/// Доля времени, за которую проявляется карточка.
-const SHELL_SPAN: f32 = 0.45;
-/// С какой доли времени начинает проступать содержимое: карточка к этому
-/// моменту непрозрачна почти полностью, и вуаль над содержимым её не выдаёт.
-const CONTENT_FROM: f32 = 0.4;
 
 impl Popover {
     pub fn at(animation: &Animation<bool>, now: Instant) -> Self {
         Self::from_progress(progress(animation, now))
     }
 
-    pub fn menu_at(animation: &Animation<bool>, now: Instant) -> Self {
-        let t = progress(animation, now).clamp(0.0, 1.0);
-        Self {
-            shell: ease_out_quad((t / 0.28).min(1.0)),
-            content: ease_out_cubic(((t - 0.22) / 0.78).max(0.0)),
-            motion: ease_out_cubic(t),
-        }
-    }
-
     /// Кадр для линейной доли времени `t` (0 — закрыта, 1 — открыта).
     pub fn from_progress(t: f32) -> Self {
         let t = t.clamp(0.0, 1.0);
-        let shell = ease_out_quad((t / SHELL_SPAN).min(1.0));
-        let content = ease_out_cubic(((t - CONTENT_FROM) / (1.0 - CONTENT_FROM)).max(0.0));
         Self {
-            shell,
-            content,
+            // Мягко с обоих концов: ни вспышки на первом кадре, ни обрыва на
+            // последнем.
+            fade: t * t * (3.0 - 2.0 * t),
             motion: ease_out_cubic(t),
         }
     }
 
     /// Панель видна хоть немного.
     pub fn visible(&self) -> bool {
-        self.shell > 0.0
+        self.fade > 0.0
     }
-}
-
-fn ease_out_quad(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(2)
 }
 
 fn ease_out_cubic(t: f32) -> f32 {
@@ -824,6 +791,214 @@ impl<'a, Message: 'a> From<Glide<'a, Message>> for Element<'a, Message> {
     }
 }
 
+// ---------------------------------------------------------------- появление
+
+/// На сколько диалог поднимается, пока проявляется.
+pub const DIALOG_RISE: f32 = 8.0;
+
+/// Содержимое проявляется, когда впервые попадает в окно, и тает, когда его
+/// закрыли ([`Appear::open`]): для диалогов, которые своей анимации не хранят.
+/// Ведёт себя как [`Popover`].
+pub fn appear<'a, Message>(content: impl Into<Element<'a, Message>>) -> Appear<'a, Message> {
+    Appear {
+        content: content.into(),
+        rise: 0.0,
+        open: true,
+    }
+}
+
+pub struct Appear<'a, Message> {
+    content: Element<'a, Message>,
+    rise: f32,
+    open: bool,
+}
+
+impl<Message> Appear<'_, Message> {
+    /// Поднимается на место с `rise` пикселей ниже.
+    pub fn rise(mut self, rise: f32) -> Self {
+        self.rise = rise;
+        self
+    }
+
+    /// `false` — содержимое закрыли: оно тает и ничего не нажимает. Держать
+    /// его в окне надо ещё [`POPOVER`].
+    pub fn open(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+}
+
+struct AppearState(Animation<bool>);
+
+impl<Message> Widget<Message, Theme, iced::Renderer> for Appear<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<AppearState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(AppearState(popover(false).go(true, Instant::now())))
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        let AppearState(animation) = tree.state.downcast_mut();
+        if animation.value() != self.open {
+            animation.go_mut(self.open, Instant::now());
+        }
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        match tree.children.first_mut() {
+            Some(child) => self.content.as_widget_mut().layout(child, renderer, limits),
+            None => layout::Node::new(Size::ZERO),
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(child) = tree.children.first_mut() {
+            if self.open {
+                self.content.as_widget_mut().update(
+                    child, event, layout, cursor, renderer, clipboard, shell, viewport,
+                );
+            } else if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+                // Закрытое получает только перерисовку, и тихо: без неё кнопки
+                // iced рисуются недоступными и на время угасания сереют.
+                let mut dropped = Vec::new();
+                let mut muted = Shell::new(&mut dropped);
+                self.content.as_widget_mut().update(
+                    child,
+                    event,
+                    layout,
+                    mouse::Cursor::Unavailable,
+                    renderer,
+                    clipboard,
+                    &mut muted,
+                    viewport,
+                );
+            }
+        }
+        let AppearState(animation) = tree.state.downcast_ref();
+        if let Event::Window(window::Event::RedrawRequested(now)) = event
+            && animation.is_animating(*now)
+        {
+            shell.request_redraw();
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let Some(child) = tree.children.first() else {
+            return;
+        };
+        let content = self.content.as_widget();
+        let AppearState(animation) = tree.state.downcast_ref();
+        let frame = Popover::at(animation, Instant::now());
+        if !frame.visible() {
+            return;
+        }
+        if frame.fade >= 1.0 {
+            content.draw(child, renderer, theme, style, layout, cursor, viewport);
+            return;
+        }
+        let rise = Transformation::translate(0.0, self.rise * (1.0 - frame.motion));
+        let wide = viewport.expand(self.rise);
+        renderer.with_opacity(frame.fade, |renderer| {
+            renderer.with_transformation(rise, |renderer| {
+                content.draw(child, renderer, theme, style, layout, cursor, &wide);
+            });
+        });
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        tree.children
+            .first()
+            .map_or(mouse::Interaction::None, |child| {
+                self.content
+                    .as_widget()
+                    .mouse_interaction(child, layout, cursor, viewport, renderer)
+            })
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        if let Some(child) = tree.children.first_mut() {
+            self.content
+                .as_widget_mut()
+                .operate(child, layout, renderer, operation);
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            tree.children.first_mut()?,
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+}
+
+impl<'a, Message: 'a> From<Appear<'a, Message>> for Element<'a, Message> {
+    fn from(appear: Appear<'a, Message>) -> Self {
+        Element::new(appear)
+    }
+}
+
 // ---------------------------------------------------------------- движение
 
 /// Содержимое со сдвигом `offset` и масштабом `scale` относительно центра.
@@ -834,7 +1009,7 @@ pub fn motion<'a, Message>(content: impl Into<Element<'a, Message>>) -> Motion<'
         offset: Vector::ZERO,
         scale: 1.0,
         veil: None,
-        hidden: false,
+        opacity: 1.0,
     }
 }
 
@@ -843,8 +1018,8 @@ pub struct Motion<'a, Message> {
     offset: Vector,
     scale: f32,
     veil: Option<(Color, f32)>,
-    /// Содержимое не рисуется (место в раскладке остаётся).
-    hidden: bool,
+    /// Непрозрачность содержимого (место в раскладке остаётся).
+    opacity: f32,
 }
 
 impl<Message> Motion<'_, Message> {
@@ -865,17 +1040,9 @@ impl<Message> Motion<'_, Message> {
         self
     }
 
-    /// Содержимое проступает из сплошного цвета `base` — цвета подложки под
-    /// ним: 0 — не рисуется вовсе (ни содержимое, ни вуаль), 1 — как есть.
-    pub fn reveal(mut self, base: Color, amount: f32) -> Self {
-        self.hidden = amount <= 0.0;
-        self.veil = (amount > 0.0 && amount < 1.0).then_some((
-            Color {
-                a: 1.0 - amount,
-                ..base
-            },
-            0.0,
-        ));
+    /// Содержимое бледнеет целиком: 0 — не рисуется, 1 — как есть.
+    pub fn fade(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
         self
     }
 
@@ -955,10 +1122,16 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Motion<'_, Message> {
     ) {
         let bounds = layout.bounds();
         let draw = |renderer: &mut iced::Renderer, viewport: &Rectangle| {
-            if !self.hidden {
+            if self.opacity >= 1.0 {
                 self.content
                     .as_widget()
                     .draw(tree, renderer, theme, style, layout, cursor, viewport);
+            } else if self.opacity > 0.0 {
+                renderer.with_opacity(self.opacity, |renderer| {
+                    self.content
+                        .as_widget()
+                        .draw(tree, renderer, theme, style, layout, cursor, viewport);
+                });
             }
             if let Some((color, radius)) = self.veil {
                 renderer.fill_quad(
@@ -1023,6 +1196,228 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Motion<'_, Message> {
 impl<'a, Message: 'a> From<Motion<'a, Message>> for Element<'a, Message> {
     fn from(motion: Motion<'a, Message>) -> Self {
         Element::new(motion)
+    }
+}
+
+// ---------------------------------------------------------------- значки под курсором
+
+/// `top` поверх `base` проявляется под курсором и тает, когда он ушёл. Место
+/// занимает `base`. У `iced::widget::hover` верх появляется за один кадр.
+pub fn hover_reveal<'a, Message: 'a>(
+    base: impl Into<Element<'a, Message>>,
+    top: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(HoverReveal {
+        layers: [base.into(), top.into()],
+    })
+}
+
+struct HoverReveal<'a, Message> {
+    /// Низ и верх.
+    layers: [Element<'a, Message>; 2],
+}
+
+struct HoverRevealState(Animation<bool>);
+
+impl<Message> Widget<Message, Theme, iced::Renderer> for HoverReveal<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<HoverRevealState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(HoverRevealState(settled(false, GRAB)))
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.layers.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.layers);
+    }
+
+    fn size(&self) -> Size<Length> {
+        let [base, _] = &self.layers;
+        base.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        let [base, _] = &self.layers;
+        base.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let [base, top] = &mut self.layers;
+        let mut trees = tree.children.iter_mut();
+        let (Some(base_tree), Some(top_tree)) = (trees.next(), trees.next()) else {
+            return layout::Node::new(Size::ZERO);
+        };
+        let base = base.as_widget_mut().layout(base_tree, renderer, limits);
+        let size = base.size();
+        let room = layout::Limits::new(Size::ZERO, size);
+        let top = top.as_widget_mut().layout(top_tree, renderer, &room);
+        layout::Node::with_children(size, vec![base, top])
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let over = cursor.is_over(layout.bounds());
+        let now = match event {
+            Event::Window(window::Event::RedrawRequested(now)) => *now,
+            _ => Instant::now(),
+        };
+        let HoverRevealState(shown) = tree.state.downcast_mut();
+        if over != shown.value() {
+            shown.go_mut(over, now);
+            shell.request_redraw();
+        }
+        let moving = shown.is_animating(now);
+        if moving && matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+            shell.request_redraw();
+        }
+        // Верх видит события первым. Ушедший курсор и отпущенную кнопку он
+        // должен заметить, даже когда его уже не видно.
+        let leaving = matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::ButtonReleased(_))
+        );
+        let children = self.layers.iter_mut().zip(&mut tree.children);
+        for (index, ((layer, child), child_layout)) in
+            children.zip(layout.children()).enumerate().rev()
+        {
+            if index == 1 && !(over || moving || leaving) {
+                continue;
+            }
+            layer.as_widget_mut().update(
+                child,
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            if shell.is_event_captured() {
+                return;
+            }
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let Some(bounds) = layout.bounds().intersection(viewport) else {
+            return;
+        };
+        let HoverRevealState(shown) = tree.state.downcast_ref();
+        let shown = progress(shown, Instant::now());
+        let children = self.layers.iter().zip(&tree.children);
+        for (index, ((layer, child), child_layout)) in children.zip(layout.children()).enumerate() {
+            let layer = layer.as_widget();
+            if index == 0 {
+                layer.draw(
+                    child,
+                    renderer,
+                    theme,
+                    style,
+                    child_layout,
+                    cursor,
+                    viewport,
+                );
+            } else if shown > 0.0 {
+                renderer.with_layer(bounds, |renderer| {
+                    renderer.with_opacity(shown, |renderer| {
+                        layer.draw(
+                            child,
+                            renderer,
+                            theme,
+                            style,
+                            child_layout,
+                            cursor,
+                            viewport,
+                        );
+                    });
+                });
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let children = self.layers.iter().zip(&tree.children);
+        children
+            .zip(layout.children())
+            .map(|((layer, child), child_layout)| {
+                layer
+                    .as_widget()
+                    .mouse_interaction(child, child_layout, cursor, viewport, renderer)
+            })
+            .filter(|interaction| *interaction != mouse::Interaction::None)
+            .last()
+            .unwrap_or_default()
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        let children = self.layers.iter_mut().zip(&mut tree.children);
+        for ((layer, child), child_layout) in children.zip(layout.children()) {
+            layer
+                .as_widget_mut()
+                .operate(child, child_layout, renderer, operation);
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        let children = self.layers.iter_mut().zip(&mut tree.children);
+        let layers: Vec<_> = children
+            .zip(layout.children())
+            .filter_map(|((layer, child), child_layout)| {
+                layer
+                    .as_widget_mut()
+                    .overlay(child, child_layout, renderer, viewport, translation)
+            })
+            .collect();
+        (!layers.is_empty()).then(|| overlay::Group::with_children(layers).overlay())
     }
 }
 
@@ -1320,29 +1715,19 @@ mod tests {
     }
 
     #[test]
-    fn popover_frames_fade_shell_before_content() {
-        // Закрыта: ничего не видно, содержимое не рисуется.
+    fn popover_frames_start_and_end_softly() {
         let closed = Popover::from_progress(0.0);
-        assert!(!closed.visible());
-        assert!(closed.content.abs() < 1e-6 && closed.motion.abs() < 1e-6);
-        // Открыта: всё на месте.
+        assert!(!closed.visible() && closed.motion.abs() < 1e-6);
         let open = Popover::from_progress(1.0);
-        assert!((open.shell - 1.0).abs() < 1e-6);
-        assert!((open.content - 1.0).abs() < 1e-6);
-        assert!((open.motion - 1.0).abs() < 1e-6);
-        // Содержимое начинает проступать, только когда карточка почти
-        // непрозрачна: вуаль над ним не видна на любом фоне.
-        let start = Popover::from_progress(CONTENT_FROM + 1e-3);
-        assert!(start.content > 0.0);
-        assert!(start.shell > 0.98, "{start:?}");
-        assert!(Popover::from_progress(CONTENT_FROM).content.abs() < 1e-6);
-        // Кадры монотонны: без скачков и миганий.
+        assert!((open.fade - 1.0).abs() < 1e-6 && (open.motion - 1.0).abs() < 1e-6);
+        // Кадры монотонны, и при 60 Гц ни один не меняет непрозрачность больше,
+        // чем на восьмую: окошко не вспыхивает и не обрывается.
+        let frames = POPOVER.as_secs_f32() * 60.0;
         let mut last = closed;
-        for step in 1..=100 {
-            let frame = Popover::from_progress(step as f32 / 100.0);
-            assert!(frame.shell >= last.shell);
-            assert!(frame.content >= last.content);
-            assert!(frame.motion >= last.motion);
+        for step in 1..=frames.ceil() as u8 {
+            let frame = Popover::from_progress(f32::from(step) / frames);
+            assert!(frame.fade >= last.fade && frame.motion >= last.motion);
+            assert!(frame.fade - last.fade < 0.125, "{last:?} {frame:?}");
             last = frame;
         }
     }

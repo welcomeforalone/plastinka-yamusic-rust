@@ -31,8 +31,9 @@ use iced::time::Instant;
 use iced::{Element, Event, Length, Rectangle, Size, Theme, Vector, mouse, window};
 
 /// Сколько после последнего ввода (мышь, касание, клавиатура) окно без фокуса
-/// ещё перерисовывается как обычно: хватает на плавное наведение.
-const GRACE: std::time::Duration = std::time::Duration::from_millis(400);
+/// ещё перерисовывается как обычно: хватает на плавное наведение и на
+/// подсказку, которая ждёт своей паузы (см. `tip`).
+pub const GRACE: std::time::Duration = std::time::Duration::from_millis(700);
 
 /// Обёртка: пока `paused`, дети получают `RedrawRequested` только тихо.
 pub fn pause<'a, Message: 'a>(
