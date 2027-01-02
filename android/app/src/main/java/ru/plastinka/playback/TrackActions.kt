@@ -37,7 +37,10 @@ object TrackActions {
      */
     fun toggleLike(app: PlastinkaApp, scope: CoroutineScope, trackId: String) {
         val token = app.tokenStore.load() ?: return
-        val uid = AccountHolder.uid ?: return
+        val uid = AccountHolder.uid ?: run {
+            if (AccountHolder.offlineUid != null) toast(app, "Без сети это недоступно")
+            return
+        }
         if (!busy.add(trackId)) return
         val target = !QueueHolder.likedIds.value.contains(trackId)
         QueueHolder.setLike(trackId, target)

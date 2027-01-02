@@ -229,7 +229,13 @@ private fun WaveIdle(
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                if (error != null && !starting) {
+                if (ru.plastinka.offline.OfflineState.offline) {
+                    EmptyState(R.drawable.ic_wave, "Нет сети", "«Моя волна» без сети не играет") {
+                        PlButton("Перемешать скачанное", height = 44.dp, icon = R.drawable.ic_shuffle) {
+                            player?.playList(ru.plastinka.offline.OfflineHolder.storedTracks(), "Скачанное", shuffle = true)
+                        }
+                    }
+                } else if (error != null && !starting) {
                     EmptyState(R.drawable.ic_wave, "Не удалось запустить волну", error) {
                         PlButton("Повторить", height = 44.dp, icon = R.drawable.ic_retry) { model.startWave(player) }
                     }

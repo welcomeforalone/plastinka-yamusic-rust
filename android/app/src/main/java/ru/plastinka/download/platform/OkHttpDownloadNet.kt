@@ -40,7 +40,7 @@ class OkHttpDownloadNet(
                 LinkResult.Unauthorized
             } else {
                 when (val result = api.streamUrl(token, source.id, quality())) {
-                    is StreamResult.Url -> LinkResult.Url(result.url, result.codec.ifBlank { null })
+                    is StreamResult.Url -> LinkResult.Url(result.url, result.codec.ifBlank { null }, result.kbps)
                     StreamResult.Unavailable -> LinkResult.Unavailable
                     StreamResult.Unauthorized -> LinkResult.Unauthorized
                     is StreamResult.Error -> LinkResult.Error(result.network)

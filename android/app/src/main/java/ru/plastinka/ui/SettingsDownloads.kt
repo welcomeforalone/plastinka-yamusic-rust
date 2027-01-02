@@ -66,16 +66,16 @@ private fun openFolder(context: Context, tree: String) {
     }
 }
 
-/** «Настройки → Скачивание»: папка и состояние очереди (как раздел на ПК). */
+/** «Настройки → Сохранение файлами»: папка и состояние очереди (как раздел на ПК). */
 @Composable
 fun DownloadsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val ui by DownloadHolder.state.collectAsStateWithLifecycle()
     val label = rememberDownloadFolderLabel()
-    SettingsPageScaffold("Скачивание", onBack) {
+    SettingsPageScaffold("Сохранение файлами", onBack) {
         SettingCards {
             SettingCard {
-                SettingHead("Папка для скачивания", label ?: "Не выбрана. Выбрать папку предложат при первом «Скачать»")
+                SettingHead("Папка для файлов", label ?: "Не выбрана. Выбрать папку предложат при первом «Скачать»")
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PlButton("Изменить…", kind = ButtonKind.OnCard, height = 40.dp, onClick = DownloadHolder::requestPick)
@@ -89,7 +89,7 @@ fun DownloadsScreen(onBack: () -> Unit) {
                 }
             }
             SettingCard {
-                SettingHead("Скачивание треков", if (ui.active) ui.progress else DOWNLOAD_HINT)
+                SettingHead("Сохранение треков файлами", if (ui.active) ui.progress else DOWNLOAD_HINT)
                 if (ui.active) {
                     Spacer(Modifier.height(12.dp))
                     PlButton("Отменить", kind = ButtonKind.OnCard, height = 40.dp, onClick = DownloadHolder::cancel)
@@ -101,5 +101,5 @@ fun DownloadsScreen(onBack: () -> Unit) {
 
 /** Подсказка в покое: текст ПК, адаптированный под телефон. */
 internal const val DOWNLOAD_HINT =
-    "Скачать можно из меню трека («…») и кнопкой «Скачать всё» на странице альбома, плейлиста " +
-        "и в «Мне нравится». Файл получает теги и обложку; уже скачанные треки пропускаются"
+    "Сохранить можно из меню трека («…») и кнопкой «Сохранить всё файлами» на странице альбома, плейлиста " +
+        "и в «Мне нравится». Файл получает теги и обложку; уже сохранённые треки пропускаются"

@@ -12,6 +12,7 @@ internal enum class MenuAction {
     AddToQueue,
     WaveByTrack,
     AddToPlaylist,
+    SaveFile,
     ShowLyrics,
     GoAlbum,
     GoArtist,
@@ -42,14 +43,19 @@ internal class MenuInput(
     val fckCensor: Boolean,
     /** Подпись текущей замены FckCensor у трека; `null` — замены нет. */
     val replacementLabel: String?,
+    /** У трека есть офлайн-копия. */
+    val stored: Boolean = false,
 )
 
-/** Плитки верхнего ряда: «Скачать» — только с подтверждённым Плюсом, «Не нравится» — только для трека с номером. */
+/**
+ * Плитки верхнего ряда: «Скачать» — только с подтверждённым Плюсом («Удалить из скачанного» есть и
+ * без сети), «Не нравится» — только для трека с номером.
+ */
 internal fun menuTiles(input: MenuInput): List<MenuTile> = buildList {
     add(MenuTile.Like)
     if (input.signedIn && YandexApi.isNumericId(input.track.id)) add(MenuTile.Dislike)
     add(MenuTile.Share)
-    if (input.signedIn) add(MenuTile.Download)
+    if (input.signedIn || input.stored) add(MenuTile.Download)
 }
 
 /**
@@ -69,6 +75,7 @@ internal fun menuEntries(input: MenuInput): List<MenuEntry> = buildList {
     if (input.signedIn && YandexApi.isNumericId(track.id)) {
         add(MenuEntry(MenuAction.AddToPlaylist, "Добавить в плейлист"))
     }
+    if (input.signedIn) add(MenuEntry(MenuAction.SaveFile, "Сохранить файлом"))
     add(MenuEntry(MenuAction.ShowLyrics, "Показать текст песни"))
     if (input.canNavigate) {
         if (albumRouteOf(track) != null) add(MenuEntry(MenuAction.GoAlbum, "Перейти к альбому"))

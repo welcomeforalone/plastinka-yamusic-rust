@@ -134,6 +134,16 @@ class FckCensor(
         }
     }
 
+    /** Решение по заменам, списку и кэшу без сети; `null` — ещё неизвестно. Читает файлы: не на главном потоке. */
+    fun decideOffline(id: String, track: Track?): FckSound? {
+        explicit.ensureLoaded()
+        replacements.ensureLoaded()
+        return decideQuick(id, track)
+    }
+
+    /** Трек [id] играет офлайн-копию со звуком [sound]: значок, громкость и отчёты идут по нему. */
+    fun rememberOffline(id: String, sound: FckSound) = remember(id, FckPlaying(sound, null))
+
     /**
      * Звук трека [id]; [track] — он же из очереди (`null`, если его там нет). Вызывается при
      * открытии потока, на потоке загрузчика плеера: поиск explicit-версии блокирует его не

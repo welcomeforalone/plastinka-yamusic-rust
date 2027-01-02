@@ -21,6 +21,9 @@ import ru.plastinka.data.Prefs
 import ru.plastinka.data.WaveActivity
 import ru.plastinka.data.WaveSettings
 import ru.plastinka.data.YandexApi
+import ru.plastinka.offline.OfflineGate
+import ru.plastinka.offline.OfflineHolder
+import ru.plastinka.offline.PassRecord
 import ru.plastinka.playback.AuthEvents
 import ru.plastinka.data.SearchKind
 import ru.plastinka.data.Track
@@ -367,6 +370,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Токен получен: сохраняем в хранилище ключей; не вышло — экран с «Повторить», токен остаётся в памяти. */
     private suspend fun finishLogin(token: String) {
+        // Новый вход: прежняя запись о проверке Плюса недействительна.
+        OfflineGate.forget()
         val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             plastinka.tokenStore.save(token)
         }
@@ -398,6 +403,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         // Сервис воспроизведения получил 401 от потока: токен не принят.
         viewModelScope.launch { AuthEvents.relogin.collect { relogin() } }
+        // Режим без сети кончился: обновить аккаунт и списки (или показать экран подписки).
+        viewModelScope.launch { OfflineGate.rechecked.collect { loadLibrary() } }
         viewModelScope.launch { QueueHolder.likedIds.collect(::syncLikedList) }
         // Трек добавлен в плейлист или плейлист создан из меню трека: коллекция и страница обновляются.
         viewModelScope.launch { PlaylistChanges.events.collect(::onPlaylistChanged) }
@@ -883,8 +890,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // Сети нет при запуске: годная запись о проверке открывает скачанное.
+                val pass = if (e is java.io.IOException && !known) OfflineGate.pass() else null
                 if (e is YandexApi.UnauthorizedException) {
                     relogin()
+                } else if (pass != null) {
+                    openOffline(pass)
                 } else if (known) {
                     _library.value = _library.value.copy(loading = false)
                     toast("Не удалось обновить данные аккаунта. Проверьте соединение")
@@ -894,6 +905,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             ru.plastinka.playback.ResumeGate.setPlus(status.hasPlus)
+            OfflineGate.onStatus(status)
             if (!status.hasPlus) {
                 ru.plastinka.playback.AccountHolder.clear()
                 _library.value = LibraryUi(account = status)
@@ -914,6 +926,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { plastinka.fckCensor.refresh() }
     }
 
+    /** Без сети (правило 2): только копии; список «Мне нравится» — из снимка на устройстве. */
+    private suspend fun openOffline(pass: PassRecord) {
+        ru.plastinka.playback.AccountHolder.allowOffline(pass.uid, pass.checkedAt)
+        val tracks = OfflineHolder.likesSnapshot(pass.uid)
+        QueueHolder.setLikes(tracks.mapTo(HashSet()) { it.id })
+        _library.value = LibraryUi(
+            tracks = tracks,
+            account = AccountInfo(pass.uid, pass.name, true),
+        )
+    }
+
     /** «Повторить» в «Мне нравится»: перезагружаются только лайки. */
     fun retryLikes() {
         val token = plastinka.tokenStore.load() ?: return
@@ -930,6 +953,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // Пока набор сердец заменяется, список не сверяем с ним (likesLoaded = false).
             _library.value = _library.value.copy(likesLoaded = false)
             QueueHolder.setLikes(ids.toSet())
+            OfflineHolder.onLikesLoaded(tracks)
             _library.value = _library.value.copy(
                 tracks = tracks,
                 likesLoaded = true,
@@ -971,6 +995,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun logout() {
+        // Копии, индекс, снимок и запись о Плюсе удаляются вместе с токеном.
+        OfflineHolder.deleteEverything()
         plastinka.tokenStore.clear()
         ru.plastinka.playback.ResumeGate.forgetPlus()
         ru.plastinka.datasync.DeviceSyncHolder.onLogout()
@@ -986,6 +1012,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun relogin() {
         if (!_loggedIn.value) return
+        OfflineGate.forget()
         resetSession(clearHistory = false)
         _loginNotice.value = "Вход больше не действует. Войдите заново."
         startLogin()

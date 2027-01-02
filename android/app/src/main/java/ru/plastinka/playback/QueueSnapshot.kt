@@ -182,7 +182,7 @@ object QueueSnapshotStore {
         }
     }
 
-    private fun encodeTrack(t: Track): JsonObject = buildJsonObject {
+    internal fun encodeTrack(t: Track): JsonObject = buildJsonObject {
         put("id", t.id)
         put("title", t.sourceTitle)
         put(
@@ -218,7 +218,7 @@ object QueueSnapshotStore {
         t.lyrics?.let { l -> put("lyrics", buildJsonObject { put("synced", l.synced); put("text", l.text) }) }
     }
 
-    private fun decodeTrack(e: JsonElement): Track? {
+    internal fun decodeTrack(e: JsonElement): Track? {
         val o = e as? JsonObject ?: return null
         val id = o["id"].str()?.takeIf { it.isNotEmpty() } ?: return null
         val vibe = (o["vibe"] as? JsonObject)?.let {

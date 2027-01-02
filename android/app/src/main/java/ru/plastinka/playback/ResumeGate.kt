@@ -21,21 +21,40 @@ sealed interface PlusCheck {
     /** Сети нет или сервер не ответил: подписка не проверена, а значит «нет» (правило 2). */
     data object Network : PlusCheck
 
+    /** Сервер ответил ошибкой: сеть есть, поэтому без подтверждения не играем. */
+    data object ServerError : PlusCheck
+
+    /**
+     * Сети нет, но запись о прошлой проверке годна (не старше 30 дней): играют только копии.
+     * [hasCopies] — в сохранённой очереди есть хоть одна.
+     */
+    data class Offline(val uid: Long, val checkedAt: Long, val hasCopies: Boolean) : PlusCheck
+
     /** Проверку не делали (нет снимка или токена). */
     data object Skipped : PlusCheck
 }
 
 /** Что делать, когда нажали Play на наушниках при пустом плеере. */
 sealed interface ResumeDecision {
-    data class Play(val uid: Long) : ResumeDecision
+    data class Play(val uid: Long, val offline: Boolean = false) : ResumeDecision
 
     /** Звук не начинается; [message] — короткий текст пользователю. */
     data class Refuse(val message: String, val reason: String) : ResumeDecision
 }
 
+private const val NO_NETWORK_REFUSAL = "Нет сети: не удалось проверить подписку"
+
 /**
- * Решение о продолжении (правило 2): играть можно только после успешной проверки Плюса по сети.
- * Нет снимка, токена, подписки или сети — отказ с коротким сообщением на русском.
+ * С какого трека очереди продолжать без сети: [current], если он скачан, иначе ближайший скачанный
+ * после него (по кругу). `null` — скачанных в очереди нет.
+ */
+fun offlineStart(ids: List<String>, current: Int, stored: Set<String>): Int? =
+    ids.indices.map { (current.coerceAtLeast(0) + it) % ids.size }.firstOrNull { ids.getOrNull(it) in stored }
+
+/**
+ * Решение о продолжении (правило 2): играть можно только после успешной проверки Плюса по сети
+ * или, без сети, офлайн-копии по годной записи о прошлой проверке. Нет снимка, токена, подписки
+ * или сети без копий — отказ с коротким сообщением на русском.
  */
 fun resumeDecision(hasSnapshot: Boolean, hasToken: Boolean, check: PlusCheck): ResumeDecision = when {
     !hasToken -> ResumeDecision.Refuse("Войдите в аккаунт Plastinka", "нет токена")
@@ -44,7 +63,14 @@ fun resumeDecision(hasSnapshot: Boolean, hasToken: Boolean, check: PlusCheck): R
         is PlusCheck.Plus -> ResumeDecision.Play(check.uid)
         PlusCheck.NoPlus -> ResumeDecision.Refuse("Нужна подписка Плюс", "нет Плюса")
         PlusCheck.Unauthorized -> ResumeDecision.Refuse("Вход устарел: откройте приложение и войдите заново", "токен не принят")
-        PlusCheck.Network -> ResumeDecision.Refuse("Нет сети: не удалось проверить подписку", "нет сети")
+        PlusCheck.Network -> ResumeDecision.Refuse(NO_NETWORK_REFUSAL, "нет сети")
+        PlusCheck.ServerError -> ResumeDecision.Refuse(NO_NETWORK_REFUSAL, "ошибка сервера")
+        is PlusCheck.Offline ->
+            if (check.hasCopies) {
+                ResumeDecision.Play(check.uid, offline = true)
+            } else {
+                ResumeDecision.Refuse(NO_NETWORK_REFUSAL, "нет сети и скачанных треков")
+            }
         PlusCheck.Skipped -> ResumeDecision.Refuse("Не удалось проверить подписку", "проверка не выполнена")
     }
 }

@@ -34,7 +34,7 @@ class TrackMenuEntriesTest {
         assertEquals(
             listOf(
                 MenuAction.PlayNext, MenuAction.AddToQueue, MenuAction.WaveByTrack, MenuAction.AddToPlaylist,
-                MenuAction.ShowLyrics, MenuAction.GoAlbum, MenuAction.GoArtist, MenuAction.About, MenuAction.Report,
+                MenuAction.SaveFile, MenuAction.ShowLyrics, MenuAction.GoAlbum, MenuAction.GoArtist, MenuAction.About, MenuAction.Report,
             ),
             actions(input()),
         )
@@ -47,6 +47,13 @@ class TrackMenuEntriesTest {
             menuTiles(input()),
         )
         assertEquals(listOf(MenuTile.Like, MenuTile.Share), menuTiles(input(signedIn = false)))
+    }
+
+    @Test
+    fun storedTrackCanBeRemovedWithoutNetwork() {
+        val offline = MenuInput(track(), true, false, true, false, null, stored = true)
+        assertTrue(MenuTile.Download in menuTiles(offline))
+        assertFalse(MenuAction.SaveFile in actions(offline))
     }
 
     @Test

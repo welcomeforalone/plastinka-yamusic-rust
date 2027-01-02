@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -50,6 +51,8 @@ import ru.plastinka.data.ReplaceOutcome
 import ru.plastinka.data.Track
 import ru.plastinka.data.TrackShare
 import ru.plastinka.download.platform.DownloadHolder
+import ru.plastinka.offline.OfflineHolder
+import ru.plastinka.offline.OfflineState
 import ru.plastinka.playback.AccountHolder
 import ru.plastinka.playback.PlaybackService
 import ru.plastinka.playback.QueueHolder
@@ -144,6 +147,7 @@ fun TrackMoreButton(
                 model?.startWave(PlayerHolder.current, restart = true, seedTrack = track)
             }
             MenuAction.AddToPlaylist -> playlists = true
+            MenuAction.SaveFile -> DownloadHolder.request(listOf(track))
             MenuAction.ShowLyrics -> {
                 // Играющий трек — экран текста плеера; любой другой — лист с текстом.
                 val playing = QueueHolder.state.value.currentTrack()?.id == track.id
@@ -182,17 +186,20 @@ fun TrackMoreButton(
             queueable = isQueueable(track),
             fckCensor = Prefs.fckCensor,
             replacementLabel = FckCensor.current?.replacementLabel(track.id),
+            stored = track.id in OfflineState.ids,
         )
         TrackMenuSheet(
             track = track,
             tiles = menuTiles(input),
             entries = menuEntries(input),
+            stored = input.stored,
             onTile = { tile ->
                 when (tile) {
                     MenuTile.Like -> model?.toggleLike(track)
                     MenuTile.Dislike -> model?.dislikeTrack(track)
                     MenuTile.Share -> sharing = true
-                    MenuTile.Download -> DownloadHolder.request(listOf(track))
+                    MenuTile.Download ->
+                        if (input.stored) OfflineHolder.remove(track.id) else OfflineHolder.request(track)
                 }
             },
             onEntry = perform,
@@ -235,6 +242,9 @@ private val MenuTile.caption: String
         MenuTile.Download -> "Скачать"
     }
 
+/** Подпись плитки у скачанного трека: в две строки, чтобы влезть в ширину. */
+private const val REMOVE_CAPTION = "Удалить из\nскачанного"
+
 private val TILE_GAP = 8.dp
 private val TILE_PAD = 3.dp
 
@@ -260,6 +270,7 @@ private fun TrackMenuSheet(
     track: Track,
     tiles: List<MenuTile>,
     entries: List<MenuEntry>,
+    stored: Boolean,
     onTile: (MenuTile) -> Unit,
     onEntry: (MenuAction) -> Unit,
     onDismiss: () -> Unit,
@@ -298,7 +309,7 @@ private fun TrackMenuSheet(
                                 if (isLiked) R.drawable.ic_heart_filled to Pl.accentText else R.drawable.ic_heart to Pl.text
                             MenuTile.Dislike -> R.drawable.ic_dislike to Pl.text
                             MenuTile.Share -> R.drawable.ic_share to Pl.text
-                            MenuTile.Download -> R.drawable.ic_download to Pl.text
+                            MenuTile.Download -> (if (stored) R.drawable.ic_close else R.drawable.ic_download) to Pl.text
                         }
                         Column(
                             Modifier
@@ -316,7 +327,14 @@ private fun TrackMenuSheet(
                         ) {
                             PlIcon(icon, 22.dp, color)
                             Spacer(Modifier.height(6.dp))
-                            PlText(tile.caption, captions, Pl.text, maxLines = 1)
+                            val removes = tile == MenuTile.Download && stored
+                            PlText(
+                                if (removes) REMOVE_CAPTION else tile.caption,
+                                captions,
+                                Pl.text,
+                                maxLines = if (removes) 2 else 1,
+                                textAlign = TextAlign.Center,
+                            )
                         }
                     }
                 }
@@ -345,6 +363,7 @@ private fun iconOf(action: MenuAction): Int = when (action) {
     MenuAction.AddToQueue -> R.drawable.ic_list_end
     MenuAction.WaveByTrack -> R.drawable.ic_radio
     MenuAction.AddToPlaylist -> R.drawable.ic_list_plus
+    MenuAction.SaveFile -> R.drawable.ic_download
     MenuAction.ShowLyrics -> R.drawable.ic_lyrics
     MenuAction.GoAlbum -> R.drawable.ic_album
     MenuAction.GoArtist, MenuAction.GoArtists -> R.drawable.ic_artist

@@ -4,6 +4,8 @@
     tools:ignore="PictureInPictureIssue">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Офлайн: есть ли сеть и не мобильная ли она («Скачивать только по Wi-Fi»). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -64,6 +66,12 @@
                 <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
         </service>
+
+        <!-- Загрузка треков для офлайна. -->
+        <service
+            android:name=".offline.OfflineService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <service
             android:name=".download.platform.DownloadService"

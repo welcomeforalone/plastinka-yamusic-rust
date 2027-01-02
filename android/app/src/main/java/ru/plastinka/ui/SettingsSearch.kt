@@ -5,7 +5,8 @@ enum class SettingsPage(val title: String) {
     Main("Настройки"),
     Appearance("Оформление"),
     Sound("Звук"),
-    Downloads("Скачивание"),
+    Offline("Офлайн"),
+    Downloads("Сохранение файлами"),
     Equalizer("Эквалайзер"),
     Lyrics("Текст песни"),
     Plugins("Плагины"),
@@ -84,12 +85,32 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
         "громкость уровень replaygain",
     ),
     SettingsEntry(
-        SettingsPage.Downloads, "Папка для скачивания",
-        "Куда сохраняются скачанные треки. Выбрать папку предложат при первом «Скачать»",
+        SettingsPage.Offline, "Скачивать «Мне нравится»", "Лайки сами скачиваются для прослушивания без сети",
+        "офлайн без сети скачать лайки избранное загрузка",
+    ),
+    SettingsEntry(
+        SettingsPage.Offline, "Сохранять прослушанное", "Доигранные до конца треки остаются на устройстве",
+        "офлайн без сети история скачать",
+    ),
+    SettingsEntry(
+        SettingsPage.Offline, "Место для скачанного", "Предел места и сколько занято",
+        "офлайн память гигабайт лимит занято удалить всё очистить",
+    ),
+    SettingsEntry(
+        SettingsPage.Offline, "Качество копий", "Как в плеере или своё",
+        "офлайн качество lossless flac aac битрейт",
+    ),
+    SettingsEntry(
+        SettingsPage.Offline, "Скачивать только по Wi-Fi", "По мобильной сети загрузка ждёт",
+        "офлайн вайфай мобильный интернет трафик",
+    ),
+    SettingsEntry(
+        SettingsPage.Downloads, "Папка для файлов",
+        "Куда сохраняются треки файлами. Выбрать папку предложат при первом «Сохранить файлом»",
         "скачать загрузка папка каталог сохранить",
     ),
     SettingsEntry(
-        SettingsPage.Downloads, "Скачивание треков", DOWNLOAD_HINT,
+        SettingsPage.Downloads, "Сохранение треков файлами", DOWNLOAD_HINT,
         "скачать загрузка трек альбом плейлист теги обложка flac mp3",
     ),
     SettingsEntry(

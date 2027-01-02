@@ -33,8 +33,8 @@ class PlastinkaApp : Application() {
     }
 
     /**
-     * Звук на диске быть не должен (правило проекта: только потоковое
-     * воспроизведение). Прежняя версия складывала треки в `filesDir/tracks`:
+     * Прежняя версия складывала треки в `filesDir/tracks` без ведома пользователя
+     * (теперь копии лежат только в `filesDir/offline` и видны в настройках):
      * один раз в фоне удаляем этот каталог со всем содержимым. Сбой удаления
      * не страшен.
      */
@@ -77,6 +77,10 @@ class PlastinkaApp : Application() {
         ru.plastinka.data.UpdateHolder.init(this, http)
         // Скачивание треков: очередь живёт вне экрана; без Плюса и после выхода отменяется.
         ru.plastinka.download.platform.DownloadHolder.init(this)
+        // Офлайн: сеть, копии и запись о проверке Плюса.
+        ru.plastinka.offline.NetworkMonitor.init(this)
+        ru.plastinka.offline.OfflineHolder.init(this)
+        ru.plastinka.offline.OfflineGate.init(this)
         sync = ru.plastinka.sync.SyncRuntime(this).also { it.attach() }
         ru.plastinka.data.PlayLog.init(this)
         // Учёт времени прослушивания: настройки уже загружены.
