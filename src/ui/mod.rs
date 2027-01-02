@@ -540,8 +540,11 @@ pub enum Message {
     ToggleCloseToTray,
     /// Значок в трее (в macOS — в строке меню).
     SetTrayIcon(bool),
-    /// Программа спрятана в док: не вернула ли её система.
-    DockCheck,
+    /// Окно погасло, пора прятать программу. `true` — окно было обычным, а не на
+    /// весь экран.
+    DockHide(bool),
+    /// Спрятанную программу вернули: пора показать и окно.
+    DockBack(bool),
     WindowResized(Size),
     /// Свёрнуто ли окно (`None` — платформа не ответила, считаем «нет»).
     Minimized(Option<bool>),
@@ -672,7 +675,7 @@ pub struct App {
     /// то же, что свёрнутое окно.
     hidden: bool,
     /// Спрятана вся программа, а не одно окно (macOS, см. [`dock`]).
-    docked: bool,
+    docked: dock::Stage,
     /// Неиспользуемая память уже отдана системе (см. `trim`); снова — только
     /// после того, как окно побывает на виду.
     trimmed: bool,
@@ -802,7 +805,7 @@ impl App {
             size: window_settings().size,
             minimized: false,
             hidden: start_hidden,
-            docked: false,
+            docked: dock::Stage::Out,
             trimmed: false,
             startup_trimmed: false,
             focus: None,
@@ -1473,8 +1476,21 @@ impl App {
                 }
                 self.sync_focus();
             }
-            Message::DockCheck => {
-                if !dock::is_hidden() {
+            Message::DockHide(windowed) => {
+                if self.docked == dock::Stage::Closing {
+                    self.docked = dock::Stage::Hidden;
+                    return Task::future(async move {
+                        dock::stay_hidden().await;
+                        Message::DockBack(windowed)
+                    });
+                }
+            }
+            Message::DockBack(windowed) => {
+                if self.docked == dock::Stage::Hidden {
+                    if windowed {
+                        self.docked = dock::Stage::Out;
+                        return self.show_window();
+                    }
                     self.back_from_dock();
                 }
             }
@@ -2268,7 +2284,8 @@ impl App {
 
     /// Систему просили вернуть программу (док, Cmd+Tab): окно уже на виду.
     fn back_from_dock(&mut self) {
-        if std::mem::replace(&mut self.docked, false) {
+        if self.docked == dock::Stage::Hidden {
+            self.docked = dock::Stage::Out;
             self.hidden = false;
             self.apply_paused();
         }
@@ -2304,8 +2321,18 @@ impl App {
             self.window = None;
             window::close(id)
         } else if dock::RETURNS_WINDOW && self.mini.is_none() {
-            self.docked = true;
-            Task::future(async { dock::hide() }).discard()
+            self.docked = dock::Stage::Closing;
+            window::mode(id).then(move |mode| {
+                // Из полноэкранного режима `Mode::Hidden` вывел бы окно.
+                if mode == window::Mode::Fullscreen {
+                    return Task::done(Message::DockHide(false));
+                }
+                let closed = async {
+                    tokio::time::sleep(dock::CLOSES_IN).await;
+                    Message::DockHide(true)
+                };
+                window::set_mode(id, window::Mode::Hidden).chain(Task::future(closed))
+            })
         } else {
             // С программой целиком пропал бы и мини-плеер.
             window::set_mode(id, window::Mode::Hidden)
@@ -2330,7 +2357,7 @@ impl App {
             self.window = Some(id);
             return open.map(|id| Message::WindowOpened(Some(id)));
         };
-        let docked = std::mem::replace(&mut self.docked, false);
+        let docked = std::mem::replace(&mut self.docked, dock::Stage::Out) != dock::Stage::Out;
         let mut tasks = Vec::new();
         if was_hidden {
             tasks.push(window::set_mode(id, window::Mode::Windowed));
@@ -3044,9 +3071,6 @@ impl App {
         // Всегда, а не пока есть значок: приёмник действий забирается один раз,
         // и после «выключить и включить» меню значка молчало бы.
         subscriptions.push(Subscription::run(tray::actions).map(Message::Tray));
-        if self.docked {
-            subscriptions.push(iced::time::every(dock::CHECK_EVERY).map(|_| Message::DockCheck));
-        }
         if let Some(controls) = &self.media {
             subscriptions.push(
                 Subscription::run_with(controls.events(), |events: &media_controls::Events| {

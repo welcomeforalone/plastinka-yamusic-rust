@@ -21,6 +21,8 @@ use super::theme::Style;
 const PAUSE: f32 = 2.0;
 /// Скорость прокрутки, пикселей в секунду.
 const SPEED: f32 = 40.0;
+/// Запас над строкой и под ней для выступающих частей букв, доля её высоты.
+const TAILS: f32 = 0.25;
 /// Кадров в секунду во время прокрутки. Бегущей строке хватает 30: если
 /// просить перерисовку на каждом кадре, всё окно рисуется с частотой монитора.
 const SCROLL_FPS: f32 = 30.0;
@@ -148,7 +150,15 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Marquee {
     ) {
         let state = tree.state.downcast_ref::<State>();
         let bounds = layout.bounds();
-        let Some(clip) = bounds.intersection(viewport) else {
+        // Обрезаем только по бокам: у крупного текста хвосты «у», «р» и знаки
+        // над буквами выходят за высоту строки.
+        let tails = bounds.height * TAILS;
+        let Some(clip) = (Rectangle {
+            y: bounds.y - tails,
+            height: bounds.height + 2.0 * tails,
+            ..bounds
+        })
+        .intersection(viewport) else {
             return;
         };
         let shift = if self.centered && state.overflow <= 0.0 {

@@ -198,14 +198,17 @@ const BADGE_FRAME: f32 = 6.0 * 2.0 + 2.0;
 const CONTROLS_COMPACT: f32 = 290.0;
 /// Кнопки в середине плеера: сторона обычной и кнопки воспроизведения.
 const CONTROL: f32 = 34.0;
-const PLAY: f32 = 44.0;
+const PLAY: f32 = 42.0;
 /// До какой доли уменьшается уходящий значок «играть» или «пауза».
 const PLAY_GLYPH_MIN: f32 = 0.6;
 /// Промежуток между ними, обычный и в узком окне.
 const CONTROL_GAP: f32 = 8.0;
 const CONTROL_GAP_COMPACT: f32 = 6.0;
-/// Середина тесного плеера: ровно ряд кнопок узкого окна.
-const CONTROLS_TIGHT: f32 = 5.0 * CONTROL + PLAY + 5.0 * CONTROL_GAP_COMPACT;
+/// Ряд кнопок узкого окна: по три с каждой стороны от «играть», поэтому она
+/// ровно над серединой дорожки.
+const CONTROLS_ROW: f32 = 6.0 * CONTROL + PLAY + 6.0 * CONTROL_GAP_COMPACT;
+/// Тот же ряд без «Не нравится», когда названию совсем тесно.
+const CONTROLS_TIGHT: f32 = CONTROLS_ROW - CONTROL - CONTROL_GAP_COMPACT;
 /// Узкому плееру меньше этого места под название — плеер тесный
 /// (крупный масштаб): середина ужимается до кнопок, правый край — до
 /// [`TITLE_MIN`] под название.
@@ -220,12 +223,16 @@ const SOUND_PANEL_HEIGHT: f32 = 420.0;
 const SOUND_PANEL_MARGIN: f32 = 16.0;
 const SOUND_PANEL_GAP: f32 = 10.0;
 /// Высота плеера вместе с промежутками над островом и под ним.
-const PLAYER_HEIGHT: f32 = 80.0 + 2.0 * PAGE_GAP;
+const PLAYER_HEIGHT: f32 = 86.0 + 2.0 * PAGE_GAP;
 /// Поле внутри острова плеера и правый отступ содержимого от края окна.
 const PLAYER_PAD: f32 = 12.0;
 const PLAYER_SIDE: f32 = PAGE_GAP + PLAYER_PAD;
-/// Обложка в плеере и её скругление.
-const PLAYER_COVER: f32 = 56.0;
+/// Зазор между кнопками и полосой дорожки: взятая в руки она толще в три раза и
+/// не должна касаться паузы.
+const SEEK_GAP: f32 = 7.0;
+/// Обложка в плеере и её скругление. Поле вокруг неё — [`PLAYER_PAD`] со всех
+/// сторон.
+const PLAYER_COVER: f32 = 62.0;
 const PLAYER_COVER_RADIUS: f32 = 8.0;
 /// Насколько бледнеют название и кнопки, пока тянут дорожку.
 const SEEK_FADE: f32 = 0.75;
@@ -283,6 +290,8 @@ struct Split {
     extras: f32,
     /// Тесный плеер: правый край фиксированной ширины, остальное — названию.
     tight: bool,
+    /// Есть ли место кнопке «Не нравится».
+    dislike: bool,
 }
 
 impl Split {
@@ -295,11 +304,11 @@ impl Split {
             (false, true) => free * 3.0 / 5.0,
             (false, false) => free / 2.0,
         };
-        // В узком окне слева от кнопки на одну меньше, чем справа.
-        let shift = if compact {
-            (CONTROL + CONTROL_GAP_COMPACT) / 2.0
-        } else {
+        // Без «Не нравится» слева от кнопки на одну меньше, чем справа.
+        let shift = if self.dislike {
             0.0
+        } else {
+            (CONTROL + CONTROL_GAP_COMPACT) / 2.0
         };
         let x = PLAYER_PAD + title + 16.0 + self.controls / 2.0 - shift;
         let plate = bar_width - PAGE_GAP;
@@ -316,7 +325,7 @@ impl Split {
 /// `FillPortion` (1:1, а в узком окне 3:2). Если в узком окне названию
 /// остаётся меньше [`TITLE_ROOM`] (крупный масштаб), середина ужимается до
 /// кнопок, а краю достаётся не больше трети: название не сжимается до одной
-/// буквы.
+/// буквы. Мало и этого — уходит «Не нравится».
 fn split(bar_width: f32, compact: bool) -> Split {
     let controls = if compact { CONTROLS_COMPACT } else { CONTROLS };
     let free = (bar_width - PLAYER_CHROME - controls).max(0.0);
@@ -325,6 +334,7 @@ fn split(bar_width: f32, compact: bool) -> Split {
             controls,
             extras: free / 2.0,
             tight: false,
+            dislike: true,
         };
     }
     if free * 3.0 / 5.0 >= TITLE_ROOM {
@@ -332,17 +342,28 @@ fn split(bar_width: f32, compact: bool) -> Split {
             controls,
             extras: free * 2.0 / 5.0,
             tight: false,
+            dislike: true,
         };
     }
-    let free = (bar_width - PLAYER_CHROME - CONTROLS_TIGHT).max(0.0);
-    let extras = (free - TITLE_MIN)
-        .min(free / 3.0)
-        .max(VOLUME_ICON_SIDE)
-        .min(free);
-    Split {
-        controls: CONTROLS_TIGHT,
-        extras,
-        tight: true,
+    let tight = |controls: f32, dislike: bool| {
+        let free = (bar_width - PLAYER_CHROME - controls).max(0.0);
+        let extras = (free - TITLE_MIN)
+            .min(free / 3.0)
+            .max(VOLUME_ICON_SIDE)
+            .min(free);
+        let split = Split {
+            controls,
+            extras,
+            tight: true,
+            dislike,
+        };
+        (split, free - extras)
+    };
+    let (full, title) = tight(CONTROLS_ROW, true);
+    if title >= TITLE_ROOM {
+        full
+    } else {
+        tight(CONTROLS_TIGHT, false).0
     }
 }
 
@@ -3388,7 +3409,7 @@ impl Library {
             Icon::Repeat
         };
         // «Не нравится» работает в «Моей волне»: пропуск, отзыв и запись в
-        // аккаунт. В узком окне его нет: место нужнее названию трека.
+        // аккаунт. В самом тесном плеере его нет: место нужнее названию трека.
         let control = |name: Icon, glyph: f32, active: bool, on_press: Option<App>| {
             widgets::icon_button_sized(name, CONTROL, glyph, active, on_press)
         };
@@ -3398,7 +3419,7 @@ impl Library {
             CONTROL_GAP
         };
         let mut buttons = row![].spacing(gap).align_y(Alignment::Center);
-        if !compact {
+        if split.dislike {
             buttons = buttons.push(control(
                 Icon::Dislike,
                 18.0,
@@ -3436,6 +3457,7 @@ impl Library {
         // Края плеера одинаковой ширины, поэтому кнопки по центру. В узком
         // окне левому краю с названием отдаём больше.
         let controls = column![dark::faded(buttons, ink), seek]
+            .spacing(SEEK_GAP)
             .align_x(Alignment::Center)
             .width(split.controls);
 
@@ -4867,6 +4889,21 @@ mod tests {
         // Совсем тесно: ширины не отрицательные и не больше свободного.
         let tiny = split(200.0, true);
         assert!(tiny.extras >= 0.0 && tiny.extras <= 200.0);
+    }
+
+    /// Уронит: в узком окне слева от «играть» кнопок меньше, чем справа, и она
+    /// съезжает с середины дорожки.
+    #[test]
+    fn play_stays_over_the_middle_of_the_seek_bar() {
+        const { assert!(CONTROLS_ROW <= CONTROLS_COMPACT) };
+        // Самое узкое окно без масштаба и с масштабом 110 %.
+        for width in [728.0, 632.0] {
+            let split = split(width, true);
+            assert!(split.dislike, "{width}: {split:?}");
+            assert!(split.controls >= CONTROLS_ROW);
+        }
+        // Названию тесно: кнопка уступает ему место.
+        assert!(!split(520.0, true).dislike);
     }
 
     #[test]

@@ -651,7 +651,7 @@ pub fn toast<'a>(text: &'a str, insets: (f32, f32), shown: f32) -> Element<'a, M
         .align_y(Alignment::End)
         .padding(
             Padding::default()
-                .bottom(104)
+                .bottom(110)
                 .left(insets.0)
                 .right(insets.1),
         )
