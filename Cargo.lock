@@ -3672,6 +3672,7 @@ dependencies = [
  "if-addrs",
  "image",
  "keyring-core",
+ "libc",
  "lofty",
  "md-5",
  "mdns-sd",

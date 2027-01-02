@@ -17,6 +17,7 @@ mod history_sync;
 mod listen;
 mod lyrics;
 mod mini;
+mod offline;
 mod pages;
 mod plugins;
 mod queue_panel;
@@ -570,8 +571,10 @@ pub enum Message {
     Plugin(plugins::Msg),
     /// Меню трека и его диалоги.
     TrackMenu(track_menu::Msg),
-    /// Скачивание: «Скачать», «Скачать всё», папка.
+    /// Скачивание файлами: «Сохранить файлом», «Сохранить всё файлами», папка.
     Download(downloads::Msg),
+    /// Офлайн-копии: «Скачать», автозагрузка.
+    Offline(offline::Msg),
     /// «Моя волна».
     Wave(wave::Msg),
     /// «Слушать вместе»: события службы и кнопки.
@@ -678,6 +681,8 @@ struct Player {
     /// Очередь прошлого запуска стоит на паузе: звук не запрашивался, трек
     /// ещё не открыт в плеере. Play запускает его с `position`.
     restored: bool,
+    /// Плеер дозагружает трек: офлайн-загрузки ждут.
+    fetching: bool,
 }
 
 impl Player {
@@ -784,6 +789,8 @@ pub struct Library {
     tasks: Vec<Task<Message>>,
     /// Скачивание треков: папка, очередь, выбор папки.
     dl: downloads::Downloads,
+    /// Офлайн: копии, настройки, загрузки.
+    off: offline::OfflineUi,
     /// Где последний раз нажали мышь: там открывается меню трека.
     pointer: Point,
     /// Значок качества, над которым открыта панель «Настройки звука».
@@ -1056,10 +1063,12 @@ impl Library {
                 .map_err(|err| err.to_string()),
             None => Err("не удалось подготовить сетевое соединение".to_owned()),
         };
+        let mut copies = None;
         if let Ok(engine) = &engine {
             engine.send(Command::Volume(START_VOLUME));
-            if let Some(offline) = crate::offline::Offline::for_account(permit.uid()) {
-                engine.set_offline(offline);
+            copies = crate::offline::Offline::for_account(permit.uid());
+            if let Some(store) = copies.clone() {
+                engine.set_offline(store);
             }
         }
         let tap = engine.as_ref().ok().map(audio::Player::tap);
@@ -1101,6 +1110,7 @@ impl Library {
                 skipped: 0,
                 sounded: false,
                 restored: false,
+                fetching: false,
             },
             motion: PlayerMotion::new(START_VOLUME),
             tap,
@@ -1124,6 +1134,7 @@ impl Library {
             io: PluginIo::default(),
             tasks: Vec::new(),
             dl: downloads::Downloads::default(),
+            off: offline::OfflineUi::new(copies),
             pointer: Point::ORIGIN,
             sound_anchor: Rectangle::default(),
             menu: None,
@@ -1176,6 +1187,8 @@ impl Library {
         let stations = library.wave_load_stations();
         // Аватар из Яндекс ID грузится отдельно и экран не задерживает.
         let avatar = library.avatar_load(http);
+        // Вход под этим аккаунтом подтверждён: копии прежних не храним.
+        let others = library.offline_forget_others();
         // Статистика прослушиваний — с диска, в фоне.
         let listen = Library::listen_load();
         // Кэш копий недоступных треков — с диска, в фоне.
@@ -1194,6 +1207,7 @@ impl Library {
                 stations,
                 avatar,
                 relinks,
+                others,
                 listen,
             ]),
         )
@@ -1273,10 +1287,19 @@ impl Library {
                 let liked = api::fetch_liked_ids(&http, &token.access_token, uid).await?;
                 let tracks =
                     api::fetch_tracks(&http, &token.access_token, &liked.ids, |_| {}).await?;
-                Ok(Arc::new(tracks))
+                // Неполный список не повод снимать причину «лайк» у копий.
+                let complete = liked.unreadable == 0;
+                Ok((Arc::new(tracks), Arc::new(liked.times), complete))
             },
-            |result: Result<_, api::ApiError>| Message::LikesLoaded(result.map_err(Failure::from)),
-        );
+            |result: Result<_, api::ApiError>| result.map_err(Failure::from),
+        )
+        .then(|result| match result {
+            Ok((tracks, times, complete)) => {
+                Task::done(Message::Offline(offline::Msg::LikeTimes(times, complete)))
+                    .chain(Task::done(Message::LikesLoaded(Ok(tracks))))
+            }
+            Err(failure) => Task::done(Message::LikesLoaded(Err(failure))),
+        });
         let skeleton = Task::perform(tokio::time::sleep(SKELETON_DELAY), |()| {
             Message::ShowSkeleton
         });
@@ -1502,9 +1525,22 @@ impl Library {
                         | PluginMsg::AlbumVolumes(..)
                 )
         );
+        // Лайки и то, чем они играются, — повод сверить офлайн-копии.
+        let offline = matches!(
+            message,
+            Message::LikesLoaded(_)
+                | Message::Plugin(
+                    PluginMsg::CensorDisk(_)
+                        | PluginMsg::CensorRefreshed(_)
+                        | PluginMsg::RelinkDisk(_)
+                )
+        );
         let (task, effect) = self.handle(message, http);
         if lists {
             self.note_all();
+        }
+        if offline {
+            self.offline_changed();
         }
         let pump = self.pump();
         self.wave_pump();
@@ -1522,7 +1558,8 @@ impl Library {
         let queued = Task::batch(std::mem::take(&mut self.tasks));
         // Текст песни: открыли панель или сменился трек — запрашиваем.
         let lyrics = self.lyrics_sync();
-        (Task::batch([task, pump, queued, lyrics]), effect)
+        let offline = self.offline_pump();
+        (Task::batch([task, pump, queued, lyrics, offline]), effect)
     }
 
     fn handle(
@@ -1857,6 +1894,7 @@ impl Library {
             Message::Plugin(msg) => return self.plugin_update(msg),
             Message::TrackMenu(msg) => return self.track_menu_update(msg),
             Message::Download(msg) => return self.download_update(msg),
+            Message::Offline(msg) => return self.offline_update(msg),
             Message::Wave(msg) => return self.wave_update(msg),
             Message::ToggleLike(track) => return self.toggle_like(track),
             Message::LikeDone(track, target, result) => {
@@ -1973,6 +2011,9 @@ impl Library {
             Likes::Ready(tracks) => Some(Arc::make_mut(tracks)),
             _ => None,
         };
+        if liked {
+            self.off.liked_now(&track.id);
+        }
         let changed = edit_likes(&mut self.liked, list, track, liked);
         if changed {
             self.likes_changed();
@@ -1981,6 +2022,7 @@ impl Library {
 
     /// Состав «Мне нравится» изменился: сердца, фильтр, очередь, выделение.
     fn likes_changed(&mut self) {
+        self.offline_changed();
         let ids: Vec<String> = self.tracks().iter().map(|track| track.id.clone()).collect();
         self.liked.extend(ids);
         self.haystacks = self.tracks().iter().map(filter::haystack).collect();
@@ -2135,6 +2177,7 @@ impl Library {
         player.playing = true;
         player.loaded = true;
         player.restored = false;
+        player.fetching = true;
         player.buffering = true;
         player.set_position(from);
         player.seeking = None;
@@ -2149,6 +2192,9 @@ impl Library {
         }
         match decision {
             Decision::Play(sound) => {
+                if let Sound::Track(id) = &sound {
+                    self.offline_hint(id, &track);
+                }
                 let norm = self.sound_norm(&sound, &track);
                 self.send(Command::Play {
                     id: self.player.session,
@@ -2392,6 +2438,7 @@ impl Library {
         self.player.loaded = false;
         self.player.restored = false;
         self.player.buffering = false;
+        self.player.fetching = false;
     }
 
     fn toggle_play(&mut self) -> Option<Effect> {
@@ -2445,6 +2492,11 @@ impl Library {
                 }
                 None
             }
+            audio::Event::Loaded { id } if id == session => {
+                self.player.fetching = false;
+                self.off.retry_metered();
+                None
+            }
             audio::Event::Ended { id } if id == session && self.together_follower() => {
                 // Ведомый: трек кончился — ждём состояние ведущего.
                 self.halt();
@@ -2452,6 +2504,8 @@ impl Library {
                 None
             }
             audio::Event::Ended { id } if id == session => {
+                // Трек мог остаться копией «прослушанного».
+                self.offline_changed();
                 // Доигран целиком: сыграно — вся длительность.
                 self.report_finish(true);
                 self.wave_leave(Leave::Finish);

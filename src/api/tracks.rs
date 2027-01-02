@@ -36,6 +36,8 @@ pub struct LikedIds {
     pub ids: Vec<String>,
     /// Сколько элементов списка не удалось разобрать.
     pub unreadable: usize,
+    /// Когда отмечен трек (секунды Unix), если сервис прислал `timestamp`.
+    pub times: HashMap<String, u64>,
 }
 
 /// Исполнитель трека или альбома: имя и, если есть, идентификатор для
@@ -369,6 +371,7 @@ pub async fn fetch_disliked_ids(
             revision: None,
             ids: Vec::new(),
             unreadable: 0,
+            times: HashMap::new(),
         });
     }
     let response = http
@@ -583,9 +586,20 @@ fn parse_liked_ids(status: StatusCode, body: &str) -> Result<LikedIds, ApiError>
     let library = envelope.result.library;
     let mut ids = Vec::with_capacity(library.tracks.len());
     let mut unreadable = 0;
+    let mut times = HashMap::new();
     for item in &library.tracks {
         match item.get("id").and_then(id_text) {
-            Some(id) => ids.push(id),
+            Some(id) => {
+                let at = item
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+                    .and_then(|at| u64::try_from(at.timestamp()).ok());
+                if let Some(at) = at {
+                    times.insert(id.clone(), at);
+                }
+                ids.push(id);
+            }
             None => unreadable += 1,
         }
     }
@@ -597,6 +611,7 @@ fn parse_liked_ids(status: StatusCode, body: &str) -> Result<LikedIds, ApiError>
         revision: library.revision.as_ref().and_then(Value::as_u64),
         ids,
         unreadable,
+        times,
     })
 }
 

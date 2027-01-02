@@ -28,6 +28,7 @@ pub fn entries<'a>(category: Category, ctx: &Ctx<'a>, room: f32) -> Vec<Entry<'a
         Category::Equalizer => super::eq_page::entries(ctx),
         Category::Lyrics => lyrics(ctx.prefs),
         Category::Downloads => ctx.library.download_entries(),
+        Category::Offline => ctx.library.offline_entries(ctx.prefs.offline),
         Category::Plugins => ctx.library.plugin_entries(),
         Category::Discord => discord(ctx.prefs),
         Category::Together => ctx.library.together_entries(),

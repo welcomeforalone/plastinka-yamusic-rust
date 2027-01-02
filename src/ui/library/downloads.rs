@@ -1,8 +1,9 @@
-//! Скачивание треков в окне: «Скачать» в меню трека и плеера, «Скачать всё»
-//! на страницах списков, раздел «Настройки → Скачивание».
+//! Сохранение треков файлами: «Сохранить файлом» в меню трека и плеера,
+//! «Сохранить всё файлами»
+//! на страницах списков, раздел «Настройки → Сохранение файлами».
 //!
 //! Только по явному действию пользователя и только в его папку. Папки по
-//! умолчанию нет: первое «Скачать» открывает выбор папки. Звук берётся тем же
+//! умолчанию нет: первое сохранение открывает выбор папки. Звук берётся тем же
 //! путём, что у плеера (`Library::decide`): копия недоступного трека, замена
 //! FckCensor. Свой локальный файл FckCensor не копируется. Сама работа — в
 //! `crate::download`; здесь очередь («не больше двух сразу»), диалог выбора
@@ -94,16 +95,16 @@ pub enum Msg {
     Picked(Option<PathBuf>),
     /// «Открыть папку».
     Open,
-    /// «Отменить» в «Настройки → Скачивание».
+    /// «Отменить» в «Настройки → Сохранение файлами».
     Cancel,
     /// Закончилось задание трека `id` пачки с номером `generation`.
     Done(String, u64, Report),
 }
 
-/// Кнопка «Скачать всё». Нет треков для скачивания — она неактивна. `short` —
+/// Кнопка «Сохранить всё файлами». Нет треков для скачивания — она неактивна. `short` —
 /// только значок с подсказкой (узкая шапка).
 pub(super) fn download_all<'a>(key: &ListKey, enabled: bool, short: bool) -> Element<'a, App> {
-    const CAPTION: &str = "Скачать всё";
+    const CAPTION: &str = "Сохранить всё файлами";
     let message = enabled.then(|| Lib(Message::Download(Msg::List(key.clone()))));
     if !short {
         return widgets::action(Kind::Secondary, Some(Icon::Download), CAPTION, message);
@@ -173,10 +174,10 @@ impl Library {
         if jobs.is_empty() {
             let text = match tracks {
                 [track] => format!(
-                    "«{}» нельзя скачать: у трека нет звука для скачивания",
+                    "«{}» нельзя сохранить: у трека нет звука для файла",
                     self.shown(track).display_title()
                 ),
-                _ => "Нечего скачивать: у этих треков нет звука для скачивания".to_owned(),
+                _ => "Нечего сохранять: у этих треков нет звука для файла".to_owned(),
             };
             return (Task::none(), Some(Effect::Toast(text)));
         }
@@ -263,7 +264,7 @@ impl Library {
             text
         } else {
             // Пачка ещё не начиналась: ждала выбора или проверки папки.
-            "Скачивание отменено.".to_owned()
+            "Сохранение отменено.".to_owned()
         };
         (Task::none(), Some(Effect::Toast(text)))
     }
@@ -335,8 +336,7 @@ impl Library {
                 match result {
                     Ok(()) => self.download_begin(),
                     Err(text) => {
-                        let toast =
-                            format!("Папка для скачивания недоступна: {text}. Выберите другую");
+                        let toast = format!("Папка для файлов недоступна: {text}. Выберите другую");
                         (self.pick_dir(), Some(Effect::Toast(toast)))
                     }
                 }
@@ -398,11 +398,11 @@ impl Library {
         }
     }
 
-    /// Раздел «Настройки → Скачивание».
+    /// Раздел «Настройки → Сохранение файлами».
     pub(in crate::ui) fn download_entries(&self) -> Vec<Entry<'_>> {
         let dir_hint = match &self.dl.dir {
             Some(dir) => dir.display().to_string(),
-            None => "Не выбрана. Выбрать папку предложат при первом «Скачать»".to_owned(),
+            None => "Не выбрана. Выбрать папку предложат при первом «Сохранить файлом»".to_owned(),
         };
         let dir_control: Element<'_, App> = row![
             widgets::action(
@@ -425,9 +425,9 @@ impl Library {
         .align_y(Alignment::Center)
         .into();
         let status = if self.dl.queue.is_idle() {
-            "Скачать можно из меню трека (правый щелчок или «⋯» в плеере) и кнопкой \
-             «Скачать всё» на странице альбома, плейлиста и в «Мне нравится». Файл получает \
-             теги и обложку; уже скачанные треки пропускаются"
+            "Сохранить файлом можно из меню трека (правый щелчок или «⋯» в плеере) и кнопкой \
+             «Сохранить всё файлами» на странице альбома, плейлиста и в «Мне нравится». Файл \
+             получает теги и обложку; уже сохранённые треки пропускаются"
                 .to_owned()
         } else {
             self.dl.queue.progress_text()
@@ -446,16 +446,16 @@ impl Library {
             };
         vec![
             Entry::new(
-                "Папка для скачивания",
+                "Папка для файлов",
                 dir_hint.clone(),
-                "скачать загрузка папка каталог сохранить",
-                setting_row("Папка для скачивания", dir_hint, dir_control),
+                "скачать загрузка папка каталог сохранить файл",
+                setting_row("Папка для файлов", dir_hint, dir_control),
             ),
             Entry::new(
-                "Скачивание треков",
+                "Сохранение треков файлами",
                 status.clone(),
-                "скачать загрузка трек альбом плейлист теги обложка flac mp3",
-                setting_row("Скачивание треков", status, cancel_control),
+                "скачать загрузка трек альбом плейлист теги обложка flac mp3 файл",
+                setting_row("Сохранение треков файлами", status, cancel_control),
             ),
         ]
     }
@@ -561,7 +561,7 @@ mod tests {
         let (_, effect) = library.download_update(Msg::Cancel);
         assert_eq!(
             toast(effect).as_deref(),
-            Some("Скачивание отменено. Скачано 0, пропущено 0.")
+            Some("Сохранение отменено. Сохранено файлами: 0, пропущено: 0.")
         );
         assert!(old_flag.load(Ordering::SeqCst));
         assert!(!library.dl.cancel.load(Ordering::SeqCst));
@@ -606,7 +606,7 @@ mod tests {
         library.dl.pending = vec![job("a")];
         library.dl.pending_skipped = 1;
         let (_, effect) = library.download_update(Msg::Cancel);
-        assert_eq!(toast(effect).as_deref(), Some("Скачивание отменено."));
+        assert_eq!(toast(effect).as_deref(), Some("Сохранение отменено."));
         assert!(library.dl.pending.is_empty());
         assert_eq!(library.dl.pending_skipped, 0);
     }

@@ -150,9 +150,10 @@ struct File {
     items: Vec<StoredItem>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct StoredTrack {
-    id: String,
+/// Метаданные трека в файле: так же их хранит индекс офлайн-копий.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StoredTrack {
+    pub(crate) id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,7 +232,7 @@ impl From<&Track> for StoredTrack {
 
 impl StoredTrack {
     /// Обратно в трек. Без номера — `None`.
-    fn into_track(self) -> Option<Track> {
+    pub(crate) fn into_track(self) -> Option<Track> {
         if self.id.trim().is_empty() {
             return None;
         }

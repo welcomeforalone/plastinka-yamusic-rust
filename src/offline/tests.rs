@@ -97,7 +97,9 @@ fn lost_or_broken_index_is_rebuilt_from_files() {
         let store = temp.store(1);
         let entry = store.entry("7").unwrap().unwrap();
         assert_eq!((entry.codec, entry.size), (Codec::Mp3, 50));
-        assert!(entry.reasons.played);
+        // Причина неизвестна: как скачанное вручную, само не вытесняется.
+        assert!(entry.reasons.single && !entry.reasons.played);
+        assert!(entry.track().is_none(), "данные дозагрузим при сети");
         assert_eq!(ids(&store), ["7"]);
         assert!(!dir.join("8").exists(), "не звук удалён");
         assert!(dir.join("index.json").is_file());
@@ -291,6 +293,144 @@ fn free_space_is_known_on_windows() {
     assert!(disk::free(&temp.0.join("нет").join("такой")).unwrap() > 0);
 }
 
+fn titled(id: &str) -> Track {
+    Track {
+        id: id.to_owned(),
+        title: Some(format!("Трек {id}")),
+        version: None,
+        artists: Vec::new(),
+        album_id: None,
+        album_title: None,
+        duration: Some(std::time::Duration::from_secs(60)),
+        available: true,
+        cover_uri: None,
+        warning: crate::api::Warning::None,
+        loudness: None,
+        lyrics: None,
+    }
+}
+
+#[test]
+fn metadata_is_kept_in_the_index_across_restarts() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    store.hint("1", &titled("1"));
+    put(&store, "1", 10, Reason::Single).unwrap();
+    put(&store, "2", 10, Reason::Single).unwrap();
+    store
+        .update(&[Change::Describe("2".to_owned(), Box::new(titled("2")))])
+        .unwrap();
+    drop(store);
+    let store = temp.store(1);
+    for id in ["1", "2"] {
+        assert_eq!(store.entry(id).unwrap().unwrap().track(), Some(titled(id)));
+    }
+}
+
+#[test]
+fn batch_adds_and_drops_reasons_with_one_write() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    for id in ["1", "2", "3"] {
+        put(&store, id, 10, Reason::Single).unwrap();
+    }
+    put(&store, "4", 10, Reason::Liked(1)).unwrap();
+    let index = temp.file(1, "index.json");
+    let before = std::fs::read(&index).unwrap();
+    // Ничего не меняется — индекс не переписывается.
+    store
+        .update(&[Change::Add("нет".to_owned(), Reason::Liked(9))])
+        .unwrap();
+    assert_eq!(std::fs::read(&index).unwrap(), before);
+    store
+        .update(&[
+            Change::Add("1".to_owned(), Reason::Liked(7)),
+            Change::Add("2".to_owned(), Reason::Liked(8)),
+            Change::Drop("3".to_owned(), Reason::Single),
+            Change::Drop("4".to_owned(), Reason::Liked(0)),
+        ])
+        .unwrap();
+    assert_eq!(ids(&store), ["1", "2"]);
+    assert_eq!(store.entry("2").unwrap().unwrap().reasons.liked, Some(8));
+    assert!(!temp.file(1, "3").exists() && !temp.file(1, "4").exists());
+}
+
+#[test]
+fn removed_and_bad_tracks_are_remembered_until_downloaded_again() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    // Копия замены под чужим номером удаляется по номеру из списка.
+    store.hint("9", &titled("1"));
+    put(&store, "9", 10, Reason::Liked(1)).unwrap();
+    store.refuse("1").unwrap();
+    assert!(ids(&store).is_empty() && !temp.file(1, "9").exists());
+    put(&store, "2", 10, Reason::Played).unwrap();
+    store.reject("2").unwrap();
+    drop(store);
+    let store = temp.store(1);
+    let index = store.snapshot().unwrap();
+    assert!(index.refused.contains("1") && index.bad.contains("2"));
+    store.allow("1").unwrap();
+    store.allow("2").unwrap();
+    let index = store.snapshot().unwrap();
+    assert!(index.refused.is_empty() && index.bad.is_empty());
+}
+
+#[test]
+fn changed_replacement_takes_reasons_from_the_old_copy() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    store.hint("1", &titled("1"));
+    put(&store, "1", 10, Reason::Liked(3)).unwrap();
+    store.hint("9", &titled("1"));
+    put(&store, "9", 10, Reason::Played).unwrap();
+    assert_eq!(ids(&store), ["9"]);
+    let reasons = store.entry("9").unwrap().unwrap().reasons;
+    assert_eq!((reasons.liked, reasons.played), (Some(3), true));
+}
+
+#[test]
+fn clear_cancels_downloads_started_before_it() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    let epoch = store.epoch();
+    store.clear().unwrap();
+    assert!(matches!(
+        store.put_at(epoch, "1", &mp3(10), MP3, Reason::Single),
+        Err(OfflineError::Cancelled)
+    ));
+    assert!(!temp.file(1, "1").exists());
+}
+
+#[test]
+fn another_account_removes_previous_copies() {
+    let temp = Temp::new();
+    let old = temp.store(1);
+    put(&old, "1", 10, Reason::Single).unwrap();
+    std::fs::create_dir_all(temp.0.join("чужое")).unwrap();
+    let new = temp.store(2);
+    put(&new, "2", 10, Reason::Single).unwrap();
+    new.remove_other_accounts().unwrap();
+    assert!(!temp.0.join("1").exists());
+    assert!(temp.file(2, "2").is_file() && temp.0.join("чужое").is_dir());
+}
+
+#[test]
+fn saved_tracks_are_listed_newest_first() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    store.hint("1", &titled("1"));
+    put(&store, "1", 10, Reason::Single).unwrap();
+    // Без данных трека показать нечего.
+    put(&store, "2", 10, Reason::Single).unwrap();
+    let list = store.saved_tracks().unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(
+        list.first()
+            .is_some_and(|(id, track, saved)| id == "1" && *track == titled("1") && *saved > 0)
+    );
+}
+
 /// Копия есть — `save` не ходит в сеть.
 #[test]
 fn save_of_existing_copy_makes_no_requests() {
@@ -322,18 +462,18 @@ fn save_of_existing_copy_makes_no_requests() {
 }
 
 fn entry(size: u64, liked: Option<u64>, single: bool, played: Option<u64>) -> Entry {
-    Entry {
+    let info = StreamInfo {
         codec: Codec::Mp3,
         kbps: None,
-        size,
-        saved: 0,
-        played,
-        reasons: Reasons {
-            liked,
-            single,
-            played: played.is_some(),
-        },
-    }
+    };
+    let mut entry = Entry::new(info, size, 0);
+    entry.played = played;
+    entry.reasons = Reasons {
+        liked,
+        single,
+        played: played.is_some(),
+    };
+    entry
 }
 
 fn map(items: &[(&str, Entry)]) -> BTreeMap<String, Entry> {

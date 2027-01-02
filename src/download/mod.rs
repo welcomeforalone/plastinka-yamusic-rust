@@ -121,6 +121,8 @@ pub enum DownloadError {
     Unauthorized,
     #[error("трек недоступен для скачивания")]
     Unavailable,
+    #[error("сервис просит подождать с загрузками")]
+    Limited,
     #[error("{0}")]
     Net(String),
     #[error("хранилище прислало не звук или неизвестный формат")]
@@ -141,6 +143,7 @@ impl From<StreamError> for DownloadError {
         match err {
             StreamError::Unavailable => Self::Unavailable,
             StreamError::Api(api::ApiError::Unauthorized) => Self::Unauthorized,
+            StreamError::Api(api::ApiError::Server(429)) => Self::Limited,
             StreamError::Api(api::ApiError::Net(err)) => Self::Net(err.to_string()),
             StreamError::Api(err) => Self::Other(err.to_string()),
         }

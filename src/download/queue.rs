@@ -1,5 +1,5 @@
 //! Очередь скачивания: не больше [`PARALLEL`] треков одновременно, счётчики
-//! для строки «Скачивается N из M…» и итога «Скачано N, пропущено K».
+//! для строки «Сохраняется N из M…» и итога «Сохранено файлами: N, пропущено: K».
 
 use std::collections::VecDeque;
 
@@ -30,7 +30,7 @@ pub struct Queue<T> {
     failed: usize,
     /// Первая ошибка пачки: попадает в итог.
     first_error: Option<String>,
-    /// Пачку отменил пользователь: итог начинается с «Скачивание отменено».
+    /// Пачку отменил пользователь: итог начинается с «Сохранение отменено».
     cancelled: bool,
 }
 
@@ -96,28 +96,28 @@ impl<T> Queue<T> {
         self.running == 0 && self.waiting.is_empty()
     }
 
-    /// Закончено и всего: для «Скачивается N из M».
+    /// Закончено и всего: для «Сохраняется N из M».
     pub fn counts(&self) -> (usize, usize) {
         let done = self.saved + self.existed + self.skipped + self.failed;
         (done, self.total)
     }
 
-    /// «Скачивается N из M…» (N — номер трека, который идёт).
+    /// «Сохраняется N из M…» (N — номер трека, который идёт).
     pub fn progress_text(&self) -> String {
         let (done, total) = self.counts();
-        format!("Скачивается {} из {total}…", (done + 1).min(total))
+        format!("Сохраняется {} из {total}…", (done + 1).min(total))
     }
 
-    /// Итог пачки: «Скачано N, пропущено K» (и ошибки, если были).
+    /// Итог пачки: «Сохранено файлами: N, пропущено: K» (и ошибки, если были).
     pub fn summary(&self) -> String {
         let skipped = self.existed + self.skipped;
         let mut text = if self.cancelled {
             format!(
-                "Скачивание отменено. Скачано {}, пропущено {skipped}",
+                "Сохранение отменено. Сохранено файлами: {}, пропущено: {skipped}",
                 self.saved
             )
         } else {
-            format!("Скачано {}, пропущено {skipped}", self.saved)
+            format!("Сохранено файлами: {}, пропущено: {skipped}", self.saved)
         };
         if self.failed > 0 {
             text.push_str(&format!(
@@ -193,9 +193,9 @@ mod tests {
         queue.skip();
         assert_eq!(queue.start_ready(), vec!["a"]);
         assert_eq!(queue.counts(), (2, 3));
-        assert_eq!(queue.progress_text(), "Скачивается 3 из 3…");
+        assert_eq!(queue.progress_text(), "Сохраняется 3 из 3…");
         queue.finish(Done::Saved, None);
-        assert_eq!(queue.summary(), "Скачано 1, пропущено 2");
+        assert_eq!(queue.summary(), "Сохранено файлами: 1, пропущено: 2");
     }
 
     #[test]
@@ -212,7 +212,7 @@ mod tests {
         queue.finish(Done::Failed, Some("другая".to_owned()));
         assert_eq!(
             queue.summary(),
-            "Скачано 1, пропущено 1, не удалось 2 трека: нет сети"
+            "Сохранено файлами: 1, пропущено: 1, не удалось 2 трека: нет сети"
         );
     }
 
@@ -221,7 +221,7 @@ mod tests {
         let mut queue = Queue::default();
         queue.push(1);
         queue.push(2);
-        assert_eq!(queue.progress_text(), "Скачивается 1 из 2…");
+        assert_eq!(queue.progress_text(), "Сохраняется 1 из 2…");
     }
 
     #[test]
@@ -258,11 +258,11 @@ mod tests {
         assert_eq!(queue.counts(), (2, 2));
         assert_eq!(
             queue.summary(),
-            "Скачивание отменено. Скачано 1, пропущено 1"
+            "Сохранение отменено. Сохранено файлами: 1, пропущено: 1"
         );
         queue.reset_if_idle();
         assert_eq!(queue.counts(), (0, 0));
-        assert_eq!(queue.summary(), "Скачано 0, пропущено 0");
+        assert_eq!(queue.summary(), "Сохранено файлами: 0, пропущено: 0");
     }
 
     #[test]
@@ -275,7 +275,7 @@ mod tests {
         queue.cancel();
         assert_eq!(
             queue.summary(),
-            "Скачивание отменено. Скачано 0, пропущено 0, не удалось 1 трек: нет сети"
+            "Сохранение отменено. Сохранено файлами: 0, пропущено: 0, не удалось 1 трек: нет сети"
         );
     }
 

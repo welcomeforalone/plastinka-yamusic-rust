@@ -127,6 +127,10 @@ pub enum Event {
         stream: Option<StreamInfo>,
         seeks: u64,
     },
+    /// Текущий трек целиком в памяти: сеть свободна для других загрузок.
+    Loaded {
+        id: u64,
+    },
     /// Трек доигран до конца.
     Ended {
         id: u64,
@@ -361,6 +365,8 @@ struct Session {
     norm: f32,
     /// Поток запрошен запасным путём (MP3 через `download-info`).
     mp3_only: bool,
+    /// [`Event::Loaded`] уже отправлено.
+    loaded: bool,
     /// Играет офлайн-копия (ставит задача загрузки).
     from_copy: Arc<AtomicBool>,
     shared: Arc<Shared>,
@@ -603,6 +609,7 @@ impl Control {
             sound,
             norm,
             mp3_only,
+            loaded: false,
             from_copy,
             shared,
             outlet,
@@ -728,6 +735,14 @@ impl Control {
     /// Позиция, конец трека, ошибки.
     fn poll(&mut self) {
         self.pump_device();
+        if let Some(session) = &mut self.session
+            && !session.loaded
+            && session.shared.buffer.is_complete()
+        {
+            session.loaded = true;
+            let id = session.id;
+            self.emit(Event::Loaded { id });
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -754,7 +769,8 @@ impl Control {
             {
                 if let Some(offline) = self.offline.clone() {
                     let track = track.clone();
-                    self.runtime.spawn_blocking(move || offline.remove(&track));
+                    // Пометка: эту копию офлайн по кругу не качает.
+                    self.runtime.spawn_blocking(move || offline.reject(&track));
                 }
                 let (sound, norm) = (session.sound.clone(), session.norm);
                 let (position, paused) = (shared.position(), shared.is_paused());

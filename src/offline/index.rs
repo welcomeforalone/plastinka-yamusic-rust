@@ -1,14 +1,15 @@
 //! `index.json`: что лежит в папке копий и почему. Пишется атомарно (`.part` и
 //! переименование); потерянный или битый восстанавливается по файлам.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use super::{OfflineError, read_head, safe_id, seconds, sniff_codec};
-use crate::api::{Codec, StreamInfo};
+use crate::api::{Codec, StreamInfo, Track};
+use crate::ui::queue_store::StoredTrack;
 
 const FILE: &str = "index.json";
 /// Окончание временных файлов: остатки убираются при открытии.
@@ -53,7 +54,7 @@ impl Reasons {
 }
 
 /// Запись об одной копии.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     #[serde(with = "codec_name")]
     pub codec: Codec,
@@ -68,9 +69,47 @@ pub struct Entry {
     #[serde(default)]
     pub played: Option<u64>,
     pub reasons: Reasons,
+    /// Данные трека, чтобы показать и включить его без сети. У копии под
+    /// чужим номером (замена, другой релиз) это трек из списка, а не замена.
+    /// `None` — индекс восстановлен по файлам, дозагрузим при сети.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meta: Option<Box<StoredTrack>>,
 }
 
 impl Entry {
+    /// Сохранённый трек.
+    pub fn track(&self) -> Option<Track> {
+        self.meta
+            .as_deref()
+            .and_then(|meta| meta.clone().into_track())
+    }
+
+    /// Номер трека из списка, вместо которого лежит копия `key`.
+    pub fn origin<'a>(&'a self, key: &'a str) -> &'a str {
+        self.meta.as_deref().map_or(key, |meta| meta.id.as_str())
+    }
+
+    pub fn has_meta(&self) -> bool {
+        self.meta.is_some()
+    }
+
+    pub(super) fn describe(&mut self, track: &Track) {
+        self.meta = Some(Box::new(StoredTrack::from(track)));
+    }
+
+    /// Новая копия, ещё без причин.
+    pub(super) fn new(info: StreamInfo, size: u64, saved: u64) -> Self {
+        Self {
+            codec: info.codec,
+            kbps: info.kbps,
+            size,
+            saved,
+            played: None,
+            reasons: Reasons::default(),
+            meta: None,
+        }
+    }
+
     pub fn info(&self) -> StreamInfo {
         StreamInfo {
             codec: self.codec,
@@ -114,31 +153,73 @@ mod codec_name {
     }
 }
 
+/// Лайк, который не поместился: пока лимит и занятое место те же, лайки не
+/// новее него не качаются.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stop {
+    pub bytes: u64,
+    pub used: u64,
+    pub rank: u64,
+}
+
+/// Всё содержимое `index.json`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Index {
+    pub tracks: BTreeMap<String, Entry>,
+    /// Треки из списка, которые пользователь убрал из скачанного: сами не
+    /// качаются, пока он не скачает их снова.
+    pub refused: BTreeSet<String>,
+    /// Недоступные и не декодирующиеся: по кругу не качаются.
+    pub bad: BTreeSet<String>,
+    pub stop: Option<Stop>,
+}
+
+impl Index {
+    /// Сколько байт занимают копии.
+    pub fn used(&self) -> u64 {
+        self.tracks
+            .values()
+            .fold(0, |sum, entry| sum.saturating_add(entry.size))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Stored {
     version: u32,
     tracks: BTreeMap<String, Entry>,
+    #[serde(default)]
+    refused: BTreeSet<String>,
+    #[serde(default)]
+    bad: BTreeSet<String>,
+    #[serde(default)]
+    stop: Option<Stop>,
 }
 
 /// Читает индекс и приводит папку в согласие с ним: остатки `.part`, файлы без
 /// записи и файлы другого размера удаляются, записи без файлов выбрасываются.
 /// Индекса нет или он битый — записи восстанавливаются по файлам. Папки нет —
 /// пусто (и не создаётся). Ошибка чтения — ничего не трогаем.
-pub(super) fn open(dir: &Path) -> Result<BTreeMap<String, Entry>, OfflineError> {
+pub(super) fn open(dir: &Path) -> Result<Index, OfflineError> {
     let listing = match std::fs::read_dir(dir) {
         Ok(listing) => listing,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Index::default()),
         Err(err) => return Err(err.into()),
     };
     let stored = match std::fs::read(dir.join(FILE)) {
         Ok(bytes) => serde_json::from_slice::<Stored>(&bytes)
             .ok()
             .filter(|stored| stored.version == VERSION)
-            .map(|stored| stored.tracks),
+            .map(|stored| Index {
+                tracks: stored.tracks,
+                refused: stored.refused,
+                bad: stored.bad,
+                stop: stored.stop,
+            }),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
     };
-    let mut entries = BTreeMap::new();
+    let mut index = stored.clone().unwrap_or_default();
+    index.tracks = BTreeMap::new();
     for item in listing {
         let item = item?;
         if !item.file_type()?.is_file() {
@@ -156,44 +237,45 @@ pub(super) fn open(dir: &Path) -> Result<BTreeMap<String, Entry>, OfflineError> 
         }
         let meta = item.metadata()?;
         let entry = match &stored {
-            Some(tracks) => tracks
+            Some(stored) => stored
+                .tracks
                 .get(&name)
                 .filter(|entry| entry.size == meta.len() && !entry.reasons.is_empty())
                 .cloned(),
-            None => sniff_codec(&read_head(&item.path())?).map(|codec| Entry {
-                codec,
-                kbps: None,
-                size: meta.len(),
-                saved: meta.modified().map_or(0, seconds),
-                played: None,
-                // Причина неизвестна: «сыгранное» уйдёт первым.
-                reasons: Reasons {
-                    played: true,
-                    ..Reasons::default()
-                },
+            None => sniff_codec(&read_head(&item.path())?).map(|codec| {
+                let info = StreamInfo { codec, kbps: None };
+                let saved = meta.modified().map_or(0, seconds);
+                let mut entry = Entry::new(info, meta.len(), saved);
+                // Причина неизвестна: считаем скачанным вручную, чтобы не
+                // потерять молча; лишнее пользователь уберёт сам.
+                entry.reasons.single = true;
+                entry
             }),
         };
         match entry {
             Some(entry) => {
-                entries.insert(name, entry);
+                index.tracks.insert(name, entry);
             }
             None => {
                 let _ = std::fs::remove_file(item.path());
             }
         }
     }
-    if stored.as_ref() != Some(&entries) {
+    if stored.as_ref() != Some(&index) {
         // Не записалось — восстановим ещё раз в следующий запуск.
-        let _ = save(dir, &entries);
+        let _ = save(dir, &index);
     }
-    Ok(entries)
+    Ok(index)
 }
 
 /// Пишет индекс.
-pub(super) fn save(dir: &Path, entries: &BTreeMap<String, Entry>) -> Result<(), OfflineError> {
+pub(super) fn save(dir: &Path, index: &Index) -> Result<(), OfflineError> {
     let stored = Stored {
         version: VERSION,
-        tracks: entries.clone(),
+        tracks: index.tracks.clone(),
+        refused: index.refused.clone(),
+        bad: index.bad.clone(),
+        stop: index.stop,
     };
     let bytes = serde_json::to_vec(&stored).map_err(|err| OfflineError::Disk(err.to_string()))?;
     write_atomic(dir, FILE, &bytes)

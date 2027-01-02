@@ -156,6 +156,43 @@ pub struct Config {
         deserialize_with = "lenient_table"
     )]
     pub equalizer: EqConfig,
+    /// Офлайн (таблица `[offline]`).
+    #[serde(
+        skip_serializing_if = "OfflineConfig::is_empty",
+        deserialize_with = "lenient_table"
+    )]
+    pub offline: OfflineConfig,
+}
+
+/// Таблица `[offline]`. Значение неверного типа — как будто его нет; разбор —
+/// в [`crate::offline::Prefs`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OfflineConfig {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub liked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub played: Option<bool>,
+    /// 0 — все.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub liked_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub played_count: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub space_gb: Option<i64>,
+    /// `lossless`, `normal`, `low`; нет — как в плеере.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub quality: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub metered_block: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub paused: Option<bool>,
+}
+
+impl OfflineConfig {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Таблица `[equalizer]`: усиления в десятых долях дБ, целые. Значение

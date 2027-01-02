@@ -257,6 +257,12 @@ impl StreamBuffer {
         Ok(())
     }
 
+    /// Скачан ли файл целиком.
+    pub fn is_complete(&self) -> bool {
+        let state = self.lock();
+        state.total.is_some() && state.first_gap(0).is_none()
+    }
+
     /// Файл целиком, если он весь скачан: копия байт для офлайна.
     pub fn complete(&self) -> Option<Vec<u8>> {
         let state = self.lock();

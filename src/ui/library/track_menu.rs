@@ -22,7 +22,9 @@ use iced::{Alignment, Border, Element, Length, Padding, Point, Size, Task};
 
 use super::lyrics as lyrics_panel;
 use super::pages::{Load, Page as ScreenPage, Target};
-use super::{App, Effect, Lib, Library, Message, PluginMsg, Section, WaveMsg, downloads, plugins};
+use super::{
+    App, Effect, Lib, Library, Message, PluginMsg, Section, WaveMsg, downloads, offline, plugins,
+};
 use crate::api::{self, Added, PlaylistCard, Track, TrackDetails};
 use crate::lyrics::{LyricsError, Outcome};
 use crate::plugins::copy_name;
@@ -174,7 +176,12 @@ impl State {
 pub enum Action {
     Like,
     Wave,
+    /// «Скачать» в офлайн.
     Download,
+    /// «Удалить из скачанного».
+    Undownload,
+    /// «Сохранить файлом».
+    SaveFile,
     PlayNext,
     Enqueue,
     Dislike,
@@ -230,6 +237,8 @@ pub(super) enum Slot {
     },
     Wave,
     Download,
+    Undownload,
+    SaveFile,
     PlayNext,
     Enqueue,
     Dislike {
@@ -267,7 +276,12 @@ pub(super) struct Facts {
     pub available: bool,
     /// Его можно включить (сам или заменой).
     pub playable: bool,
+    /// Можно сохранить файлом.
     pub can_download: bool,
+    /// Можно скачать в офлайн.
+    pub can_offline: bool,
+    /// Уже скачан.
+    pub downloaded: bool,
     pub album: bool,
     pub artist: bool,
     /// Номер трека настоящий (не загруженный файл): плейлисты, «Не нравится».
@@ -287,7 +301,9 @@ pub(super) fn main_entries(f: &Facts) -> Vec<Entry> {
         }
     };
     add(f.available && f.numeric, Slot::Wave);
-    add(f.can_download, Slot::Download);
+    add(f.downloaded, Slot::Undownload);
+    add(!f.downloaded && f.can_offline && f.playable, Slot::Download);
+    add(f.can_download, Slot::SaveFile);
     add(f.playable, Slot::PlayNext);
     add(f.playable, Slot::Enqueue);
     add(f.numeric, Slot::Dislike { on: f.disliked });
@@ -456,6 +472,8 @@ impl Library {
             available: track.available,
             playable: self.track_playable(track),
             can_download: self.can_download(),
+            can_offline: self.can_offline(),
+            downloaded: self.is_offline(track),
             album: shown.album_id.is_some(),
             artist: shown.artists.iter().any(|artist| artist.id.is_some()),
             numeric,
@@ -745,7 +763,9 @@ impl Library {
     fn menu_action(&mut self, action: Action, track: Track) -> (Task<Message>, Option<Effect>) {
         match action {
             Action::Like => self.toggle_like(track),
-            Action::Download => self.download_update(downloads::Msg::Track(track)),
+            Action::Download => self.offline_update(offline::Msg::Download(track)),
+            Action::Undownload => self.offline_update(offline::Msg::Remove(track)),
+            Action::SaveFile => self.download_update(downloads::Msg::Track(track)),
             Action::Wave => {
                 if self.together_follower() {
                     return (Task::none(), Some(Effect::Toast(FOLLOWER_TOAST.to_owned())));
@@ -1407,6 +1427,18 @@ impl Library {
                 act(Action::Download),
                 false,
             ),
+            Slot::Undownload => item(
+                Icon::Close,
+                "Удалить из скачанного".to_owned(),
+                act(Action::Undownload),
+                false,
+            ),
+            Slot::SaveFile => item(
+                Icon::ExternalLink,
+                "Сохранить файлом".to_owned(),
+                act(Action::SaveFile),
+                false,
+            ),
             Slot::PlayNext => item(
                 Icon::ListStart,
                 "Играть следующим".to_owned(),
@@ -1975,6 +2007,7 @@ mod tests {
     fn full_menu_has_the_order_of_the_official_client() {
         let f = Facts {
             can_download: true,
+            can_offline: true,
             ..facts()
         };
         assert_eq!(
@@ -1983,6 +2016,7 @@ mod tests {
                 Slot::Like { on: false },
                 Slot::Wave,
                 Slot::Download,
+                Slot::SaveFile,
                 Slot::PlayNext,
                 Slot::Enqueue,
                 Slot::Dislike { on: false },
@@ -1995,6 +2029,19 @@ mod tests {
                 Slot::Report,
             ]
         );
+    }
+
+    #[test]
+    fn downloaded_track_offers_removal_instead_of_download() {
+        let f = Facts {
+            can_offline: true,
+            downloaded: true,
+            playable: false,
+            ..facts()
+        };
+        let all = slots(&main_entries(&f));
+        assert!(all.contains(&Slot::Undownload));
+        assert!(!all.contains(&Slot::Download));
     }
 
     #[test]

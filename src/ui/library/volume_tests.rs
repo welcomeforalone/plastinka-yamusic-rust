@@ -26,7 +26,7 @@ fn load(app: &mut App, volume: VolumePrefs) {
     let mut prefs = app.prefs;
     prefs.history_sync = false;
     let _ = app.update(AppMessage::ConfigLoaded(
-        prefs,
+        Box::new(prefs),
         app.plugins.clone(),
         None,
         None,

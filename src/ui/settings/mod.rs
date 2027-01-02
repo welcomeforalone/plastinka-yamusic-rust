@@ -91,6 +91,7 @@ pub enum Category {
     Equalizer,
     Lyrics,
     Downloads,
+    Offline,
     Plugins,
     Discord,
     Together,
@@ -103,12 +104,13 @@ pub enum Category {
 
 impl Category {
     /// Разделы в порядке навигации.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Appearance,
         Self::Sound,
         Self::Equalizer,
         Self::Lyrics,
         Self::Downloads,
+        Self::Offline,
         Self::Plugins,
         Self::Discord,
         Self::Together,
@@ -125,7 +127,8 @@ impl Category {
             Self::Sound => "Звук",
             Self::Equalizer => "Эквалайзер",
             Self::Lyrics => "Текст песни",
-            Self::Downloads => "Скачивание",
+            Self::Downloads => "Сохранение файлами",
+            Self::Offline => "Офлайн",
             Self::Plugins => "Плагины",
             Self::Discord => "Discord",
             Self::Together => "Слушать вместе",
@@ -144,7 +147,8 @@ impl Category {
             Self::Sound => "Качество потока и громкость",
             Self::Equalizer => "Десять полос, пресеты и предусилитель",
             Self::Lyrics => "Откуда брать текст",
-            Self::Downloads => "Папка и порядок скачивания треков",
+            Self::Downloads => "Сохранение треков файлами в вашу папку",
+            Self::Offline => "Музыка без интернета: что скачивать и сколько",
             Self::Plugins => "Встроенные модули: FckCensor включён сразу, остальные выключены",
             Self::Discord => "Статус «Слушает» в профиле Discord",
             Self::Together => "Один трек на двух ваших устройствах в одной сети",
@@ -162,7 +166,8 @@ impl Category {
             Self::Sound => Icon::Volume,
             Self::Equalizer => Icon::Equalizer,
             Self::Lyrics => Icon::Lyrics,
-            Self::Downloads => Icon::Download,
+            Self::Downloads => Icon::ExternalLink,
+            Self::Offline => Icon::Download,
             Self::Plugins => Icon::Plug,
             Self::Discord => Icon::Chat,
             Self::Together => Icon::Devices,
@@ -177,7 +182,9 @@ impl Category {
     fn group(self) -> Group {
         match self {
             Self::Appearance => Group::Main,
-            Self::Sound | Self::Equalizer | Self::Lyrics | Self::Downloads => Group::Player,
+            Self::Sound | Self::Equalizer | Self::Lyrics | Self::Downloads | Self::Offline => {
+                Group::Player
+            }
             Self::Plugins => Group::Extensions,
             Self::Discord | Self::Together => Group::Network,
             Self::Startup | Self::Account | Self::WhatsNew | Self::Updates | Self::About => {
@@ -401,6 +408,8 @@ pub fn reset_prefs(
 ) -> Prefs {
     Prefs {
         sidebar_collapsed: current.sidebar_collapsed,
+        // Меньший предел места молча удалил бы скачанное.
+        offline: current.offline,
         discord_ready: !discord::app_id(discord_override, discord::AppName::default()).is_empty(),
         genius_ready: !crate::lyrics::genius::token(genius_override).is_empty(),
         ..Prefs::default()
@@ -850,6 +859,10 @@ mod tests {
             history_sync: false,
             quality: AudioQuality::Low,
             normalize: true,
+            offline: crate::offline::Prefs {
+                liked: true,
+                ..crate::offline::Prefs::default()
+            },
             lyrics_lrclib: false,
             lyrics_genius: true,
             genius_ready: false,
@@ -862,6 +875,7 @@ mod tests {
         let reset = reset_prefs(&current, None, None);
         let expected = Prefs {
             sidebar_collapsed: true,
+            offline: current.offline,
             discord_ready: !discord::app_id(None, discord::AppName::default()).is_empty(),
             genius_ready: !crate::lyrics::genius::token(None).is_empty(),
             ..Prefs::default()

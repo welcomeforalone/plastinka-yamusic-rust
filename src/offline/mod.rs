@@ -13,21 +13,25 @@
 mod disk;
 mod index;
 pub mod limits;
+pub mod metered;
+mod prefs;
+pub mod sync;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::api::{Codec, StreamInfo};
+use crate::api::{Codec, StreamInfo, Track};
 use crate::download::{self, Access, DownloadError};
 use crate::player::MAX_LEN;
 use crate::storage::{self, AppDirs};
-pub use index::{Entry, Reason, Reasons};
+pub use index::{Entry, Index, Reason, Reasons, Stop};
 pub use limits::Limits;
+pub use prefs::Prefs;
 
 /// Сколько байт начала файла смотрим, узнавая звук.
 const HEAD: usize = 64 * 1024;
@@ -35,6 +39,8 @@ const HEAD: usize = 64 * 1024;
 const MAX_ID: usize = 64;
 /// Сколько должно остаться свободным на диске после сохранения копии.
 const RESERVE: u64 = 1 << 30;
+/// Сколько подсказок о треках держим для копий из плеера.
+const MAX_HINTS: usize = 64;
 
 /// Ошибки офлайн-копий. Текст показывается пользователю.
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +63,8 @@ pub enum OfflineError {
     Disk(String),
     #[error("офлайн-копии удалены при выходе из аккаунта")]
     Closed,
+    #[error("загрузка отменена")]
+    Cancelled,
     #[error("{0}")]
     Download(#[from] DownloadError),
     #[error("фоновая операция с офлайн-копиями прервалась")]
@@ -81,9 +89,11 @@ pub struct Copy {
 
 struct State {
     /// `None` — папку ещё не открывали.
-    index: Option<BTreeMap<String, Entry>>,
+    index: Option<Index>,
     /// Копии удалены выходом из аккаунта: больше ничего не пишем.
     closed: bool,
+    /// Растёт при «Удалить всё»: загрузка, начатая раньше, ничего не пишет.
+    epoch: u64,
 }
 
 /// То, что меняется без ожидания диска.
@@ -93,6 +103,19 @@ struct Settings {
     playing: Option<String>,
     /// Свободное место на диске с папкой.
     free: fn(&Path) -> Option<u64>,
+    /// Что за треки под какими номерами: для копий, которые пишет плеер.
+    hints: HashMap<String, Track>,
+}
+
+/// Одно изменение пакета [`Offline::update`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    /// Добавить причину копии.
+    Add(String, Reason),
+    /// Снять причину; без причин копия удаляется.
+    Drop(String, Reason),
+    /// Записать данные трека.
+    Describe(String, Box<Track>),
 }
 
 struct Inner {
@@ -147,11 +170,13 @@ impl Offline {
             state: Mutex::new(State {
                 index: None,
                 closed: false,
+                epoch: 0,
             }),
             settings: Mutex::new(Settings {
                 limits: Limits::default(),
                 playing: None,
                 free: disk::free,
+                hints: HashMap::new(),
             }),
         });
         open.push(Arc::downgrade(&inner));
@@ -188,18 +213,18 @@ impl Offline {
     /// Открывает папку (при первом обращении) и выполняет `work`.
     fn with<T>(
         &self,
-        work: impl FnOnce(&Path, &mut BTreeMap<String, Entry>) -> Result<T, OfflineError>,
+        work: impl FnOnce(&Path, &mut Index) -> Result<T, OfflineError>,
     ) -> Result<T, OfflineError> {
         let mut state = lock(&self.inner.state);
         if state.closed {
             return Err(OfflineError::Closed);
         }
-        let mut entries = match state.index.take() {
-            Some(entries) => entries,
+        let mut index = match state.index.take() {
+            Some(index) => index,
             None => index::open(&self.inner.dir)?,
         };
-        let result = work(&self.inner.dir, &mut entries);
-        state.index = Some(entries);
+        let result = work(&self.inner.dir, &mut index);
+        state.index = Some(index);
         result
     }
 
@@ -207,6 +232,20 @@ impl Offline {
     fn plan(&self, entries: &BTreeMap<String, Entry>) -> limits::Plan {
         let settings = lock(&self.inner.settings);
         limits::plan(entries, &settings.limits, settings.playing.as_deref())
+    }
+
+    pub fn limits(&self) -> Limits {
+        lock(&self.inner.settings).limits
+    }
+
+    /// Запоминает, что за трек лежит (или будет лежать) под номером `id`.
+    /// Диск не трогает.
+    pub fn hint(&self, id: &str, track: &Track) {
+        let mut settings = lock(&self.inner.settings);
+        if settings.hints.len() >= MAX_HINTS {
+            settings.hints.clear();
+        }
+        settings.hints.insert(id.to_owned(), track.clone());
     }
 
     /// Останется ли на диске [`RESERVE`], если записать `size` байт.
@@ -219,23 +258,67 @@ impl Offline {
         }
     }
 
+    /// Всё содержимое индекса.
+    pub fn snapshot(&self) -> Result<Index, OfflineError> {
+        self.with(|_, index| Ok(index.clone()))
+    }
+
     /// Все копии: номер трека и запись о нём.
     pub fn entries(&self) -> Result<BTreeMap<String, Entry>, OfflineError> {
-        self.with(|_, entries| Ok(entries.clone()))
+        self.with(|_, index| Ok(index.tracks.clone()))
     }
 
     /// Запись о копии трека.
     pub fn entry(&self, id: &str) -> Result<Option<Entry>, OfflineError> {
-        self.with(|_, entries| Ok(entries.get(id).cloned()))
+        self.with(|_, index| Ok(index.tracks.get(id).cloned()))
     }
 
     /// Сколько байт занимают копии аккаунта.
     pub fn total_size(&self) -> Result<u64, OfflineError> {
-        self.with(|_, entries| {
-            Ok(entries
-                .values()
-                .fold(0_u64, |sum, entry| sum.saturating_add(entry.size)))
+        self.with(|_, index| Ok(index.used()))
+    }
+
+    /// Скачанное для показа без сети: номер копии, трек и время сохранения,
+    /// новые впереди. Восстановленные копии без данных сюда не входят.
+    pub fn saved_tracks(&self) -> Result<Vec<(String, Track, u64)>, OfflineError> {
+        self.with(|_, index| {
+            let mut list: Vec<(String, Track, u64)> = index
+                .tracks
+                .iter()
+                .filter_map(|(id, entry)| Some((id.clone(), entry.track()?, entry.saved)))
+                .collect();
+            list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            Ok(list)
         })
+    }
+
+    /// Вход подтверждён под этим аккаунтом: копии прежних удаляются.
+    pub fn remove_other_accounts(&self) -> Result<(), OfflineError> {
+        let (Some(root), Some(own)) = (self.inner.dir.parent(), self.inner.dir.file_name()) else {
+            return Ok(());
+        };
+        let listing = match std::fs::read_dir(root) {
+            Ok(listing) => listing,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        for item in listing {
+            let item = item?;
+            let name = item.file_name();
+            // Папки аккаунтов названы его номером; прочее не наше.
+            let account = name
+                .to_str()
+                .is_some_and(|name| name.parse::<u64>().is_ok());
+            if account && name != own && item.file_type()?.is_dir() {
+                remove_tree(&item.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Номер для [`Offline::put_at`]: «Удалить всё» после него запрещает запись.
+    pub fn epoch(&self) -> u64 {
+        lock(&self.inner.state).epoch
     }
 
     /// Читает копию трека для плеера и отмечает, когда его играли. Битая копия
@@ -245,8 +328,8 @@ impl Offline {
         if !safe_id(id) {
             return Ok(None);
         }
-        self.with(|dir, entries| {
-            let Some(entry) = entries.get_mut(id) else {
+        self.with(|dir, index| {
+            let Some(entry) = index.tracks.get_mut(id) else {
                 return Ok(None);
             };
             match read_checked(&dir.join(id), entry.size) {
@@ -254,7 +337,7 @@ impl Offline {
                     let info = entry.info();
                     entry.played = Some(now());
                     // Не записалась отметка — копия всё равно играет.
-                    let _ = index::save(dir, entries);
+                    let _ = index::save(dir, index);
                     Ok(Some(Copy { data, info }))
                 }
                 Err(err)
@@ -263,7 +346,7 @@ impl Offline {
                         io::ErrorKind::NotFound | io::ErrorKind::InvalidData
                     ) =>
                 {
-                    delete(dir, entries, id)?;
+                    delete(dir, index, id)?;
                     Ok(None)
                 }
                 Err(err) => Err(err.into()),
@@ -281,27 +364,53 @@ impl Offline {
         info: StreamInfo,
         reason: Reason,
     ) -> Result<(), OfflineError> {
+        self.put_at(self.epoch(), id, data, info, reason)
+    }
+
+    /// То же для загрузки, начатой при номере `epoch` ([`Offline::epoch`]).
+    pub fn put_at(
+        &self,
+        epoch: u64,
+        id: &str,
+        data: &[u8],
+        info: StreamInfo,
+        reason: Reason,
+    ) -> Result<(), OfflineError> {
         if !safe_id(id) {
             return Err(OfflineError::BadId);
         }
         if !download::is_audio(data) || data.len() as u64 > MAX_LEN {
             return Err(OfflineError::NotAudio);
         }
-        self.with(|dir, entries| {
-            if self.mark(dir, entries, id, reason)? {
+        let hint = lock(&self.inner.settings).hints.get(id).cloned();
+        if self.epoch() != epoch {
+            return Err(OfflineError::Cancelled);
+        }
+        self.with(|dir, index| {
+            if self.mark(dir, index, id, reason)? {
                 return Ok(());
             }
             let size = data.len() as u64;
-            let mut entry = Entry {
-                codec: info.codec,
-                kbps: info.kbps,
-                size,
-                saved: now(),
-                played: None,
-                reasons: Reasons::default(),
-            };
+            let mut entry = Entry::new(info, size, now());
             entry.mark(reason, now());
-            let mut next = entries.clone();
+            let mut next = index.tracks.clone();
+            // Прежняя копия того же трека под другим номером (заменили на
+            // другую версию): причины переходят к новой.
+            let mut stale = Vec::new();
+            if let Some(track) = &hint {
+                entry.describe(track);
+                next.retain(|key, old| {
+                    let same = key != id && old.origin(key) == track.id;
+                    if same && (old.reasons.liked.is_some() || old.reasons.single) {
+                        entry.reasons.liked = entry.reasons.liked.or(old.reasons.liked);
+                        entry.reasons.single |= old.reasons.single;
+                        stale.push(key.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
             next.insert(id.to_owned(), entry.clone());
             let plan = self.plan(&next);
             if let Some(why) = plan.rejects(id) {
@@ -309,13 +418,17 @@ impl Offline {
             }
             self.check_free(size)?;
             std::fs::create_dir_all(dir)?;
-            apply(dir, entries, &plan)?;
+            for old in &stale {
+                delete_file(dir, old)?;
+                index.tracks.remove(old);
+            }
+            apply(dir, index, &plan)?;
             index::write_atomic(dir, id, data)?;
-            entries.insert(id.to_owned(), entry);
-            let saved = index::save(dir, entries);
+            index.tracks.insert(id.to_owned(), entry);
+            let saved = index::save(dir, index);
             if saved.is_err() {
                 // Без записи в индексе файл всё равно удалили бы при открытии.
-                entries.remove(id);
+                index.tracks.remove(id);
                 let _ = std::fs::remove_file(dir.join(id));
             }
             saved
@@ -325,7 +438,7 @@ impl Offline {
     /// Добавляет причину хранения. `false` — копии нет (или файл не того
     /// размера: его надо сохранить заново).
     pub fn add_reason(&self, id: &str, reason: Reason) -> Result<bool, OfflineError> {
-        self.with(|dir, entries| self.mark(dir, entries, id, reason))
+        self.with(|dir, index| self.mark(dir, index, id, reason))
     }
 
     /// То же под уже взятым замком. Новая причина может превысить лимит
@@ -333,73 +446,215 @@ impl Offline {
     fn mark(
         &self,
         dir: &Path,
-        entries: &mut BTreeMap<String, Entry>,
+        index: &mut Index,
         id: &str,
         reason: Reason,
     ) -> Result<bool, OfflineError> {
-        let Some(entry) = entries.get_mut(id) else {
+        let hint = lock(&self.inner.settings).hints.get(id).cloned();
+        let Some(entry) = index.tracks.get_mut(id) else {
             return Ok(false);
         };
         if !std::fs::metadata(dir.join(id)).is_ok_and(|meta| meta.len() == entry.size) {
-            delete(dir, entries, id)?;
+            delete(dir, index, id)?;
             return Ok(false);
         }
         entry.mark(reason, now());
-        let plan = self.plan(entries);
-        apply(dir, entries, &plan)?;
-        index::save(dir, entries)?;
+        if let (false, Some(track)) = (entry.has_meta(), &hint) {
+            entry.describe(track);
+        }
+        let plan = self.plan(&index.tracks);
+        apply(dir, index, &plan)?;
+        index::save(dir, index)?;
         Ok(true)
+    }
+
+    /// Пачка изменений одной записью индекса (лайков бывают тысячи). Номера
+    /// без копии пропускаются. Затем лишнее по лимитам вытесняется.
+    pub fn update(&self, changes: &[Change]) -> Result<(), OfflineError> {
+        self.with(|dir, index| {
+            let before = index.tracks.clone();
+            let mut emptied = Vec::new();
+            for change in changes {
+                match change {
+                    Change::Add(id, reason) => {
+                        if let Some(entry) = index.tracks.get_mut(id) {
+                            entry.mark(*reason, now());
+                        }
+                    }
+                    Change::Drop(id, reason) => {
+                        if let Some(entry) = index.tracks.get_mut(id)
+                            && entry.reasons.remove(*reason)
+                            && entry.reasons.is_empty()
+                        {
+                            emptied.push(id.clone());
+                        }
+                    }
+                    Change::Describe(id, track) => {
+                        if let Some(entry) = index.tracks.get_mut(id) {
+                            entry.describe(track);
+                        }
+                    }
+                }
+            }
+            for id in emptied {
+                // Причину могли вернуть следующим изменением той же пачки.
+                if index
+                    .tracks
+                    .get(&id)
+                    .is_some_and(|entry| entry.reasons.is_empty())
+                {
+                    delete_file(dir, &id)?;
+                    index.tracks.remove(&id);
+                }
+            }
+            let plan = self.plan(&index.tracks);
+            apply(dir, index, &plan)?;
+            if index.tracks != before {
+                index::save(dir, index)?;
+            }
+            Ok(())
+        })
     }
 
     /// Снимает причину хранения (для лайка время не важно); без причин копия
     /// удаляется. `true` — удалена.
     pub fn remove_reason(&self, id: &str, reason: Reason) -> Result<bool, OfflineError> {
-        self.with(|dir, entries| {
-            let Some(entry) = entries.get_mut(id) else {
+        self.with(|dir, index| {
+            let Some(entry) = index.tracks.get_mut(id) else {
                 return Ok(false);
             };
             if !entry.reasons.remove(reason) {
                 return Ok(false);
             }
             if entry.reasons.is_empty() {
-                delete(dir, entries, id)?;
+                delete(dir, index, id)?;
                 return Ok(true);
             }
-            index::save(dir, entries)?;
+            index::save(dir, index)?;
             Ok(false)
         })
     }
 
     /// Приводит копии в согласие с лимитами (после их уменьшения).
     pub fn enforce(&self) -> Result<(), OfflineError> {
-        self.with(|dir, entries| {
-            let plan = self.plan(entries);
-            if plan.is_empty() {
-                return Ok(());
-            }
-            apply(dir, entries, &plan)?;
-            index::save(dir, entries)
+        self.update(&[])
+    }
+
+    /// Поместится ли по лимитам ещё один лайк порядка `rank`. Размер заранее
+    /// не известен: берём средний у копий.
+    pub fn fits_liked(&self, rank: u64) -> Result<bool, OfflineError> {
+        self.with(|_, index| {
+            let count = u64::try_from(index.tracks.len()).unwrap_or(u64::MAX);
+            let size = index.used().checked_div(count).unwrap_or(1);
+            let info = StreamInfo {
+                codec: Codec::Mp3,
+                kbps: None,
+            };
+            let mut next = index.tracks.clone();
+            let mut entry = Entry::new(info, size, now());
+            entry.reasons.liked = Some(rank);
+            // Такого номера у настоящей копии не бывает.
+            next.insert(String::new(), entry);
+            Ok(self.plan(&next).rejects("").is_none())
+        })
+    }
+
+    /// Лайк порядка `rank` не поместился: не качать его и более старые, пока
+    /// лимит и занятое место не изменятся.
+    pub fn note_full(&self, rank: u64) -> Result<(), OfflineError> {
+        let bytes = self.limits().bytes;
+        self.with(|dir, index| {
+            index.stop = Some(Stop {
+                bytes,
+                used: index.used(),
+                rank,
+            });
+            std::fs::create_dir_all(dir)?;
+            index::save(dir, index)
         })
     }
 
     /// Удаляет одну копию.
     pub fn remove(&self, id: &str) -> Result<(), OfflineError> {
-        self.with(|dir, entries| {
-            if entries.contains_key(id) {
-                delete(dir, entries, id)?;
+        self.with(|dir, index| {
+            if index.tracks.contains_key(id) {
+                delete(dir, index, id)?;
             }
             Ok(())
         })
     }
 
+    /// «Удалить из скачанного»: копии трека `origin` (под любым номером) и
+    /// отказ качать его самому.
+    pub fn refuse(&self, origin: &str) -> Result<(), OfflineError> {
+        self.with(|dir, index| {
+            let keys: Vec<String> = index
+                .tracks
+                .iter()
+                .filter(|(key, entry)| *key == origin || entry.origin(key) == origin)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in keys {
+                delete_file(dir, &key)?;
+                index.tracks.remove(&key);
+            }
+            index.refused.insert(origin.to_owned());
+            std::fs::create_dir_all(dir)?;
+            index::save(dir, index)
+        })
+    }
+
+    /// Трек скачивают вручную: отказ и пометка о негодности снимаются.
+    pub fn allow(&self, origin: &str) -> Result<(), OfflineError> {
+        self.with(|dir, index| {
+            let refused = index.refused.remove(origin);
+            let bad = index.bad.remove(origin);
+            if refused || bad {
+                index::save(dir, index)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Трек не скачать (недоступен): по кругу не пробуем, копии не трогаем.
+    pub fn mark_bad(&self, origin: &str) -> Result<(), OfflineError> {
+        self.with(|dir, index| {
+            if index.bad.insert(origin.to_owned()) {
+                std::fs::create_dir_all(dir)?;
+                index::save(dir, index)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Недоступный или не декодирующийся трек: его копии удаляются, сам он
+    /// по кругу не качается.
+    pub fn reject(&self, id: &str) -> Result<(), OfflineError> {
+        self.with(|dir, index| {
+            let origin = index
+                .tracks
+                .get(id)
+                .map_or(id, |entry| entry.origin(id))
+                .to_owned();
+            if index.tracks.contains_key(id) {
+                delete_file(dir, id)?;
+                index.tracks.remove(id);
+            }
+            index.bad.insert(origin);
+            std::fs::create_dir_all(dir)?;
+            index::save(dir, index)
+        })
+    }
+
     /// «Удалить всё»: все копии этого и чужих аккаунтов. Хранилище остаётся
-    /// рабочим.
+    /// рабочим, начатые загрузки ничего не запишут.
     pub fn clear(&self) -> Result<(), OfflineError> {
         let mut state = lock(&self.inner.state);
         if state.closed {
             return Err(OfflineError::Closed);
         }
         state.index = None;
+        state.epoch = state.epoch.wrapping_add(1);
         match self.inner.dir.parent() {
             Some(root) => remove_tree(root),
             None => Ok(()),
@@ -419,6 +674,7 @@ pub async fn save(
     if !safe_id(id) {
         return Err(OfflineError::BadId);
     }
+    let epoch = offline.epoch();
     let (store, track) = (offline.clone(), id.to_owned());
     let exists = blocking(move || {
         let exists = store.add_reason(&track, reason)?;
@@ -434,7 +690,7 @@ pub async fn save(
     }
     let (data, info) = download::fetch_track(access, id).await?;
     let (store, track) = (offline.clone(), id.to_owned());
-    blocking(move || store.put(&track, &data, info, reason)).await
+    blocking(move || store.put_at(epoch, &track, &data, info, reason)).await
 }
 
 async fn blocking<T: Send + 'static>(
@@ -489,33 +745,29 @@ fn delete_file(dir: &Path, id: &str) -> Result<(), OfflineError> {
 }
 
 /// Удаляет файл копии и запись о нём.
-fn delete(dir: &Path, entries: &mut BTreeMap<String, Entry>, id: &str) -> Result<(), OfflineError> {
+fn delete(dir: &Path, index: &mut Index, id: &str) -> Result<(), OfflineError> {
     delete_file(dir, id)?;
-    entries.remove(id);
-    index::save(dir, entries)
+    index.tracks.remove(id);
+    index::save(dir, index)
 }
 
 /// Выполняет план вытеснения (индекс пишет вызывающий; при сбое — сразу).
-fn apply(
-    dir: &Path,
-    entries: &mut BTreeMap<String, Entry>,
-    plan: &limits::Plan,
-) -> Result<(), OfflineError> {
+fn apply(dir: &Path, index: &mut Index, plan: &limits::Plan) -> Result<(), OfflineError> {
     for id in &plan.unlike {
-        if let Some(entry) = entries.get_mut(id) {
+        if let Some(entry) = index.tracks.get_mut(id) {
             entry.reasons.liked = None;
         }
     }
     for (id, _) in &plan.remove {
         // Записи о новом, ещё не сохранённом треке здесь нет.
-        if !entries.contains_key(id) {
+        if !index.tracks.contains_key(id) {
             continue;
         }
         if let Err(err) = delete_file(dir, id) {
-            let _ = index::save(dir, entries);
+            let _ = index::save(dir, index);
             return Err(err);
         }
-        entries.remove(id);
+        index.tracks.remove(id);
     }
     Ok(())
 }

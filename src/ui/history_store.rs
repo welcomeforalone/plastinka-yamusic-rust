@@ -71,7 +71,7 @@ struct Stored {
     at: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct StoredArtist {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) id: Option<String>,

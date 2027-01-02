@@ -31,7 +31,7 @@ mod palette;
 mod pause;
 mod pointer;
 mod queue;
-mod queue_store;
+pub(crate) mod queue_store;
 mod rail;
 mod scroll;
 mod settings;
@@ -347,6 +347,8 @@ pub struct Prefs {
     /// Качество звука и нормализация громкости (раздел «Звук»).
     pub quality: AudioQuality,
     pub normalize: bool,
+    /// Офлайн (раздел «Офлайн», таблица `[offline]`).
+    pub offline: crate::offline::Prefs,
     /// Искать текст песни в LRCLib, если у Яндекса его нет или он без меток
     /// времени.
     pub lyrics_lrclib: bool,
@@ -378,6 +380,7 @@ impl Default for Prefs {
             history_sync: true,
             quality: AudioQuality::default(),
             normalize: false,
+            offline: crate::offline::Prefs::default(),
             lyrics_lrclib: true,
             lyrics_genius: false,
             genius_ready: false,
@@ -419,6 +422,7 @@ impl Prefs {
                 .and_then(AudioQuality::from_key)
                 .unwrap_or_default(),
             normalize: config.normalize.unwrap_or(false),
+            offline: crate::offline::Prefs::from_config(&config.offline),
             lyrics_lrclib: config.lyrics_lrclib.unwrap_or(true),
             lyrics_genius: config.lyrics_genius.unwrap_or(false),
             genius_ready: !crate::lyrics::genius::token(config.genius_token.as_deref()).is_empty(),
@@ -464,6 +468,7 @@ impl Prefs {
         config.history_sync = Some(self.history_sync);
         config.audio_quality = Some(self.quality.key().to_owned());
         config.normalize = Some(self.normalize);
+        self.offline.write(&mut config.offline);
         config.lyrics_lrclib = Some(self.lyrics_lrclib);
         config.lyrics_genius = Some(self.lyrics_genius);
         config.discord_enabled = Some(self.discord.enabled);
@@ -496,6 +501,8 @@ pub enum Dialog {
     ConfirmListenReset,
     /// Заменить статистику данными из выбранной копии.
     ConfirmListenRestore,
+    /// «Удалить всё» из скачанного.
+    ConfirmOfflineClear,
     /// «Что нового в X.Y.Z»: один раз после обновления.
     WhatsNew,
 }
@@ -596,7 +603,7 @@ pub enum Message {
     ToggleHistorySync,
 
     ConfigLoaded(
-        Prefs,
+        Box<Prefs>,
         PluginSettings,
         Option<String>,
         Option<String>,
@@ -642,6 +649,10 @@ pub enum Message {
     /// Качество звука и нормализация громкости (панель «Настройки звука»).
     SetAudioQuality(AudioQuality),
     SetNormalize(bool),
+    /// Настройки офлайна.
+    SetOffline(crate::offline::Prefs),
+    /// Подтверждено «Удалить всё» из скачанного.
+    ClearOffline,
     SetLyricsLrclib(bool),
     SetLyricsGenius(bool),
     /// Настройки Discord Rich Presence.
@@ -879,7 +890,7 @@ impl App {
             Task::perform(load_config(), |config| {
                 let config = config.unwrap_or_default();
                 Message::ConfigLoaded(
-                    Prefs::from_config(&config),
+                    Box::new(Prefs::from_config(&config)),
                     plugin_settings(&config),
                     config.discord_app_id.clone(),
                     config.genius_token.clone(),
@@ -1617,7 +1628,14 @@ impl App {
                 let rescaled = prefs.scale != self.prefs.scale;
                 // Вид меню при запуске — без анимации.
                 self.sidebar = anim::settled(prefs.sidebar_collapsed, anim::PANEL);
-                self.apply_prefs(prefs);
+                self.apply_prefs(*prefs);
+                // Окно могло открыться раньше, чем прочитался конфиг.
+                let offline = match &mut self.screen {
+                    Screen::Main(library) => library
+                        .set_offline_prefs(prefs.offline)
+                        .map(Message::Library),
+                    _ => Task::none(),
+                };
                 let plugins = self.apply_plugins(plugins);
                 // Полоса сверху при запуске тоже встаёт сразу.
                 self.strip = anim::settled(self.plugins.title_shown(), anim::PANEL);
@@ -1632,10 +1650,11 @@ impl App {
                         history,
                         check,
                         whats_new,
+                        offline,
                         self.refresh_size(),
                     ]);
                 }
-                return Task::batch([plugins, tray, history, check, whats_new]);
+                return Task::batch([plugins, tray, history, check, whats_new, offline]);
             }
             Message::SetSyncEnabled(on) => {
                 self.sync_cfg.enabled = Some(on);
@@ -1797,6 +1816,28 @@ impl App {
                     ..self.prefs
                 };
                 return self.change_prefs(prefs);
+            }
+            Message::SetOffline(offline) => {
+                return self.change_prefs(Prefs {
+                    offline,
+                    ..self.prefs
+                });
+            }
+            Message::ClearOffline => {
+                self.close_dialog();
+                let clear = match &mut self.screen {
+                    Screen::Main(library) => library.offline_clear().map(Message::Library),
+                    _ => Task::none(),
+                };
+                // Иначе всё скачается снова.
+                let save = self.change_prefs(Prefs {
+                    offline: crate::offline::Prefs {
+                        liked: false,
+                        ..self.prefs.offline
+                    },
+                    ..self.prefs
+                });
+                return Task::batch([clear, save]);
             }
             Message::ToggleVisualizer => {
                 let prefs = Prefs {
@@ -2113,6 +2154,12 @@ impl App {
     fn change_prefs(&mut self, prefs: Prefs) -> Task<Message> {
         let icon = self.prefs.tray_icon;
         self.apply_prefs(prefs);
+        let offline = match &mut self.screen {
+            Screen::Main(library) => library
+                .set_offline_prefs(prefs.offline)
+                .map(Message::Library),
+            _ => Task::none(),
+        };
         let tray = if icon == prefs.tray_icon {
             Task::none()
         } else if prefs.tray_icon {
@@ -2122,7 +2169,7 @@ impl App {
             self.settings.tray = false;
             Task::none()
         };
-        Task::batch([tray, self.save_prefs()])
+        Task::batch([tray, offline, self.save_prefs()])
     }
 
     /// Пишет настройки. Пока идёт запись, новая не начинается: иначе старая
@@ -2870,13 +2917,19 @@ impl App {
         library.set_equalizer(self.eq.settings);
         library.set_wave_settings(self.wave_settings.clone());
         library.set_download_dir(self.download_dir.clone());
+        let offline = library.set_offline_prefs(self.prefs.offline);
         // Окно могло остаться в трее: серия дней его не засчитывает.
         library.listen_minimized(self.paused());
         self.screen = Screen::Main(Box::new(library));
         self.show_whats_new();
         let sync = self.bind_sync();
         let history = self.bind_history_sync();
-        Task::batch([task.map(Message::Library), sync, history])
+        Task::batch([
+            task.map(Message::Library),
+            offline.map(Message::Library),
+            sync,
+            history,
+        ])
     }
 
     /// Общая история прослушиваний: окну нужны данные этого устройства (те

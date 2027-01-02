@@ -676,6 +676,7 @@ pub fn dialog<'a>(
         Dialog::SloplessConsent => slopless_consent(),
         Dialog::ConfirmListenReset => confirm_listen_reset(),
         Dialog::ConfirmListenRestore => confirm_listen_restore(detail.to_owned()),
+        Dialog::ConfirmOfflineClear => confirm_offline_clear(),
         Dialog::WhatsNew => whats_new(window.height),
     };
     // У «Что нового» поля внутри: список идёт до края карточки, и его полоса
@@ -952,6 +953,35 @@ fn confirm_logout<'a>() -> Element<'a, Message> {
                 Some(Icon::Logout),
                 "Выйти",
                 Some(Message::Logout)
+            ),
+            widgets::action(Kind::Secondary, None, "Отмена", Some(Message::CloseDialog)),
+        ]
+        .spacing(12),
+    ]
+    .spacing(16)
+    .padding(Padding::default().top(4))
+    .into()
+}
+
+fn confirm_offline_clear<'a>() -> Element<'a, Message> {
+    column![
+        theme::line(
+            "Удалить всё скачанное?",
+            Style::Title,
+            theme::text_primary()
+        ),
+        theme::label(
+            "Офлайн-копии удалятся с этого компьютера, а скачивание «Мне нравится» \
+             выключится. Файлы, сохранённые в вашу папку, останутся.",
+            Style::Body,
+            theme::text_secondary()
+        ),
+        row![
+            widgets::action(
+                Kind::Danger,
+                None,
+                "Удалить всё",
+                Some(Message::ClearOffline)
             ),
             widgets::action(Kind::Secondary, None, "Отмена", Some(Message::CloseDialog)),
         ]
