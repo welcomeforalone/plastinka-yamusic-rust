@@ -136,6 +136,8 @@ pub(super) struct Together {
     pub address: String,
     pub address_error: Option<String>,
     pub panel: iced::animation::Animation<bool>,
+    /// Когда появился диалог с кодом: ему нужны кадры, пока проявляется.
+    pairing_since: Option<Instant>,
     /// Команды службе: приложение забирает их после каждого сообщения.
     outbox: Vec<Command>,
     epoch: Instant,
@@ -163,6 +165,7 @@ impl Together {
             status: Status::Idle,
             link: None,
             pairing: None,
+            pairing_since: None,
             address: String::new(),
             address_error: None,
             panel: anim::popover(false),
@@ -297,7 +300,15 @@ impl Library {
     }
 
     pub(super) fn together_animating(&self, now: Instant) -> bool {
+        // Диалог с кодом появляется сам, по сети: без кадров окно без фокуса
+        // так и оставило бы его прозрачным. Запас — на то, что виджет начинает
+        // проявляться чуть позже.
         self.together.panel.is_animating(now)
+            || (self.together.pairing.is_some()
+                && self
+                    .together
+                    .pairing_since
+                    .is_some_and(|since| now.saturating_duration_since(since) < anim::POPOVER * 2))
     }
 
     /// Режимы ведущего для показа ведомому. `None` — мы не ведомые.
@@ -478,6 +489,7 @@ impl Library {
                     code,
                     decided: false,
                 });
+                self.together.pairing_since = Some(Instant::now());
                 // Карточка «Слушать вместе» не остаётся под диалогом.
                 self.close_together_panel();
                 None
@@ -2166,6 +2178,9 @@ mod tests {
             },
         );
         assert!(library.together_pairing_dialog().is_some());
+        // Пока диалог проявляется, нужны кадры и без фокуса.
+        assert!(library.together_animating(Instant::now()));
+        assert!(!library.together_animating(Instant::now() + crate::ui::anim::POPOVER * 3));
         let _ = library.update(Message::Together(Msg::Decide(true)), None);
         assert!(matches!(
             library.together_take().as_slice(),
