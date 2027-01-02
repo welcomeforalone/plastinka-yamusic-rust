@@ -3,8 +3,8 @@
 //! Источник звука кладёт последние отсчёты в отвод ([`Tap`], только
 //! память). На каждом кадре окно берёт копию, считает спектр (БПФ на 2048
 //! отсчётов с окном Ханна), раскладывает его по [`BARS`] полосам в
-//! логарифмической шкале и сглаживает: столбики быстро растут и медленно
-//! опускаются. Нет звука (пауза, конец трека) — столбики плавно опускаются, и
+//! логарифмической шкале, усиливает удары ([`PUNCH`]) и ведёт каждый столбик
+//! пружиной: быстро вверх, мягче вниз. Нет звука (пауза, конец трека) — столбики плавно опускаются, и
 //! кадры больше не нужны.
 
 use std::time::Duration;
@@ -24,10 +24,16 @@ const CEIL_DB: f32 = -12.0;
 /// Наклон: высокие частоты в музыке тише, поднимаем их на столько дБ на
 /// октаву выше 1 кГц.
 const TILT_DB_PER_OCTAVE: f32 = 3.0;
-/// Скорость падения столбика: доля высоты в секунду.
-const FALL_PER_SECOND: f32 = 1.4;
-/// Как быстро столбик догоняет рост (чем больше, тем резче).
-const RISE_RATE: f32 = 28.0;
+/// Частота пружины столбика вверх и вниз (чем больше, тем резче): удар виден
+/// сразу, опадает столбик до половины за шестую долю секунды.
+const RISE: f32 = 45.0;
+const FALL: f32 = 10.0;
+/// За сколько секунд столбик привыкает к громкости своей полосы. Плотная
+/// музыка держит все полосы почти на одной высоте, поэтому видно не столько
+/// громкость, сколько отклонение от привычной.
+const HABIT: f32 = 0.5;
+/// Во сколько раз это отклонение усилено.
+const PUNCH: f32 = 1.8;
 /// Отсчёты старше этого — уже не звук, а пауза или конец.
 const FRESH: Duration = Duration::from_millis(150);
 /// Ниже этой высоты столбик считается опустившимся.
@@ -42,6 +48,10 @@ pub struct Analyzer {
     window_sum: f32,
     twiddles: Vec<(f32, f32)>,
     levels: [f32; BARS],
+    /// Привычная громкость полос, 0..1.
+    habit: [f32; BARS],
+    /// Скорости столбиков, долей высоты в секунду.
+    speeds: [f32; BARS],
     last: Option<Instant>,
     /// Отладочный хук `PLASTINKA_TEST_SPECTRUM`: вместо тишины поддельного
     /// потока — смесь синусов, чтобы столбики было видно.
@@ -73,6 +83,8 @@ impl Default for Analyzer {
             window_sum,
             twiddles,
             levels: [0.0; BARS],
+            habit: [0.0; BARS],
+            speeds: [0.0; BARS],
             last: None,
             #[cfg(debug_assertions)]
             demo: demo_hook().then_some(0),
@@ -98,12 +110,14 @@ impl Analyzer {
             self.fill_demo(rate);
             self.spectrum(rate, &mut targets);
         }
-        for (level, target) in self.levels.iter_mut().zip(targets) {
-            *level = if target > *level {
-                *level + (target - *level) * (dt * RISE_RATE).min(1.0)
-            } else {
-                (*level - dt * FALL_PER_SECOND).max(target)
-            };
+        let adapt = 1.0 - (-dt / HABIT).exp();
+        for (target, habit) in targets.iter_mut().zip(&mut self.habit) {
+            *habit += (*target - *habit) * adapt;
+            *target = punch(*target, *habit);
+        }
+        let targets = blend(&targets);
+        for ((level, speed), target) in self.levels.iter_mut().zip(&mut self.speeds).zip(targets) {
+            (*level, *speed) = spring(*level, *speed, target, dt);
         }
     }
 
@@ -115,6 +129,8 @@ impl Analyzer {
     /// Визуализатор выключили: столбики пропадают сразу.
     pub fn clear(&mut self) {
         self.levels = [0.0; BARS];
+        self.habit = [0.0; BARS];
+        self.speeds = [0.0; BARS];
         self.last = None;
     }
 
@@ -184,6 +200,40 @@ impl Analyzer {
             };
         }
     }
+}
+
+/// Высота столбика по громкости полосы и её привычному уровню: тихое ниже,
+/// всплески выше.
+fn punch(volume: f32, habit: f32) -> f32 {
+    (volume * volume + PUNCH * (volume - habit)).clamp(0.0, 1.0)
+}
+
+/// Чуть сближает соседние столбики, чтобы ряд не рябил.
+fn blend(bands: &[f32; BARS]) -> [f32; BARS] {
+    std::array::from_fn(|i| {
+        let own = bands.get(i).copied().unwrap_or(0.0);
+        let left = i.checked_sub(1).and_then(|i| bands.get(i)).copied();
+        let right = bands.get(i + 1).copied();
+        (left.unwrap_or(own) + 10.0 * own + right.unwrap_or(own)) / 12.0
+    })
+}
+
+/// Шаг пружины без колебаний за `dt` секунд: новая высота и скорость. Решение
+/// точное, поэтому движение не зависит от частоты кадров.
+fn spring(level: f32, speed: f32, target: f32, dt: f32) -> (f32, f32) {
+    // Ещё летит вверх — тормозит жёстко, иначе проскочит цель.
+    let rate = if target > level || speed > 0.0 {
+        RISE
+    } else {
+        FALL
+    };
+    let away = level - target;
+    let push = (speed + rate * away) * dt;
+    let decay = (-rate * dt).exp();
+    (
+        (target + (away + push) * decay).clamp(0.0, 1.0),
+        (speed - rate * push) * decay,
+    )
 }
 
 /// Быстрое преобразование Фурье по основанию 2 на месте. Длина — степень
@@ -297,6 +347,43 @@ mod tests {
             analyzer.frame(None, later + Duration::from_millis(16 * frame));
         }
         assert!(!analyzer.moving());
+    }
+
+    #[test]
+    fn bars_fall_softly_at_any_frame_rate() {
+        let fall = |frames: u16, seconds: f32| {
+            let dt = seconds / f32::from(frames);
+            (0..frames).fold((1.0, 0.0), |(level, speed), _| {
+                spring(level, speed, 0.0, dt)
+            })
+        };
+        // Трогается с места мягко, за шестую долю секунды доходит до половины.
+        assert!(fall(2, 0.016).0 > 0.97);
+        let (half, _) = fall(10, 0.167);
+        assert!((0.45..0.55).contains(&half), "{half}");
+        // 30 и 120 кадров в секунду дают одно и то же.
+        assert!((fall(9, 0.3).0 - fall(36, 0.3).0).abs() < 1e-3);
+        assert!(fall(120, 2.0).0 < REST);
+        // Вверх — быстро и без перелёта.
+        let (mut level, mut speed) = (0.0, 0.0);
+        for _ in 0..8 {
+            (level, speed) = spring(level, speed, 0.5, 1.0 / 60.0);
+            assert!(level <= 0.5 + 1e-4);
+        }
+        assert!(level > 0.47, "{level}");
+    }
+
+    /// Уронит: на плотной музыке столбики стоят ровным забором.
+    #[test]
+    fn hits_stand_out_of_a_steady_wall() {
+        // Полоса давно гудит на 0.6; удар поднимает её всего до 0.75.
+        let wall = punch(0.6, 0.6);
+        let hit = punch(0.75, 0.6);
+        assert!((wall - 0.36).abs() < 1e-3, "{wall}");
+        assert!(hit - wall > 2.0 * (0.75 - 0.6), "{hit}");
+        // Сразу после удара столбик проседает ниже обычного.
+        assert!(punch(0.5, 0.6) < wall - 0.2);
+        assert!(punch(0.0, 0.6).abs() < 1e-6);
     }
 
     #[test]
