@@ -269,6 +269,7 @@ class PlaybackService : MediaSessionService() {
 
             /** Очередь доиграна до конца: последний трек закрывается как «доигран». */
             override fun onPlaybackStateChanged(playbackState: Int) {
+                yieldToPlayer()
                 if (playbackState == Player.STATE_ENDED) {
                     Diagnostics.event("очередь доиграна (волна: ${QueueHolder.state.value.isWave})")
                     reportFinish(ended = true)
@@ -277,6 +278,11 @@ class PlaybackService : MediaSessionService() {
                     // Очередь волны кончилась: ждём порцию и переходим к первому новому треку.
                     if (QueueHolder.state.value.isWave) waitForWaveBatch(player)
                 }
+            }
+
+            /** Пока играющий трек буферизуется, новые офлайн-загрузки не начинаются. */
+            private fun yieldToPlayer() {
+                OfflineHolder.onBuffering(player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
             }
 
             /** «Сохранять прослушанное»: зазвучавший трек доигран до конца. */
@@ -304,6 +310,7 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                yieldToPlayer()
                 Diagnostics.event(
                     "плеер: играть $playWhenReady, причина ${playWhenReadyReasonName(reason)}, " +
                         "состояние ${player.playbackState}, приостановка ${player.playbackSuppressionReason}",
@@ -2027,6 +2034,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        OfflineHolder.onBuffering(false)
         Diagnostics.event("служба воспроизведения: остановлена")
         // Очередь на диск до сброса: с неё продолжит кнопка наушников.
         exo?.let { saveSnapshot(it) }

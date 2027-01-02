@@ -39,6 +39,7 @@ import ru.plastinka.data.mergeHistory
 import ru.plastinka.data.recentItems
 import ru.plastinka.data.PlaylistCard
 import ru.plastinka.data.Prefs
+import ru.plastinka.offline.OfflineState
 
 /**
  * Маршруты внутри вкладки «Коллекция». Хаб — корень стека. Данные, нужные для
@@ -47,6 +48,9 @@ import ru.plastinka.data.Prefs
 sealed interface CollectionRoute {
     data object Hub : CollectionRoute
     data object Liked : CollectionRoute
+
+    /** Офлайн-копии. */
+    data object Downloaded : CollectionRoute
     data object Playlists : CollectionRoute
     data object Albums : CollectionRoute
     data object Artists : CollectionRoute
@@ -68,6 +72,7 @@ private const val SEP = "\u0001"
 private fun CollectionRoute.encode(): String = when (this) {
     CollectionRoute.Hub -> "H"
     CollectionRoute.Liked -> "L"
+    CollectionRoute.Downloaded -> "D"
     CollectionRoute.Playlists -> "P"
     CollectionRoute.Albums -> "A"
     CollectionRoute.Artists -> "R"
@@ -85,6 +90,7 @@ private fun decodeRoute(text: String): CollectionRoute? {
     return when (p.firstOrNull()) {
         "H" -> CollectionRoute.Hub
         "L" -> CollectionRoute.Liked
+        "D" -> CollectionRoute.Downloaded
         "P" -> CollectionRoute.Playlists
         "A" -> CollectionRoute.Albums
         "R" -> CollectionRoute.Artists
@@ -172,6 +178,7 @@ fun CollectionTab(
                     onOpen = push,
                 )
                 CollectionRoute.Liked -> LikesTab(library, model, player, onBack = pop)
+                CollectionRoute.Downloaded -> DownloadedScreen(model, player, onBack = pop)
                 CollectionRoute.Playlists -> PlaylistsScreen(
                     model = model,
                     onBack = pop,
@@ -272,9 +279,13 @@ private fun CollectionHub(
     val history by model.history.collectAsStateWithLifecycle()
     val local by ru.plastinka.data.PlayLog.plays.collectAsStateWithLifecycle()
     // Данные обновляются при каждом входе на хаб; история — отдельным запросом.
-    LaunchedEffect(Unit) {
-        model.loadCollection()
-        model.loadHistory()
+    // Без сети остаются только «Мне нравится» и «Скачанное»: остальное сервис не отдаст.
+    val offline = OfflineState.offline
+    LaunchedEffect(offline) {
+        if (!offline) {
+            model.loadCollection()
+            model.loadHistory()
+        }
     }
     val recent = remember(history.days, local, collection.playlists) {
         recentItems(mergeHistory(history.days.orEmpty(), local), collection.playlists.orEmpty())
@@ -296,6 +307,8 @@ private fun CollectionHub(
             onPlay = { player?.playList(library.tracks, "Мне нравится", HistoryContext.Liked) },
         )
         Spacer(Modifier.height(8.dp))
+        DownloadedRow { onOpen(CollectionRoute.Downloaded) }
+        if (offline) return@Column
         HubRow(R.drawable.ic_playlist, "Плейлисты", collection.playlists?.size) {
             onOpen(CollectionRoute.Playlists)
         }

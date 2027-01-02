@@ -338,6 +338,13 @@ private fun MainScreen(library: LibraryUi, model: AppViewModel) {
                             .fillMaxWidth()
                             .padding(horizontal = ISLAND_GAP, vertical = 2.dp)
                             .island(Pl.surface2, Radius.card)
+                            .clickable {
+                                // Всегда в «Коллекцию»: там скачанное.
+                                routeSeq += 1
+                                routeRequest = RouteRequest(CollectionRoute.Downloaded, 2, routeSeq)
+                                selectTab(2)
+                                showPlayer = false
+                            }
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     )

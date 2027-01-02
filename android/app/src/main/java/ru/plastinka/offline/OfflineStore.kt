@@ -14,6 +14,8 @@ class OfflineStore(
     val dir: File,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
+    /** Неизменяемый снимок: читается без замка, меняется только под ним (главный поток не ждёт диск). */
+    @Volatile
     private var index = OfflineIndex()
 
     @Volatile
@@ -55,9 +57,9 @@ class OfflineStore(
         if (saved != index) save()
     }
 
-    @Synchronized
+    /** Пока индекс не прочитан, читает его (не на главном потоке); потом отдаёт снимок без замка. */
     fun snapshot(): OfflineIndex {
-        load()
+        if (!loaded) load()
         return index
     }
 
@@ -136,13 +138,6 @@ class OfflineStore(
             )
         }
         return true
-    }
-
-    /** Поместилась бы копия такой важности и размера (ничего не удаляет). */
-    @Synchronized
-    fun hasRoom(bytes: Long, priority: Priority, capBytes: Long, playingId: String?): Boolean {
-        load()
-        return planEviction(index.entries.values, capBytes, bytes, priority, playingId).fits
     }
 
     // ------------------------------------------------------------ снимок «Мне нравится»

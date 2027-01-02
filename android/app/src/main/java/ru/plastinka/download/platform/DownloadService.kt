@@ -88,7 +88,7 @@ class DownloadService : Service() {
 
     private fun createChannel() {
         getSystemService(NotificationManager::class.java)?.createNotificationChannel(
-            NotificationChannel(CHANNEL, "Скачивание", NotificationManager.IMPORTANCE_LOW).apply { setSound(null, null) },
+            NotificationChannel(CHANNEL, "Сохранение файлами", NotificationManager.IMPORTANCE_LOW).apply { setSound(null, null) },
         )
     }
 
@@ -103,8 +103,8 @@ class DownloadService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_plastinka)
-            .setContentTitle("Скачивание")
-            .setContentText(ui.progress.ifEmpty { "Скачивание…" })
+            .setContentTitle("Сохранение файлами")
+            .setContentText(ui.progress.ifEmpty { "Сохранение…" })
             .setProgress(ui.total.coerceAtLeast(1), ui.done, false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

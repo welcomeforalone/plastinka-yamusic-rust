@@ -38,32 +38,8 @@ import ru.plastinka.playback.currentTrack
 import java.io.File
 import java.util.concurrent.Executors
 
-/** Почему загрузка в офлайн стоит. */
-enum class OfflineBlock(val text: String) {
-    Paused("Загрузка приостановлена"),
-    TimeLimit("Система ограничила время фоновой загрузки. Продолжим при следующем открытии приложения"),
-    NoNetwork("Нет сети: загрузка продолжится, когда она появится"),
-    Wifi("Ждём Wi-Fi"),
-    Backoff("Сервер не отвечает, повторим позже"),
-    DiskLow("На устройстве свободно меньше 1 ГБ"),
-}
-
-/** Что видят настройки и служба. */
-data class OfflineStatus(
-    val used: Long = 0,
-    val count: Int = 0,
-    val running: Int = 0,
-    /** Сколько ещё ждёт загрузки (вместе с идущими). */
-    val pending: Int = 0,
-    val block: OfflineBlock? = null,
-    /** Предел места заполнен: дальше по очереди не качаем. */
-    val full: Boolean = false,
-) {
-    val active: Boolean get() = running > 0
-}
-
 /**
- * Офлайн-копии и очередь их загрузки, один на приложение. Очередь и счётчики трогаются только с
+ * Офлайн-копии и очередь их загрузки, один на приложение. Решения о загрузке принимает [OfflineQueue]; она и задачи трогаются только с
  * главного потока; диск — в своём потоке по порядку, сеть — на `Dispatchers.IO`.
  *
  * Правило 2: копии открыты только аккаунту с подтверждённым Плюсом или с годной записью о
@@ -71,9 +47,6 @@ data class OfflineStatus(
  * ([AccountHolder.uid]). Токен читается только для запросов к API, в журнал идут номера треков.
  */
 object OfflineHolder {
-    private const val PARALLEL = 2
-    private val BACKOFF_MS = longArrayOf(30_000, 60_000, 120_000, 300_000, 600_000, 1_800_000)
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val disk = Executors.newSingleThreadExecutor { r -> Thread(r, "offline-disk").apply { isDaemon = true } }
         .asCoroutineDispatcher()
@@ -92,20 +65,9 @@ object OfflineHolder {
     /** Список получен от сервиса в этом сеансе: изменения сердец правят его. */
     private var likesConfirmed = false
 
+    private val queue = OfflineQueue()
     private val workers = HashMap<String, Job>()
-    private val skip = HashSet<String>()
-    private val refresh = HashSet<String>()
-    private val failures = HashMap<String, Int>()
-    private var failuresInRow = 0
-    private var backoffLevel = 0
-    private var pausedUntil = 0L
     private var resume: Job? = null
-    private var timedOut = false
-    private var diskLow = false
-    private var full = false
-
-    /** Копии этой важности и ниже уже не поместились: не качаем их впустую. */
-    private var roomFloor: Priority? = null
     private var serviceOn = false
 
     fun init(app: PlastinkaApp) {
@@ -171,6 +133,7 @@ object OfflineHolder {
         likesConfirmed = false
         stopWorkers()
         OfflineState.ids = emptySet()
+        OfflineState.tracks = emptyList()
         publish()
     }
 
@@ -190,7 +153,7 @@ object OfflineHolder {
         val current = store ?: return
         likes = tracks
         likesConfirmed = true
-        roomFloor = null
+        queue.roomChanged()
         scope.launch {
             withContext(disk) { if (store === current) current.writeLikes(tracks) }
             reconcileNow()
@@ -209,7 +172,7 @@ object OfflineHolder {
         val next = added + old.filter { it.id in ids }
         if (next.size == old.size && added.isEmpty()) return
         likes = next
-        roomFloor = null
+        queue.roomChanged()
         scope.launch {
             withContext(disk) { if (store === current) current.writeLikes(next.filter { it.sourceTitle.isNotEmpty() }) }
             reconcileNow()
@@ -234,10 +197,38 @@ object OfflineHolder {
         return withContext(disk) { (store?.takeIf { it.dir == dir } ?: OfflineStore(dir)).snapshot().entries.keys }
     }
 
-    /** Все скачанные треки с известными названиями («Перемешать скачанное»). */
-    fun storedTracks(): List<Track> {
-        val current = store?.takeIf { it.loaded } ?: return emptyList()
-        return current.snapshot().entries.values.mapNotNull { it.track }
+    /** Копии без сведений о треке (восстановленный индекс): дозагружаем, когда есть сеть. */
+    fun fillMetadata() {
+        val app = app ?: return
+        val current = store?.takeIf { it.loaded } ?: return
+        if (AccountHolder.uid == null || !NetworkMonitor.state.value.online) return
+        val missing = current.snapshot().entries.values.filter { it.track == null }.map { it.id }
+        if (missing.isEmpty()) return
+        scope.launch {
+            val found = try {
+                withContext(Dispatchers.IO) {
+                    val token = app.tokenStore.load() ?: return@withContext emptyList()
+                    app.api.tracks(token, missing, placeholders = false)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Diagnostics.event("офлайн: сведения о треках не получены: ${e.javaClass.simpleName}")
+                return@launch
+            }
+            if (store !== current || found.isEmpty()) return@launch
+            edit { index ->
+                val filled = found.mapNotNull { track -> index.entries[track.id]?.let { track.id to it.copy(track = track) } }
+                index.copy(entries = index.entries + filled)
+            }
+        }
+    }
+
+    /** Играющий трек буферизуется: новые загрузки ждут (плеер, главный поток). */
+    fun onBuffering(buffering: Boolean) {
+        if (queue.buffering == buffering) return
+        queue.buffering = buffering
+        pump()
     }
 
     // ------------------------------------------------------------ плеер
@@ -256,7 +247,7 @@ object OfflineHolder {
             CopyUse.Stale ->
                 if (NetworkMonitor.state.value.online && AccountHolder.uid != null) {
                     scope.launch {
-                        if (refresh.add(id)) pump()
+                        if (queue.refreshCopy(id)) pump()
                     }
                     null
                 } else {
@@ -301,7 +292,7 @@ object OfflineHolder {
                     }
                 }
             }
-            skip.remove(track.id)
+            queue.retry(track.id)
             reconcileNow()
         }
     }
@@ -352,11 +343,11 @@ object OfflineHolder {
                 }
                 stored
             }
-            skip.remove(track.id)
+            queue.retry(track.id)
             resetHolds()
             if (!stored) {
                 toast(
-                    when (block()) {
+                    when (queue.block(conditions())) {
                         OfflineBlock.Wifi -> "Скачается по Wi-Fi"
                         OfflineBlock.NoNetwork -> "Скачается, когда появится сеть"
                         OfflineBlock.Paused -> "Загрузка приостановлена в «Настройки → Офлайн»"
@@ -371,8 +362,7 @@ object OfflineHolder {
     /** «Удалить из скачанного». Лайк после этого сам не скачивается. */
     fun remove(id: String) {
         workers.remove(id)?.cancel()
-        refresh.remove(id)
-        roomFloor = null
+        queue.remove(id)
         val liked = QueueHolder.likedIds.value.contains(id)
         edit { index ->
             index.copy(
@@ -388,17 +378,14 @@ object OfflineHolder {
         Prefs.changeOfflineLikes(false)
         Prefs.changeOfflinePlayed(false)
         stopWorkers()
-        refresh.clear()
-        roomFloor = null
+        queue.removeAll()
         edit { OfflineIndex() }
     }
 
     /** Настройки офлайна сменились. */
     fun onSettingsChanged() {
-        skip.clear()
-        failures.clear()
-        roomFloor = null
-        resetHolds()
+        resume?.cancel()
+        queue.settingsChanged()
         scope.launch { reconcileNow() }
     }
 
@@ -410,14 +397,14 @@ object OfflineHolder {
 
     /** Приложение снова на экране: лимит времени фоновой службы начался заново. */
     fun onForeground() {
-        if (!timedOut) return
-        timedOut = false
+        if (!queue.timedOut) return
+        queue.timedOut = false
         pump()
     }
 
     /** Лимит времени службы `dataSync` (Android 15) вышел. */
     fun onTimeLimit() {
-        timedOut = true
+        queue.timedOut = true
         pump()
     }
 
@@ -449,79 +436,49 @@ object OfflineHolder {
     }
 
     private fun resetHolds() {
-        pausedUntil = 0
         resume?.cancel()
-        failuresInRow = 0
-        backoffLevel = 0
-        diskLow = false
+        queue.resetHolds()
     }
 
-    private fun block(): OfflineBlock? {
+    private fun conditions(): Conditions {
         val net = NetworkMonitor.state.value
-        return when {
-            Prefs.offlinePaused -> OfflineBlock.Paused
-            timedOut -> OfflineBlock.TimeLimit
-            !net.online -> OfflineBlock.NoNetwork
-            Prefs.offlineWifiOnly && !net.unmetered -> OfflineBlock.Wifi
-            diskLow -> OfflineBlock.DiskLow
-            System.currentTimeMillis() < pausedUntil -> OfflineBlock.Backoff
-            else -> null
-        }
+        return Conditions(Prefs.offlinePaused, Prefs.offlineWifiOnly, net.online, net.unmetered)
     }
 
     private fun stopWorkers() {
         val running = workers.values.toList()
         workers.clear()
+        queue.cancelAll()
         running.forEach { it.cancel() }
     }
 
-    /** Запускает загрузки, пока идёт меньше [PARALLEL], и обновляет состояние. */
+    /** Исполняет решение очереди и обновляет состояние. */
     private fun pump() {
         val current = store
         if (current == null || !current.loaded) {
             publish()
             return
         }
-        if (block() != null) stopWorkers()
-        val index = current.snapshot()
-        val settings = settings()
-        var queue = emptyList<Candidate>()
-        if (AccountHolder.uid != null) queue = candidates(index, likes, settings, skip, refresh)
-        full = false
-        if (block() == null) {
-            for (next in queue) {
-                if (workers.size >= PARALLEL) break
-                if (next.id in workers) continue
-                val manual = Reason.Manual in next.reasons
-                val floor = roomFloor
-                val estimate = if (next.id in refresh) 0 else estimateBytes(next.track?.durationMs, quality())
-                if ((!manual && floor != null && next.priority <= floor) ||
-                    !current.hasRoom(estimate, next.priority, settings.capBytes, playingId())
-                ) {
-                    if (manual) {
-                        dropWanted(next.id, NO_ROOM_TEXT)
-                        continue
-                    }
-                    full = true
-                    break
-                }
-                launch(current, next)
-            }
+        val input = QueueInput(
+            index = current.snapshot(),
+            likes = likes,
+            settings = settings(),
+            quality = quality(),
+            signedIn = AccountHolder.uid != null,
+            playingId = playingId(),
+        )
+        val plan = queue.plan(input, conditions())
+        if (plan.cancelAll) {
+            val running = workers.values.toList()
+            workers.clear()
+            running.forEach { it.cancel() }
         }
-        publish(queue.size)
+        plan.noRoom.forEach { dropWanted(it.id, NO_ROOM_TEXT) }
+        plan.start.forEach { launch(current, it) }
+        publish(plan.queued)
     }
 
     private fun quality() = Prefs.offlineQuality ?: Prefs.quality
-
-    private sealed interface Result {
-        data object Saved : Result
-        data object Skipped : Result
-        data object NoRoom : Result
-        data object DiskLow : Result
-        data object Unauthorized : Result
-        data class Failed(val text: String) : Result
-        data object Dropped : Result
-    }
 
     private fun launch(current: OfflineStore, next: Candidate) {
         var job: Job? = null
@@ -532,7 +489,7 @@ object OfflineHolder {
                 throw e
             } catch (e: Exception) {
                 Diagnostics.event("офлайн: трек ${next.id}: сбой, ${e.javaClass.simpleName}")
-                Result.Failed(e.javaClass.simpleName)
+                DownloadResult.Failed(e.javaClass.simpleName)
             }
             if (workers[next.id] === job) workers.remove(next.id)
             if (store === current) finish(next, result)
@@ -541,21 +498,21 @@ object OfflineHolder {
         job.start()
     }
 
-    private suspend fun download(current: OfflineStore, next: Candidate): Result {
-        val app = app ?: return Result.Dropped
-        if (AccountHolder.uid == null) return Result.Dropped
-        val token = app.tokenStore.load() ?: return Result.Unauthorized
+    private suspend fun download(current: OfflineStore, next: Candidate): DownloadResult {
+        val app = app ?: return DownloadResult.Dropped
+        if (AccountHolder.uid == null) return DownloadResult.Dropped
+        val token = app.tokenStore.load() ?: return DownloadResult.Unauthorized
         val track = next.track?.takeIf { it.sourceTitle.isNotBlank() }
             ?: app.api.tracks(token, listOf(next.id), placeholders = false).firstOrNull()
-            ?: return Result.Skipped
-        if (current.dir.usableSpace < MIN_FREE_BYTES) return Result.DiskLow
+            ?: return DownloadResult.Skipped
+        if (current.dir.usableSpace < MIN_FREE_BYTES) return DownloadResult.DiskLow
         val job = when (val plan = planJob(track, token, app.api, app.fckCensor, app.relink)) {
-            JobPlan.Skipped -> return Result.Skipped
-            is JobPlan.Failed -> return Result.Failed(plan.text)
-            JobPlan.Unauthorized -> return Result.Unauthorized
+            JobPlan.Skipped -> return DownloadResult.Skipped
+            is JobPlan.Failed -> return DownloadResult.Failed(plan.text)
+            JobPlan.Unauthorized -> return DownloadResult.Unauthorized
             is JobPlan.Ready -> plan.job
         }
-        val part = current.partOf(next.id) ?: return Result.Skipped
+        val part = current.partOf(next.id) ?: return DownloadResult.Skipped
         val quality = quality()
         val net = OkHttpDownloadNet(app.api, { app.tokenStore.load() }, quality = { quality })
         try {
@@ -568,10 +525,10 @@ object OfflineHolder {
             val fetched = when (val result = fetcher.fetch(next.id, job.source, sink)) {
                 is Fetched.Ok -> result
                 is Fetched.Stop -> return when (val outcome = result.outcome) {
-                    DownloadOutcome.Skipped -> Result.Skipped
-                    DownloadOutcome.Unauthorized -> Result.Unauthorized
-                    is DownloadOutcome.Failed -> Result.Failed(outcome.text)
-                    else -> Result.Failed("не удалось скачать трек")
+                    DownloadOutcome.Skipped -> DownloadResult.Skipped
+                    DownloadOutcome.Unauthorized -> DownloadResult.Unauthorized
+                    is DownloadOutcome.Failed -> DownloadResult.Failed(outcome.text)
+                    else -> DownloadResult.Failed("не удалось скачать трек")
                 }
             }
             val source = when (val s = job.source) {
@@ -592,8 +549,8 @@ object OfflineHolder {
                 track = track,
             )
             return withContext(disk) {
-                if (store !== current) return@withContext Result.Dropped
-                if (part.parentFile?.usableSpace?.let { it < MIN_FREE_BYTES } == true) return@withContext Result.DiskLow
+                if (store !== current) return@withContext DownloadResult.Dropped
+                if (part.parentFile?.usableSpace?.let { it < MIN_FREE_BYTES } == true) return@withContext DownloadResult.DiskLow
                 // Причины могли измениться, пока качали (нажали «Скачать»).
                 val extra = current.snapshot().wanted[next.id]?.reasons.orEmpty()
                 val done = current.commit(
@@ -602,7 +559,7 @@ object OfflineHolder {
                     settings().capBytes,
                     playingId(),
                 )
-                if (done) Result.Saved else Result.NoRoom
+                if (done) DownloadResult.Saved else DownloadResult.NoRoom
             }
         } finally {
             // Успех переименовал файл; отмена и сбой не оставляют половину.
@@ -624,72 +581,32 @@ object OfflineHolder {
         }
     }
 
-    private fun finish(next: Candidate, result: Result) {
-        val manual = Reason.Manual in next.reasons
-        when (result) {
-            Result.Saved -> {
-                failuresInRow = 0
-                backoffLevel = 0
-                failures.remove(next.id)
-                refresh.remove(next.id)
+    private fun finish(next: Candidate, result: DownloadResult) {
+        val effect = queue.finish(next, result)
+        effect.drop?.let {
+            // Звука нет — свой текст; нет места — из очереди.
+            dropWanted(it.id, effect.toast ?: nothingToDownloadText(listOf(it.track?.displayTitle.orEmpty())))
+        } ?: effect.toast?.let(::toast)
+        if (effect.unauthorized) {
+            stopWorkers()
+            AuthEvents.needRelogin()
+            publish()
+            return
+        }
+        effect.pauseMs?.let { pause ->
+            Diagnostics.event("офлайн: пауза после сбоев, ${pause / 1000} с")
+            resume?.cancel()
+            resume = scope.launch {
+                delay(pause)
+                queue.resume()
+                pump()
             }
-            Result.Skipped -> {
-                skip.add(next.id)
-                refresh.remove(next.id)
-                if (manual) dropWanted(next.id, nothingToDownloadText(listOf(next.track?.displayTitle.orEmpty())))
-            }
-            Result.NoRoom -> {
-                skip.add(next.id)
-                if (manual) {
-                    dropWanted(next.id, NO_ROOM_TEXT)
-                } else {
-                    val floor = roomFloor
-                    if (floor == null || next.priority > floor) roomFloor = next.priority
-                }
-            }
-            Result.DiskLow -> {
-                diskLow = true
-                if (manual) toast("Не хватает места на устройстве")
-            }
-            Result.Unauthorized -> {
-                stopWorkers()
-                AuthEvents.needRelogin()
-                publish()
-                return
-            }
-            is Result.Failed -> failed(next.id, result.text)
-            Result.Dropped -> skip.add(next.id)
         }
         pump()
     }
 
-    /** Сбой загрузки: трек со второй неудачи откладывается, серия сбоев или 429 — растущая пауза. */
-    private fun failed(id: String, text: String) {
-        val count = (failures[id] ?: 0) + 1
-        failures[id] = count
-        if (count >= 2) {
-            skip.add(id)
-            refresh.remove(id)
-        }
-        failuresInRow++
-        if (failuresInRow < 3 && !text.contains("429")) return
-        val pause = BACKOFF_MS.getOrElse(backoffLevel) { BACKOFF_MS.last() }
-        backoffLevel++
-        failuresInRow = 0
-        pausedUntil = System.currentTimeMillis() + pause
-        Diagnostics.event("офлайн: пауза после сбоев, ${pause / 1000} с")
-        resume?.cancel()
-        resume = scope.launch {
-            delay(pause)
-            pausedUntil = 0
-            skip.clear()
-            pump()
-        }
-    }
-
     /** Ручную просьбу выполнить нельзя: убираем из очереди и говорим почему. */
     private fun dropWanted(id: String, reason: String) {
-        skip.add(id)
         toast(reason)
         val current = store ?: return
         scope.launch {
@@ -710,14 +627,17 @@ object OfflineHolder {
     private fun publish(queued: Int = 0) {
         val index = store?.takeIf { it.loaded }?.snapshot()
         OfflineState.ids = index?.entries?.keys.orEmpty().toSet()
+        val tracks = index?.let(::downloadedTracks).orEmpty()
+        OfflineState.tracks = tracks
         val pending = maxOf(queued, workers.size)
         _status.value = OfflineStatus(
             used = index?.usedBytes ?: 0,
             count = index?.entries?.size ?: 0,
             running = workers.size,
             pending = pending,
-            block = if (pending > 0 || Prefs.offlinePaused) block() else null,
-            full = full,
+            block = if (pending > 0 || Prefs.offlinePaused) queue.block(conditions()) else null,
+            full = queue.full,
+            yielding = queue.buffering,
         )
         if (workers.isEmpty()) {
             // Служба останавливается сама, увидев, что загрузок нет.

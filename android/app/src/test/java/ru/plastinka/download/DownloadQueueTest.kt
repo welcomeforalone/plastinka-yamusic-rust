@@ -33,9 +33,9 @@ class DownloadQueueTest {
         queue.skip()
         assertEquals(listOf("a"), queue.startReady())
         assertEquals(2 to 3, queue.counts())
-        assertEquals("Скачивается 3 из 3…", queue.progressText())
+        assertEquals("Сохраняется 3 из 3…", queue.progressText())
         queue.finish(DownloadDone.Saved)
-        assertEquals("Скачано 1, пропущено 2", queue.summary())
+        assertEquals("Сохранено файлами: 1, пропущено: 2", queue.summary())
     }
 
     @Test
@@ -48,7 +48,7 @@ class DownloadQueueTest {
         queue.startReady()
         queue.finish(DownloadDone.Failed, "нет сети")
         queue.finish(DownloadDone.Failed, "другая")
-        assertEquals("Скачано 1, пропущено 1, не удалось 2 трека: нет сети", queue.summary())
+        assertEquals("Сохранено файлами: 1, пропущено: 1, не удалось 2 трека: нет сети", queue.summary())
     }
 
     @Test
@@ -56,7 +56,7 @@ class DownloadQueueTest {
         val queue = DownloadQueue<Int>()
         queue.push(1)
         queue.push(2)
-        assertEquals("Скачивается 1 из 2…", queue.progressText())
+        assertEquals("Сохраняется 1 из 2…", queue.progressText())
     }
 
     @Test
@@ -99,9 +99,9 @@ class DownloadQueueTest {
         assertTrue(queue.startReady().isEmpty())
         queue.finish(DownloadDone.Cancelled)
         assertTrue(queue.isIdle())
-        assertEquals("Скачивание отменено. Скачано 1, пропущено 1", queue.summary())
+        assertEquals("Сохранение отменено. Сохранено файлами: 1, пропущено: 1", queue.summary())
         queue.resetIfIdle()
-        assertEquals("Скачано 0, пропущено 0", queue.summary())
+        assertEquals("Сохранено файлами: 0, пропущено: 0", queue.summary())
     }
 
     @Test

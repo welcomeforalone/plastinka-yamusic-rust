@@ -232,7 +232,7 @@ private fun WaveIdle(
                 if (ru.plastinka.offline.OfflineState.offline) {
                     EmptyState(R.drawable.ic_wave, "Нет сети", "«Моя волна» без сети не играет") {
                         PlButton("Перемешать скачанное", height = 44.dp, icon = R.drawable.ic_shuffle) {
-                            player?.playList(ru.plastinka.offline.OfflineHolder.storedTracks(), "Скачанное", shuffle = true)
+                            player?.playList(ru.plastinka.offline.OfflineState.tracks, "Скачанное", shuffle = true)
                         }
                     }
                 } else if (error != null && !starting) {

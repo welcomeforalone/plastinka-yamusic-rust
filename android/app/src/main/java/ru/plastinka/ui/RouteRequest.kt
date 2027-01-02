@@ -19,6 +19,7 @@ internal fun sameRouteTarget(a: CollectionRoute?, b: CollectionRoute): Boolean =
     a is CollectionRoute.Artist && b is CollectionRoute.Artist -> a.id == b.id
     // Огонёк на «Моей волне» нажали ещё раз: второй экран статистики в стек не кладём.
     a == CollectionRoute.ListenStats && b == CollectionRoute.ListenStats -> true
+    a == CollectionRoute.Downloaded && b == CollectionRoute.Downloaded -> true
     else -> false
 }
 

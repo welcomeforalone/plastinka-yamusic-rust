@@ -75,7 +75,7 @@ fun DownloadsScreen(onBack: () -> Unit) {
     SettingsPageScaffold("Сохранение файлами", onBack) {
         SettingCards {
             SettingCard {
-                SettingHead("Папка для файлов", label ?: "Не выбрана. Выбрать папку предложат при первом «Скачать»")
+                SettingHead("Папка для файлов", label ?: "Не выбрана. Выбрать папку предложат при первом «Сохранить файлом»")
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PlButton("Изменить…", kind = ButtonKind.OnCard, height = 40.dp, onClick = DownloadHolder::requestPick)

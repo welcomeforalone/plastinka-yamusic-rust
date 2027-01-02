@@ -45,7 +45,7 @@ data class DownloadUi(
     val active: Boolean = false,
     val done: Int = 0,
     val total: Int = 0,
-    /** «Скачивается N из M…». */
+    /** «Сохраняется N из M…». */
     val progress: String = "",
     /** Показать выбор папки (один раз на запрос; хост сообщает результат в [DownloadHolder.onPicked]). */
     val askFolder: Boolean = false,
@@ -91,11 +91,11 @@ object DownloadHolder {
 
     // ------------------------------------------------------------ запросы
 
-    /** «Скачать» из меню трека и «Скачать всё». Без Плюса — тост и ничего больше. */
+    /** «Сохранить файлом» из меню трека и «Сохранить всё файлами». Без Плюса — тост и ничего больше. */
     fun request(tracks: List<Track>) {
         val app = app ?: return
         if (AccountHolder.uid == null) {
-            toast("Скачивание доступно только с Плюсом")
+            toast("Сохранение файлами доступно только с Плюсом")
             return
         }
         if (tracks.isEmpty()) return
@@ -182,7 +182,7 @@ object DownloadHolder {
                     DownloadTexts.FOLDER_GONE
                 }
             }
-            if (problem != null) toast("Папка для скачивания недоступна: $problem. Выберите другую")
+            if (problem != null) toast("Папка для файлов недоступна: $problem. Выберите другую")
             act(gate.onChecked(problem == null))
         }
     }

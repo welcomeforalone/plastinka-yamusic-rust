@@ -28,7 +28,7 @@ internal fun tracksWord(count: Int): String {
 
 /**
  * Очередь скачивания: не больше [PARALLEL] треков одновременно, счётчики для строки
- * «Скачивается N из M…» и итога «Скачано N, пропущено K». Порт `queue.rs` десктопа.
+ * «Сохраняется N из M…» и итога «Сохранено файлами: N, пропущено: K». Порт `queue.rs` десктопа.
  * Не потокобезопасна: звать из одного потока (главного).
  */
 class DownloadQueue<T> {
@@ -84,20 +84,20 @@ class DownloadQueue<T> {
     /** Ничего не идёт и не ждёт. */
     fun isIdle(): Boolean = running == 0 && waiting.isEmpty()
 
-    /** Закончено и всего: для «Скачивается N из M». */
+    /** Закончено и всего: для «Сохраняется N из M». */
     fun counts(): Pair<Int, Int> = (saved + existed + skipped + failed) to total
 
-    /** «Скачивается N из M…» (N — номер трека, который идёт). */
+    /** «Сохраняется N из M…» (N — номер трека, который идёт). */
     fun progressText(): String {
         val (done, all) = counts()
-        return "Скачивается ${minOf(done + 1, all)} из $all…"
+        return "Сохраняется ${minOf(done + 1, all)} из $all…"
     }
 
-    /** Итог пачки: «Скачано N, пропущено K» (и ошибки, если были; после отмены — с пометкой). */
+    /** Итог пачки: «Сохранено файлами: N, пропущено: K» (и ошибки, если были; после отмены — с пометкой). */
     fun summary(): String {
         val text = StringBuilder()
-        if (cancelled) text.append("Скачивание отменено. ")
-        text.append("Скачано $saved, пропущено ${existed + skipped}")
+        if (cancelled) text.append("Сохранение отменено. ")
+        text.append("Сохранено файлами: $saved, пропущено: ${existed + skipped}")
         if (failed > 0) {
             text.append(", не удалось $failed ${tracksWord(failed)}")
             firstError?.let { text.append(": ").append(it) }
@@ -126,7 +126,7 @@ class DownloadQueue<T> {
         waiting.clear()
     }
 
-    /** Отмена пользователем: как [clearWaiting], плюс итог «Скачивание отменено…». */
+    /** Отмена пользователем: как [clearWaiting], плюс итог «Сохранение отменено…». */
     fun cancel() {
         clearWaiting()
         cancelled = true
