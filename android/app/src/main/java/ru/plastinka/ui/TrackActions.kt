@@ -148,6 +148,7 @@ fun TrackMoreButton(
             }
             MenuAction.AddToPlaylist -> playlists = true
             MenuAction.SaveFile -> DownloadHolder.request(listOf(track))
+            MenuAction.RemoveDownloaded -> OfflineHolder.remove(track.id)
             MenuAction.ShowLyrics -> {
                 // Играющий трек — экран текста плеера; любой другой — лист с текстом.
                 val playing = QueueHolder.state.value.currentTrack()?.id == track.id
@@ -187,19 +188,20 @@ fun TrackMoreButton(
             fckCensor = Prefs.fckCensor,
             replacementLabel = FckCensor.current?.replacementLabel(track.id),
             stored = track.id in OfflineState.ids,
+            playedOnly = track.id in OfflineState.playedOnly,
         )
         TrackMenuSheet(
             track = track,
             tiles = menuTiles(input),
             entries = menuEntries(input),
-            stored = input.stored,
+            tileRemoves = input.tileRemoves,
             onTile = { tile ->
                 when (tile) {
                     MenuTile.Like -> model?.toggleLike(track)
                     MenuTile.Dislike -> model?.dislikeTrack(track)
                     MenuTile.Share -> sharing = true
                     MenuTile.Download ->
-                        if (input.stored) OfflineHolder.remove(track.id) else OfflineHolder.request(track)
+                        if (input.tileRemoves) OfflineHolder.remove(track.id) else OfflineHolder.request(track)
                 }
             },
             onEntry = perform,
@@ -270,7 +272,7 @@ private fun TrackMenuSheet(
     track: Track,
     tiles: List<MenuTile>,
     entries: List<MenuEntry>,
-    stored: Boolean,
+    tileRemoves: Boolean,
     onTile: (MenuTile) -> Unit,
     onEntry: (MenuAction) -> Unit,
     onDismiss: () -> Unit,
@@ -309,7 +311,7 @@ private fun TrackMenuSheet(
                                 if (isLiked) R.drawable.ic_heart_filled to Pl.accentText else R.drawable.ic_heart to Pl.text
                             MenuTile.Dislike -> R.drawable.ic_dislike to Pl.text
                             MenuTile.Share -> R.drawable.ic_share to Pl.text
-                            MenuTile.Download -> (if (stored) R.drawable.ic_close else R.drawable.ic_download) to Pl.text
+                            MenuTile.Download -> (if (tileRemoves) R.drawable.ic_close else R.drawable.ic_download) to Pl.text
                         }
                         Column(
                             Modifier
@@ -327,7 +329,7 @@ private fun TrackMenuSheet(
                         ) {
                             PlIcon(icon, 22.dp, color)
                             Spacer(Modifier.height(6.dp))
-                            val removes = tile == MenuTile.Download && stored
+                            val removes = tile == MenuTile.Download && tileRemoves
                             PlText(
                                 if (removes) REMOVE_CAPTION else tile.caption,
                                 captions,
@@ -364,6 +366,7 @@ private fun iconOf(action: MenuAction): Int = when (action) {
     MenuAction.WaveByTrack -> R.drawable.ic_radio
     MenuAction.AddToPlaylist -> R.drawable.ic_list_plus
     MenuAction.SaveFile -> R.drawable.ic_download
+    MenuAction.RemoveDownloaded -> R.drawable.ic_close
     MenuAction.ShowLyrics -> R.drawable.ic_lyrics
     MenuAction.GoAlbum -> R.drawable.ic_album
     MenuAction.GoArtist, MenuAction.GoArtists -> R.drawable.ic_artist

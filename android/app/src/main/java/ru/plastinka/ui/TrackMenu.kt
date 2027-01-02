@@ -13,6 +13,7 @@ internal enum class MenuAction {
     WaveByTrack,
     AddToPlaylist,
     SaveFile,
+    RemoveDownloaded,
     ShowLyrics,
     GoAlbum,
     GoArtist,
@@ -45,7 +46,15 @@ internal class MenuInput(
     val replacementLabel: String?,
     /** У трека есть офлайн-копия. */
     val stored: Boolean = false,
-)
+    /** Копия лежит только как прослушанное. */
+    val playedOnly: Boolean = false,
+) {
+    /**
+     * Плитка «Скачать» превращается в «Удалить из скачанного». Прослушанное сначала предлагаем
+     * закрепить: иначе его молча вытеснит предел; удаление такой копии — строкой в списке.
+     */
+    val tileRemoves: Boolean get() = stored && !(playedOnly && signedIn)
+}
 
 /**
  * Плитки верхнего ряда: «Скачать» — только с подтверждённым Плюсом («Удалить из скачанного» есть и
@@ -76,6 +85,9 @@ internal fun menuEntries(input: MenuInput): List<MenuEntry> = buildList {
         add(MenuEntry(MenuAction.AddToPlaylist, "Добавить в плейлист"))
     }
     if (input.signedIn) add(MenuEntry(MenuAction.SaveFile, "Сохранить файлом"))
+    if (input.stored && !input.tileRemoves) {
+        add(MenuEntry(MenuAction.RemoveDownloaded, "Удалить из скачанного"))
+    }
     add(MenuEntry(MenuAction.ShowLyrics, "Показать текст песни"))
     if (input.canNavigate) {
         if (albumRouteOf(track) != null) add(MenuEntry(MenuAction.GoAlbum, "Перейти к альбому"))

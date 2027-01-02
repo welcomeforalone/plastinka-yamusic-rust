@@ -133,6 +133,7 @@ object OfflineHolder {
         likesConfirmed = false
         stopWorkers()
         OfflineState.ids = emptySet()
+        OfflineState.playedOnly = emptySet()
         OfflineState.tracks = emptyList()
         publish()
     }
@@ -345,7 +346,9 @@ object OfflineHolder {
             }
             queue.retry(track.id)
             resetHolds()
-            if (!stored) {
+            if (stored) {
+                toast("Останется в скачанном")
+            } else {
                 toast(
                     when (queue.block(conditions())) {
                         OfflineBlock.Wifi -> "Скачается по Wi-Fi"
@@ -627,6 +630,7 @@ object OfflineHolder {
     private fun publish(queued: Int = 0) {
         val index = store?.takeIf { it.loaded }?.snapshot()
         OfflineState.ids = index?.entries?.keys.orEmpty().toSet()
+        OfflineState.playedOnly = index?.let(::playedOnly).orEmpty()
         val tracks = index?.let(::downloadedTracks).orEmpty()
         OfflineState.tracks = tracks
         val pending = maxOf(queued, workers.size)

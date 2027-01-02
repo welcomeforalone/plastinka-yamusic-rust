@@ -57,6 +57,20 @@ class TrackMenuEntriesTest {
     }
 
     @Test
+    fun listenedCopyIsPinnedByTheTileAndRemovedFromTheList() {
+        fun copy(signedIn: Boolean, playedOnly: Boolean) =
+            MenuInput(track(), true, signedIn, true, false, null, stored = true, playedOnly = playedOnly)
+        val listened = copy(signedIn = true, playedOnly = true)
+        assertFalse(listened.tileRemoves)
+        assertTrue(MenuAction.RemoveDownloaded in actions(listened))
+        // Скачанное вручную или по лайку и любая копия без сети: удаляет сама плитка.
+        for (input in listOf(copy(signedIn = true, playedOnly = false), copy(signedIn = false, playedOnly = true))) {
+            assertTrue(input.tileRemoves)
+            assertFalse(MenuAction.RemoveDownloaded in actions(input))
+        }
+    }
+
+    @Test
     fun uploadedTrackHasNoDislikeWaveOrPlaylist() {
         val uuid = track(id = "0b1d3c5e-1111-2222-3333-444455556666")
         assertFalse(MenuTile.Dislike in menuTiles(input(uuid)))

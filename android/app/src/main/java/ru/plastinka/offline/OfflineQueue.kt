@@ -284,6 +284,11 @@ class OfflineQueue(private val now: () -> Long = System::currentTimeMillis) {
     }
 }
 
+/** Копии, которые держит только прослушивание: «Скачать» в меню закрепляет такую. */
+fun playedOnly(index: OfflineIndex): Set<String> = index.entries.values
+    .filter { it.reasons == setOf(Reason.Played) }
+    .mapTo(HashSet()) { it.id }
+
 /** Скачанное для показа: новые сверху; без сведений о треке — «Трек номер». */
 fun downloadedTracks(index: OfflineIndex): List<Track> = index.entries.values
     .sortedByDescending { it.savedAt }

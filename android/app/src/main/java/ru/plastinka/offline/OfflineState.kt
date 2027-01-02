@@ -14,6 +14,9 @@ object OfflineState {
     /** Номера треков с копией. */
     var ids: Set<String> by mutableStateOf(emptySet())
 
+    /** Из них те, что лежат только как прослушанное: их может вытеснить предел. */
+    var playedOnly: Set<String> by mutableStateOf(emptySet())
+
     /** Скачанное, новые сверху (страница «Скачанное», «Перемешать скачанное»). */
     var tracks: List<Track> by mutableStateOf(emptyList())
 
