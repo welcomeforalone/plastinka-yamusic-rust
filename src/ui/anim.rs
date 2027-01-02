@@ -882,12 +882,27 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Appear<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if self.open
-            && let Some(child) = tree.children.first_mut()
-        {
-            self.content.as_widget_mut().update(
-                child, event, layout, cursor, renderer, clipboard, shell, viewport,
-            );
+        if let Some(child) = tree.children.first_mut() {
+            if self.open {
+                self.content.as_widget_mut().update(
+                    child, event, layout, cursor, renderer, clipboard, shell, viewport,
+                );
+            } else if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+                // Закрытое получает только перерисовку, и тихо: без неё кнопки
+                // iced рисуются недоступными и на время угасания сереют.
+                let mut dropped = Vec::new();
+                let mut muted = Shell::new(&mut dropped);
+                self.content.as_widget_mut().update(
+                    child,
+                    event,
+                    layout,
+                    mouse::Cursor::Unavailable,
+                    renderer,
+                    clipboard,
+                    &mut muted,
+                    viewport,
+                );
+            }
         }
         let AppearState(animation) = tree.state.downcast_ref();
         if let Event::Window(window::Event::RedrawRequested(now)) = event
