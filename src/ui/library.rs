@@ -792,6 +792,8 @@ pub struct Library {
     /// Диалоги меню трека и список «Не нравится».
     tm: track_menu::State,
     replace: Option<Replace>,
+    /// Диалог, который закрыли только что: тает.
+    leaving: Option<track_menu::Leaving>,
     /// Трек, который включили вручную: Slopless его не пропускает.
     chosen: Option<String>,
     /// «Моя волна»: сессия, данные очереди, события обратной связи.
@@ -874,7 +876,7 @@ impl PlayerMotion {
             seek_hover: anim::settled(false, anim::HOVER),
             seek_grab: anim::settled(false, anim::GRAB),
             playing: anim::settled(false, anim::FULLSCREEN),
-            sound_panel: anim::menu(),
+            sound_panel: anim::popover(false),
             volume_panel: Animation::new(false)
                 .duration(VOLUME_PANEL_FADE)
                 .easing(iced::animation::Easing::Linear),
@@ -1124,6 +1126,7 @@ impl Library {
             menu: None,
             tm: track_menu::State::new(),
             replace: None,
+            leaving: None,
             chosen: None,
             wave: Wave::new(),
             lyrics: lyrics::State::new(),
@@ -2306,7 +2309,7 @@ impl Library {
         now: Instant,
         window: iced::Size,
     ) -> Option<Element<'_, App>> {
-        let frame = anim::Popover::menu_at(&self.motion.sound_panel, now);
+        let frame = anim::Popover::at(&self.motion.sound_panel, now);
         if !frame.visible() {
             return None;
         }
@@ -2326,17 +2329,17 @@ impl Library {
         ]
         .align_y(Alignment::Center);
         let place = SoundPlace::new(window, self.sound_anchor);
-        // Появление — как у меню трека и волны: короткий сдвиг от значка без
-        // масштаба, чтобы строки не дрожали.
-        let content = anim::motion(column![header, settings::sound_options(prefs)].spacing(12))
-            .reveal(theme::popover(), frame.content);
+        let content = column![header, settings::sound_options(prefs)].spacing(12);
         let card = container(content)
             .width(place.width)
             .padding(20)
-            .style(move |_| widgets::menu_card(frame));
+            .style(|_| widgets::menu_card());
+        // Появление — как у меню трека и волны: короткий сдвиг от значка без
+        // масштаба, чтобы строки не дрожали.
         let shift = if place.above { 7.0 } else { -7.0 };
-        let card =
-            anim::motion(iced::widget::opaque(card)).offset(0.0, shift * (1.0 - frame.motion));
+        let card = anim::motion(iced::widget::opaque(card))
+            .fade(frame.fade)
+            .offset(0.0, shift * (1.0 - frame.motion));
         let placed = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -3764,28 +3767,26 @@ impl Library {
                     border_color: Color::TRANSPARENT,
                 },
             });
-        let content = anim::motion(
-            column![
-                theme::line(
-                    format!("{percent}%"),
-                    Style::CaptionStrong,
-                    theme::text_secondary()
-                ),
-                slider,
-            ]
-            .spacing(12)
-            .align_x(Alignment::Center),
-        )
-        .reveal(theme::popover(), frame.content);
+        let content = column![
+            theme::line(
+                format!("{percent}%"),
+                Style::CaptionStrong,
+                theme::text_secondary()
+            ),
+            slider,
+        ]
+        .spacing(12)
+        .align_x(Alignment::Center);
         let card = container(content)
             .width(VOLUME_PANEL_WIDTH)
             .height(VOLUME_PANEL_HEIGHT)
             .padding([14.0, 0.0])
             .center_x(VOLUME_PANEL_WIDTH)
-            .style(move |_| widgets::popover_card(frame.shell, 12.0));
+            .style(|_| widgets::popover_card(1.0, 12.0));
         // Панель растёт вверх от значка. Область захвата ползунка неподвижна.
         let shrink = 0.12 * (1.0 - frame.motion);
         let card = anim::motion(card)
+            .fade(frame.fade)
             .offset(0.0, VOLUME_PANEL_HEIGHT * shrink / 2.0)
             .scale(1.0 - shrink);
         // Прозрачная полоса под панелью закрывает зазор до значка: курсор

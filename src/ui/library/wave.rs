@@ -497,7 +497,7 @@ impl Wave {
             source: String::new(),
             settings: WaveSettings::default(),
             seed: None,
-            menu: anim::menu(),
+            menu: anim::popover(false),
             stations: Stations::Idle,
         }
     }
@@ -1784,7 +1784,7 @@ impl Library {
         ]];
         // Под открытыми настройками приглушаем всю страницу, кроме кнопки:
         // край затемнения совпадает с краем фона.
-        let shade = anim::Popover::menu_at(&self.wave.menu, now).motion;
+        let shade = anim::Popover::at(&self.wave.menu, now).fade;
         if shade > 0.0 {
             layers = layers.push(widgets::block(
                 Length::Fill,
@@ -1873,7 +1873,7 @@ impl Library {
         window: iced::Size,
         moment: &Moment,
     ) -> Option<Element<'_, App>> {
-        let frame = anim::Popover::menu_at(&self.wave.menu, now);
+        let frame = anim::Popover::at(&self.wave.menu, now);
         if !frame.visible() || self.section != Section::Wave || !self.stack.is_empty() {
             return None;
         }
@@ -1985,16 +1985,15 @@ impl Library {
                 .direction(scroll::bar(scroll::EDGE))
                 .style(scroll::thin),
         );
-        let content =
-            anim::motion(column![inset(header.into()), groups, inset(footer.into())].spacing(12))
-                .reveal(theme::popover(), frame.content);
+        let content = column![inset(header.into()), groups, inset(footer.into())].spacing(12);
         let card = container(content)
             .width(width)
             .max_height(height)
             .padding([12, 0])
-            .style(move |_| widgets::menu_card(frame));
-        let card =
-            anim::motion(iced::widget::opaque(card)).offset(0.0, -7.0 * (1.0 - frame.motion));
+            .style(|_| widgets::menu_card());
+        let card = anim::motion(iced::widget::opaque(card))
+            .fade(frame.fade)
+            .offset(0.0, -7.0 * (1.0 - frame.motion));
         let placed = container(card)
             .width(Length::Fill)
             .height(Length::Fill)

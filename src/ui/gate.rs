@@ -695,17 +695,13 @@ pub fn dialog<'a>(
     let card = container(stack![body, close].width(Length::Fill))
         .width(f32::min(width, window.width - 2.0 * CARD_GAP))
         .padding(Padding::from([CARD_PAD, side]))
-        .style(move |_| {
-            let mut style = widgets::popover_card(1.0, widgets::RADIUS_XL);
-            style.shadow.color.a *= shown;
-            style
-        });
+        .style(|_| widgets::popover_card(1.0, widgets::RADIUS_XL));
     // Карточка чуть подрастает и проявляется, затемнение густеет.
     let hidden = 1.0 - shown;
     let card = anim::motion(card)
+        .fade(shown)
         .scale(0.96 + 0.04 * shown)
-        .offset(0.0, 8.0 * hidden)
-        .veil(theme::alpha(theme::bg(), hidden), widgets::RADIUS_XL);
+        .offset(0.0, anim::DIALOG_RISE * hidden);
     let scrim = container(opaque(card))
         .center(Length::Fill)
         .style(move |_| container::Style {

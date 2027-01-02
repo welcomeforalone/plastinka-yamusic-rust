@@ -16,6 +16,7 @@ use iced::time::Instant;
 use iced::widget::{column, container, mouse_area, row};
 use iced::{Alignment, Element, Length, Padding, Task};
 
+use super::track_menu::{Closed, Leaving};
 use super::{
     Effect, Lib, Library, Message, PLAYER_HEIGHT, Player, Repeat, SOUND_PANEL_MARGIN, anim, plugins,
 };
@@ -312,7 +313,7 @@ impl Library {
     fn together_reset(&mut self) {
         let was_follower = self.together.follower();
         self.together.link = None;
-        self.together.pairing = None;
+        self.close_pairing();
         self.together.status = Status::Idle;
         self.together.base = None;
         self.together.devices.clear();
@@ -437,7 +438,7 @@ impl Library {
                         pairing.decided = true;
                     }
                 } else {
-                    self.together.pairing = None;
+                    self.close_pairing();
                     self.together.status = Status::Idle;
                 }
                 None
@@ -482,7 +483,7 @@ impl Library {
                 None
             }
             Event::Paired { peer, .. } => {
-                self.together.pairing = None;
+                self.close_pairing();
                 let device = PairedDevice {
                     id: peer.id,
                     name: peer.name,
@@ -530,7 +531,7 @@ impl Library {
                 Some(Effect::Toast(text))
             }
             Event::Failed { text } => {
-                self.together.pairing = None;
+                self.close_pairing();
                 self.together.status = Status::Idle;
                 self.together.last_failure = Some(text.clone());
                 Some(Effect::Toast(text))
@@ -681,7 +682,7 @@ impl Library {
             return;
         };
         self.together.status = Status::Idle;
-        self.together.pairing = None;
+        self.close_pairing();
         self.together.last_failure = None;
         // Восстановленная связь: ведущий — каким он был до обрыва.
         let owner = match self.together.kept_owner.take() {
@@ -1095,15 +1096,15 @@ impl Library {
             ),
         ]
         .align_y(Alignment::Center);
-        let content = anim::motion(column![header, self.together_body()].spacing(12))
-            .reveal(theme::popover(), frame.content);
+        let content = column![header, self.together_body()].spacing(12);
         let card = container(content)
             .width(Length::Fill)
             .max_width(PANEL_WIDTH)
             .padding(20)
-            .style(move |_| widgets::popover_card(frame.shell, widgets::RADIUS_XL));
+            .style(|_| widgets::popover_card(1.0, widgets::RADIUS_XL));
         let hidden = 1.0 - frame.motion;
         let card = anim::motion(iced::widget::opaque(card))
+            .fade(frame.fade)
             .offset(0.0, 12.0 * hidden)
             .scale(0.97 + 0.03 * frame.motion);
         let placed = container(card)
@@ -1245,11 +1246,24 @@ impl Library {
         list.into()
     }
 
+    fn close_pairing(&mut self) {
+        if let Some(pairing) = self.together.pairing.take() {
+            self.leaving = Some(Leaving::now(Closed::Pairing(pairing)));
+        }
+    }
+
     /// Диалог сопряжения: код и «Коды совпадают». `None` — кода нет.
     /// Вид как у остальных диалогов окна (выход из аккаунта, сброс
     /// настроек): заголовок слева, крестик справа, текст, кнопки слева.
     pub fn together_pairing_dialog(&self) -> Option<Element<'_, App>> {
-        let pairing = self.together.pairing.as_ref()?;
+        let (pairing, open) = match (&self.together.pairing, &self.leaving) {
+            (Some(pairing), _) => (pairing, true),
+            (None, Some(leaving)) => match &leaving.what {
+                Closed::Pairing(pairing) => (pairing, false),
+                _ => return None,
+            },
+            (None, None) => return None,
+        };
         let cancel = || Some(Lib(Message::Together(Msg::Decide(false))));
         // После «Коды совпадают» ждём второе устройство: остаётся только «Отмена».
         let text = if pairing.decided {
@@ -1304,13 +1318,19 @@ impl Library {
             .width(460)
             .padding(24)
             .style(|_| widgets::popover_card(1.0, widgets::RADIUS_XL));
-        let scrim = container(iced::widget::opaque(card))
-            .center(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(theme::scrim().into()),
-                ..container::Style::default()
-            });
-        Some(iced::widget::opaque(mouse_area(scrim)))
+        let scrim = container(
+            anim::appear(iced::widget::opaque(card))
+                .open(open)
+                .rise(anim::DIALOG_RISE),
+        )
+        .center(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(theme::scrim().into()),
+            ..container::Style::default()
+        });
+        Some(iced::widget::opaque(
+            anim::appear(mouse_area(scrim)).open(open),
+        ))
     }
 }
 
@@ -2155,6 +2175,9 @@ mod tests {
         assert!(library.together.pairing.as_ref().is_some_and(|p| p.decided));
         // «Отмена» после своего «да» обрывает подключение и закрывает диалог.
         let _ = library.update(Message::Together(Msg::Decide(false)), None);
+        // Диалог ещё тает, но кода уже нет.
+        assert!(library.together.pairing.is_none());
+        library.finish_menu_transition(Instant::now() + crate::ui::anim::POPOVER);
         assert!(library.together_pairing_dialog().is_none());
         assert!(matches!(
             library.together_take().as_slice(),
@@ -2170,6 +2193,9 @@ mod tests {
             },
         );
         let _ = library.update(Message::Together(Msg::Decide(false)), None);
+        // Диалог ещё тает, но кода уже нет.
+        assert!(library.together.pairing.is_none());
+        library.finish_menu_transition(Instant::now() + crate::ui::anim::POPOVER);
         assert!(library.together_pairing_dialog().is_none());
         assert!(matches!(
             library.together_take().as_slice(),

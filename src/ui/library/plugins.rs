@@ -15,6 +15,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Border, Color, Element, Length, Point, Size, Task};
 
+use super::track_menu::{Closed, Leaving};
 use super::{App, Effect, Lib, Library, Message, START_SECTION, Section};
 use crate::api::{self, AlbumCard, ArtistRef, Found, SearchKind, Track};
 use crate::player::{Command, Sound};
@@ -320,7 +321,7 @@ impl Library {
             self.menu = None;
         }
         if !settings.fckcensor {
-            self.replace = None;
+            self.close_replace();
         }
         if before.listen_time != settings.listen_time {
             tasks.push(self.listen_settings(settings.listen_time));
@@ -673,23 +674,24 @@ impl Library {
                 None
             }
             Msg::ReplacePick(chosen) => {
-                let Some(replace) = self.replace.take() else {
+                let Some(id) = self.replace.as_ref().map(|r| r.track.id.clone()) else {
                     return (Task::none(), None);
                 };
+                self.close_replace();
                 let label = format!("{} — {}", chosen.artists_text(), chosen.display_title());
-                let effect = self.set_replacement(&replace.track.id, Replacement::track(&chosen));
+                let effect = self.set_replacement(&id, Replacement::track(&chosen));
                 return (
                     self.save_replacements(),
                     effect.or(Some(Effect::Toast(format!("Звук заменён: {label}")))),
                 );
             }
             Msg::CloseReplace => {
-                self.replace = None;
+                self.close_replace();
                 None
             }
             Msg::PickFile(track) => {
                 self.menu = None;
-                self.replace = None;
+                self.close_replace();
                 let id = track.id.clone();
                 let title = format!("Свой файл для «{}»", self.shown(&track).display_title());
                 return (
@@ -916,7 +918,7 @@ impl Library {
 
     /// Esc: закрыть меню, диалог меню или диалог замены. `false` — их не было.
     pub fn close_overlay(&mut self) -> bool {
-        if self.replace.take().is_some() || self.tm.dialog.take().is_some() {
+        if self.close_replace() || self.close_menu_dialog() {
             return true;
         }
         self.close_track_menu()
@@ -935,12 +937,29 @@ impl Library {
         turn: f32,
     ) -> Option<Element<'a, App>> {
         if let Some(replace) = &self.replace {
-            return Some(self.replace_view(replace));
+            return Some(self.replace_view(replace, true));
         }
         self.track_menu_overlay(now, window, covers, turn)
+            .or_else(|| match &self.leaving.as_ref()?.what {
+                Closed::Menu(dialog) => {
+                    Some(self.menu_dialog_view(dialog, false, window, covers, turn))
+                }
+                Closed::Replace(replace) => Some(self.replace_view(replace, false)),
+                Closed::Pairing(_) => None,
+            })
     }
 
-    fn replace_view<'a>(&'a self, replace: &'a Replace) -> Element<'a, App> {
+    /// Закрывает диалог замены. `false` — его не было.
+    fn close_replace(&mut self) -> bool {
+        let replace = self.replace.take();
+        let open = replace.is_some();
+        if let Some(replace) = replace {
+            self.leaving = Some(Leaving::now(Closed::Replace(replace)));
+        }
+        open
+    }
+
+    fn replace_view<'a>(&'a self, replace: &'a Replace, open: bool) -> Element<'a, App> {
         let shown = self.shown(&replace.track);
         let input = text_input(
             "Название трека или ссылка на music.yandex.ru",
@@ -999,13 +1018,17 @@ impl Library {
             .width(560)
             .padding(24)
             .style(|_| widgets::popover_card(1.0, widgets::RADIUS_XL));
-        let scrim = container(opaque(card))
-            .center(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(theme::scrim().into()),
-                ..container::Style::default()
-            });
-        opaque(mouse_area(scrim).on_press(Lib(plugin(Msg::CloseReplace))))
+        let scrim = container(
+            anim::appear(opaque(card))
+                .open(open)
+                .rise(anim::DIALOG_RISE),
+        )
+        .center(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(theme::scrim().into()),
+            ..container::Style::default()
+        });
+        opaque(anim::appear(mouse_area(scrim).on_press(Lib(plugin(Msg::CloseReplace)))).open(open))
     }
 
     // ---------------------------------------------------------- настройки
