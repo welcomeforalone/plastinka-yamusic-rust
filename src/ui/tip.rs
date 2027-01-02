@@ -361,6 +361,15 @@ mod tests {
         assert_eq!(state.wanted(start + DELAY * 3), (true, None));
     }
 
+    /// Уронит: в окне без фокуса подсказка не успевает показаться — после
+    /// ввода перерисовки идут только [`GRACE`](super::super::pause::GRACE).
+    #[test]
+    fn fits_into_the_unfocused_grace() {
+        const {
+            assert!(DELAY.as_millis() + FADE.as_millis() <= super::super::pause::GRACE.as_millis());
+        }
+    }
+
     #[test]
     fn stays_inside_the_window() {
         let window = Size::new(400.0, 300.0);
