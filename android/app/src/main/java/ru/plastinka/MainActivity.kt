@@ -79,6 +79,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        ru.plastinka.offline.OfflineHolder.onForeground()
         // Возврат на экран: что показывает интерфейс и что в плеере (контроллер мог ещё не собраться).
         Diagnostics.event(
             "экран: виден, " + (PlayerHolder.current?.snapshotLine() ?: "контроллер ещё не готов"),

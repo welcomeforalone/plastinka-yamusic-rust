@@ -40,6 +40,21 @@ class ResumeGateTest {
     }
 
     @Test
+    fun withoutNetworkOnlyStoredCopiesPlay() {
+        assertEquals(
+            ResumeDecision.Play(7, offline = true),
+            resumeDecision(true, true, PlusCheck.Offline(7, 1, hasCopies = true)),
+        )
+        assertTrue(resumeDecision(true, true, PlusCheck.Offline(7, 1, hasCopies = false)) is ResumeDecision.Refuse)
+        assertTrue(resumeDecision(true, true, PlusCheck.ServerError) is ResumeDecision.Refuse)
+        assertTrue(resumeDecision(true, false, PlusCheck.Offline(7, 1, hasCopies = true)) is ResumeDecision.Refuse)
+        assertEquals(2, offlineStart(listOf("a", "b", "c"), 1, setOf("a", "c")))
+        assertEquals(0, offlineStart(listOf("a", "b"), 1, setOf("a")))
+        assertEquals(null, offlineStart(listOf("a"), 0, emptySet()))
+        assertEquals(null, offlineStart(emptyList(), -1, setOf("a")))
+    }
+
+    @Test
     fun everyOtherOutcomeRefusesWithRussianMessage() {
         fun refuse(d: ResumeDecision) = (d as ResumeDecision.Refuse).message
         assertEquals("Нужна подписка Плюс", refuse(resumeDecision(true, true, PlusCheck.NoPlus)))

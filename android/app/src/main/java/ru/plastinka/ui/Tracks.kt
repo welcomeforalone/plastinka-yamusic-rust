@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import ru.plastinka.R
 import ru.plastinka.data.FckCensor
 import ru.plastinka.data.Relink
+import ru.plastinka.offline.OfflineState
 import ru.plastinka.data.Track
 
 /** Длительность `м:сс`. */
@@ -137,7 +138,9 @@ fun TrackRow(
     // Копия недоступного трека: видимые строки просят поиск (`want` сам отсекает лишнее).
     if (!track.available) LaunchedEffect(track.id) { Relink.current?.want(track) }
     val link = trackLink(track)
-    val available = link != RowLink.Gone
+    val stored = track.id in OfflineState.ids
+    // Без сети приглушены все нескачанные; скачанный играет, даже если в каталоге его уже нет.
+    val available = if (OfflineState.offline) stored else link != RowLink.Gone || stored
     val playingRow = current && available
     val ai = rememberIsAi(track)
     val links = rememberTrackLinks(track)
@@ -197,6 +200,7 @@ fun TrackRow(
                     if (ai) AiTag()
                     if (FckCensor.hasReplacement(track.id)) ReplacedTag()
                     LinkTag(link)
+                    if (stored) PlIcon(R.drawable.ic_download, 13.dp, Pl.accentText)
                     PlText(
                         track.artistNames,
                         PlType.secondary,
@@ -273,6 +277,7 @@ enum class RowLink {
 /** Состояние строки трека; чтение идёт через снимок Compose: строка перерисуется, когда копия найдётся. */
 fun trackLink(track: Track): RowLink = when {
     track.available || FckCensor.hasSound(track.id) -> RowLink.Plain
+    Relink.current?.playsItself(track.id) == true -> RowLink.Plain
     Relink.current?.playingCopy(track) != null -> RowLink.Copy
     else -> RowLink.Gone
 }

@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.plastinka.data.AlbumCard
 import ru.plastinka.data.YandexApi
+import ru.plastinka.data.imageUrl
 
 /** Экран альбома: шапка с исполнителем, «Слушать»/«Перемешать» и треки по порядку. */
 @Composable
@@ -38,8 +39,7 @@ fun AlbumScreen(
     val card = details?.card
     val shownTitle = card?.displayTitle ?: title
     val source = ru.plastinka.data.HistoryContext.Album(id, shownTitle)
-    val coverUrl = (card?.coverUri ?: coverUri)?.takeIf { it.contains("%%") }
-        ?.let { "https://${it.replace("%%", "400x400")}" }
+    val coverUrl = imageUrl(card?.coverUri ?: coverUri, "400x400")
     val error = state?.error
     Column(Modifier.fillMaxSize()) {
         BackBar(onBack, DETAIL_BAR_HEIGHT)

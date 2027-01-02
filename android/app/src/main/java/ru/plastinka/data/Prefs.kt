@@ -6,6 +6,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.serialization.json.put
+import ru.plastinka.offline.LIKES_LIMITS
+import ru.plastinka.offline.LIKES_LIMIT_DEFAULT
+import ru.plastinka.offline.PLAYED_LIMITS
+import ru.plastinka.offline.PLAYED_LIMIT_DEFAULT
+import ru.plastinka.offline.SPACE_LIMITS_GB
+import ru.plastinka.offline.SPACE_LIMIT_DEFAULT_GB
 import ru.plastinka.playback.EqControl
 import ru.plastinka.playback.Normalizer
 import ru.plastinka.playback.SpectrumHub
@@ -76,6 +82,7 @@ object Prefs {
     private const val KEY_EQ = "equalizer"
     private const val KEY_FCKCENSOR = "plugin_fckcensor"
     private const val KEY_FCK_EXPLICIT = "plugin_fckcensor_explicit"
+    private const val KEY_FCK_REGION = "plugin_fckcensor_region"
     private const val KEY_SLOPLESS = "plugin_slopless"
     private const val KEY_SLOP_AUTOSKIP = "plugin_slopless_autoskip"
     private const val KEY_SLOP_DISLIKE = "plugin_slopless_dislike"
@@ -103,7 +110,50 @@ object Prefs {
     private const val KEY_SYNC_DELAY = "sync_delay_ms"
     private const val KEY_SYNC_PAIRED = "sync_paired"
 
+    private const val KEY_OFFLINE_LIKES = "offline_likes"
+    private const val KEY_OFFLINE_LIKES_LIMIT = "offline_likes_limit"
+    private const val KEY_OFFLINE_PLAYED = "offline_played"
+    private const val KEY_OFFLINE_PLAYED_LIMIT = "offline_played_limit"
+    private const val KEY_OFFLINE_SPACE = "offline_space_gb"
+    private const val KEY_OFFLINE_QUALITY = "offline_quality"
+    private const val KEY_OFFLINE_WIFI = "offline_wifi_only"
+    private const val KEY_OFFLINE_PAUSED = "offline_paused"
+    private const val KEY_OFFLINE_UID = "offline_uid"
+
     private var store: SharedPreferences? = null
+
+    // Офлайн («Настройки → Офлайн»). «Сбросить всё» эти настройки не трогает: меньший предел
+    // места удалил бы скачанное.
+
+    /** Скачивать «Мне нравится» (по умолчанию выключено). */
+    var offlineLikes by mutableStateOf(false)
+        private set
+
+    /** Сколько лайков держать; 0 — все. */
+    var offlineLikesLimit by mutableStateOf(LIKES_LIMIT_DEFAULT)
+        private set
+
+    /** Сохранять прослушанное (по умолчанию выключено). */
+    var offlinePlayed by mutableStateOf(false)
+        private set
+    var offlinePlayedLimit by mutableStateOf(PLAYED_LIMIT_DEFAULT)
+        private set
+
+    /** Предел места на все копии, ГБ. */
+    var offlineSpaceGb by mutableStateOf(SPACE_LIMIT_DEFAULT_GB)
+        private set
+
+    /** Своё качество копий; `null` — как в плеере. */
+    var offlineQuality by mutableStateOf<AudioQuality?>(null)
+        private set
+    var offlineWifiOnly by mutableStateOf(true)
+        private set
+    var offlinePaused by mutableStateOf(false)
+        private set
+
+    /** Аккаунт, чьи копии лежат на устройстве и чья проверка Плюса запомнена; 0 — нет. */
+    var offlineUid: Long = 0
+        private set
 
     var visualizer by mutableStateOf(true)
         private set
@@ -131,6 +181,10 @@ object Prefs {
 
     /** FckCensor: искать на Яндексе explicit-версию цензурного трека (включено по умолчанию, как на десктопе). */
     var fckExplicit by mutableStateOf(true)
+        private set
+
+    /** FckCensor: дополнять каталог скрытым по региону аккаунта (включено по умолчанию, как на десктопе). */
+    var fckRegion by mutableStateOf(true)
         private set
     var slopless by mutableStateOf(false)
         private set
@@ -250,6 +304,7 @@ object Prefs {
         eq = EqState.fromJson(all[KEY_EQ] as? String)
         fckCensor = bool(KEY_FCKCENSOR, true)
         fckExplicit = bool(KEY_FCK_EXPLICIT, true)
+        fckRegion = bool(KEY_FCK_REGION, true)
         slopless = bool(KEY_SLOPLESS, false)
         slopAutoskip = bool(KEY_SLOP_AUTOSKIP, true)
         slopDislike = bool(KEY_SLOP_DISLIKE, false)
@@ -264,6 +319,15 @@ object Prefs {
         downloadTree = (all[KEY_DOWNLOAD_TREE] as? String)?.takeIf { it.isNotBlank() }
         downloadNotifAsked = bool(KEY_DOWNLOAD_NOTIF_ASKED, false)
         historySync = bool(KEY_HISTORY_SYNC, true)
+        offlineLikes = bool(KEY_OFFLINE_LIKES, false)
+        offlineLikesLimit = (all[KEY_OFFLINE_LIKES_LIMIT] as? Int)?.takeIf { it in LIKES_LIMITS } ?: LIKES_LIMIT_DEFAULT
+        offlinePlayed = bool(KEY_OFFLINE_PLAYED, false)
+        offlinePlayedLimit = (all[KEY_OFFLINE_PLAYED_LIMIT] as? Int)?.takeIf { it in PLAYED_LIMITS } ?: PLAYED_LIMIT_DEFAULT
+        offlineSpaceGb = (all[KEY_OFFLINE_SPACE] as? Int)?.takeIf { it in SPACE_LIMITS_GB } ?: SPACE_LIMIT_DEFAULT_GB
+        offlineQuality = (all[KEY_OFFLINE_QUALITY] as? String)?.let { key -> AudioQuality.entries.firstOrNull { it.key == key } }
+        offlineWifiOnly = bool(KEY_OFFLINE_WIFI, true)
+        offlinePaused = bool(KEY_OFFLINE_PAUSED, false)
+        offlineUid = (all[KEY_OFFLINE_UID] as? Long) ?: 0L
         copyFormat = CopyName.sanitize(all[KEY_COPY_FORMAT] as? String)
         waveSettings = WaveSettings.fromStored(
             all[KEY_WAVE_ACTIVITY] as? String,
@@ -471,6 +535,7 @@ object Prefs {
         changeEq(EqState(custom = eq.custom), save = true)
         if (!fckCensor) changeFckCensor(true)
         if (!fckExplicit) changeFckExplicit(true)
+        if (!fckRegion) changeFckRegion(true)
         if (slopless) changeSlopless(false)
         if (!slopAutoskip) changeSlopAutoskip(true)
         changeSlopDislike(false)
@@ -536,6 +601,12 @@ object Prefs {
         FckCensor.current?.onToggle()
     }
 
+    /** Действует со следующего запроса поиска или страницы. */
+    fun changeFckRegion(on: Boolean) {
+        fckRegion = on
+        store?.edit()?.putBoolean(KEY_FCK_REGION, on)?.apply()
+    }
+
     /** Действует со следующего трека, которому понадобится поиск; играющий доиграет как есть. */
     fun changeFckExplicit(on: Boolean) {
         fckExplicit = on
@@ -577,6 +648,51 @@ object Prefs {
     }
 
     /** Выключение останавливает синхронизацию и стирает кэш чужих журналов, включение запускает полный цикл. */
+    fun changeOfflineLikes(on: Boolean) {
+        offlineLikes = on
+        store?.edit()?.putBoolean(KEY_OFFLINE_LIKES, on)?.apply()
+    }
+
+    fun changeOfflineLikesLimit(limit: Int) {
+        offlineLikesLimit = limit
+        store?.edit()?.putInt(KEY_OFFLINE_LIKES_LIMIT, limit)?.apply()
+    }
+
+    fun changeOfflinePlayed(on: Boolean) {
+        offlinePlayed = on
+        store?.edit()?.putBoolean(KEY_OFFLINE_PLAYED, on)?.apply()
+    }
+
+    fun changeOfflinePlayedLimit(limit: Int) {
+        offlinePlayedLimit = limit
+        store?.edit()?.putInt(KEY_OFFLINE_PLAYED_LIMIT, limit)?.apply()
+    }
+
+    fun changeOfflineSpace(gb: Int) {
+        offlineSpaceGb = gb
+        store?.edit()?.putInt(KEY_OFFLINE_SPACE, gb)?.apply()
+    }
+
+    fun changeOfflineQuality(value: AudioQuality?) {
+        offlineQuality = value
+        store?.edit()?.putOrRemove(KEY_OFFLINE_QUALITY, value?.key)?.apply()
+    }
+
+    fun changeOfflineWifiOnly(on: Boolean) {
+        offlineWifiOnly = on
+        store?.edit()?.putBoolean(KEY_OFFLINE_WIFI, on)?.apply()
+    }
+
+    fun changeOfflinePaused(on: Boolean) {
+        offlinePaused = on
+        store?.edit()?.putBoolean(KEY_OFFLINE_PAUSED, on)?.apply()
+    }
+
+    fun changeOfflineUid(uid: Long) {
+        offlineUid = uid
+        store?.edit()?.putLong(KEY_OFFLINE_UID, uid)?.apply()
+    }
+
     fun changeHistorySync(on: Boolean) {
         historySync = on
         store?.edit()?.putBoolean(KEY_HISTORY_SYNC, on)?.apply()

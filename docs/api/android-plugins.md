@@ -22,7 +22,7 @@
 
 ## 1. FckCensor
 
-`GET https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json`
+`GET https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json`
 
 - Читаем `sources[]`: у каждого источника `tracks{}`, `albums{}` и
   `tracksStorages[]`. Разбор — `data/FckCensorList.kt` (`CensorList.parse`),
@@ -38,7 +38,8 @@
 |---|---|
 | `sources[].tracks{id}.title` | название трека для показа |
 | `sources[].tracks{id}.artists[]` (`id`, `name`) | исполнители для показа; запись без имени пропускается, пустой список — поле не меняется |
-| `sources[].tracks{id}.coverUri` | обложка: шаблон без схемы, с `%%` (`t2.genius.com/unsafe/%%/…`), хост из `avatars.yandex.net`, `avatars.mds.yandex.net`, `t2.genius.com`; иначе остаётся обложка Яндекса |
+| `sources[].tracks{id}.coverUri` | обложка: шаблон без схемы, с `%%` (`t2.genius.com/unsafe/%%/…`), хост из `avatars.yandex.net`, `avatars.mds.yandex.net`, `t2.genius.com`, либо файл самого списка `raw.githubusercontent.com/fcensor-data/…` (без `%%`; путь проверяется после разбора адреса); иначе остаётся обложка Яндекса |
+| номера от 600000000000000, `sources[].albums{id}.releaseDate`, `sources[].artists{id}.__fckCensor.popular`, `trackIds[].durationMs` | треки и альбомы, которых в Яндексе нет: карточки, поиск, страница исполнителя (`data/Restored.kt`, как `src/plugins/restored.rs`) |
 | `sources[].tracks{id}.__fckCensor.audioSourceId` | трек Яндекса, у которого брать звук (обычный поток Яндекса), см. «Звук» |
 | `sources[].albums{id}.title`, `artists[]`, `coverUri` | то же для альбома: карточки, шапка, плитки |
 | `sources[].albums{id}.volumes` | состав альбома: номера треков Яндекса по порядку, диски подряд (элемент — число, строка или объект с `id`); страница альбома показывает их, см. «Состав альбома» |

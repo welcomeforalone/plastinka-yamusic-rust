@@ -359,9 +359,9 @@ class DownloadRunnerTest {
 
     @Test
     fun rangeStartIsParsed() {
-        assertEquals(100L, DownloadRunner.rangeStart("bytes 100-199/1000"))
-        assertNull(DownloadRunner.rangeStart("bytes */1000"))
-        assertNull(DownloadRunner.rangeStart(null))
-        assertNull(DownloadRunner.rangeStart("items 1-2/3"))
+        assertEquals(100L, SoundFetcher.rangeStart("bytes 100-199/1000"))
+        assertNull(SoundFetcher.rangeStart("bytes */1000"))
+        assertNull(SoundFetcher.rangeStart(null))
+        assertNull(SoundFetcher.rangeStart("items 1-2/3"))
     }
 }

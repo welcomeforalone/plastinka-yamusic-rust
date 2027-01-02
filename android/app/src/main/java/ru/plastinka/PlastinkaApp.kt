@@ -4,6 +4,7 @@ import android.app.Application
 import ru.plastinka.data.FckCensor
 import ru.plastinka.data.TokenStore
 import ru.plastinka.data.YandexApi
+import ru.plastinka.data.playable
 
 class PlastinkaApp : Application() {
     lateinit var tokenStore: TokenStore
@@ -12,6 +13,22 @@ class PlastinkaApp : Application() {
         private set
     lateinit var fckCensor: FckCensor
         private set
+
+    /** Каталог, дополненный скрытым по региону аккаунта. */
+    val catalog: ru.plastinka.data.RegionCatalog by lazy {
+        ru.plastinka.data.RegionCatalog(
+            api,
+            YandexApi(ru.plastinka.data.RegionCatalog.guestHttp(http)),
+            enabled = {
+                FckCensor.enabled && ru.plastinka.data.Prefs.fckRegion &&
+                    ru.plastinka.offline.NetworkMonitor.state.value.online && !ru.plastinka.offline.OfflineState.offline
+            },
+            // Правило 2: ссылку на звук просим только с подтверждённым Плюсом.
+            playable = { token, id ->
+                if (ru.plastinka.playback.AccountHolder.uid == null) null else api.playable(token, id)
+            },
+        )
+    }
 
     /** Slopless: метки ИИ-треков (работает, только если плагин включён). */
     lateinit var slopless: ru.plastinka.data.Slopless
@@ -33,8 +50,8 @@ class PlastinkaApp : Application() {
     }
 
     /**
-     * Звук на диске быть не должен (правило проекта: только потоковое
-     * воспроизведение). Прежняя версия складывала треки в `filesDir/tracks`:
+     * Прежняя версия складывала треки в `filesDir/tracks` без ведома пользователя
+     * (теперь копии лежат только в `filesDir/offline` и видны в настройках):
      * один раз в фоне удаляем этот каталог со всем содержимым. Сбой удаления
      * не страшен.
      */
@@ -77,6 +94,12 @@ class PlastinkaApp : Application() {
         ru.plastinka.data.UpdateHolder.init(this, http)
         // Скачивание треков: очередь живёт вне экрана; без Плюса и после выхода отменяется.
         ru.plastinka.download.platform.DownloadHolder.init(this)
+        // Офлайн: сеть, копии и запись о проверке Плюса.
+        ru.plastinka.offline.NetworkMonitor.init(this)
+        // Местные сердца читаются раньше офлайна: по ним он решает, что считать лайком.
+        ru.plastinka.playback.LocalLikesHolder.init(this)
+        ru.plastinka.offline.OfflineHolder.init(this)
+        ru.plastinka.offline.OfflineGate.init(this)
         sync = ru.plastinka.sync.SyncRuntime(this).also { it.attach() }
         ru.plastinka.data.PlayLog.init(this)
         // Учёт времени прослушивания: настройки уже загружены.

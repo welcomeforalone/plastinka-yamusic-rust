@@ -75,7 +75,7 @@ sealed interface SoundSource {
 }
 
 sealed interface LinkResult {
-    data class Url(val url: String, val codec: String?) : LinkResult
+    data class Url(val url: String, val codec: String?, val kbps: Int = 0) : LinkResult
     data object Unavailable : LinkResult
     data object Unauthorized : LinkResult
 

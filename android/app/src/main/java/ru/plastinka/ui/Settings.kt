@@ -75,6 +75,7 @@ fun SettingsScreen(library: LibraryUi, model: AppViewModel) {
             )
             SettingsPage.Appearance -> AppearanceScreen(onBack = back)
             SettingsPage.Sound -> SoundScreen(onBack = back)
+            SettingsPage.Offline -> OfflineScreen(onBack = back)
             SettingsPage.Downloads -> DownloadsScreen(onBack = back)
             SettingsPage.Equalizer -> EqualizerScreen(onBack = back)
             SettingsPage.Lyrics -> LyricsSettingsScreen(onBack = back)
@@ -131,7 +132,16 @@ private fun SettingsMain(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(8.dp).background(Pl.growth, CircleShape))
                             Spacer(Modifier.width(6.dp))
-                            PlText(plusLine(library.account?.plus ?: PlusDetails()), PlType.secondary, Pl.text2, maxLines = 2)
+                            PlText(
+                                if (ru.plastinka.offline.OfflineState.passMode) {
+                                    "Без сети"
+                                } else {
+                                    plusLine(library.account?.plus ?: PlusDetails())
+                                },
+                                PlType.secondary,
+                                Pl.text2,
+                                maxLines = 2,
+                            )
                         }
                     }
                     Spacer(Modifier.width(12.dp))
@@ -156,7 +166,10 @@ private fun SettingsMain(
                 "Текст песни",
                 lyricsSummary(Prefs.lyricsLrclib, Prefs.lyricsGenius),
             ) { onOpen(SettingsPage.Lyrics) }
-            SettingsRow(R.drawable.ic_download, "Скачивание", rememberDownloadFolderLabel() ?: "Папка не выбрана") {
+            SettingsRow(R.drawable.ic_download, "Офлайн", "Треки для прослушивания без сети") {
+                onOpen(SettingsPage.Offline)
+            }
+            SettingsRow(R.drawable.ic_download, "Сохранение файлами", rememberDownloadFolderLabel() ?: "Папка не выбрана") {
                 onOpen(SettingsPage.Downloads)
             }
         }

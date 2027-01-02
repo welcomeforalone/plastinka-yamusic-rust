@@ -6,6 +6,7 @@ import ru.plastinka.data.FckCensor
 import ru.plastinka.data.Relink
 import ru.plastinka.data.Track
 import ru.plastinka.data.YandexApi
+import ru.plastinka.data.ownTrack
 import ru.plastinka.download.DownloadJob
 import ru.plastinka.download.DownloadName
 import ru.plastinka.download.SoundChoice
@@ -39,6 +40,8 @@ suspend fun planJob(
     relink: Relink,
 ): JobPlan {
     if (token == null) return JobPlan.Unauthorized
+    // Трек из списка без плагина звука не имеет.
+    if (ownTrack(track.id) && !FckCensor.enabled) return JobPlan.Skipped
     return withContext(Dispatchers.IO) {
         val sound = fck.soundForDownload(api, token, track.id, track)
         when (val choice = chooseSource(sound, track, relink::copyOf, relink::lookupBlocking)) {

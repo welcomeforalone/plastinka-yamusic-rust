@@ -8,6 +8,7 @@ import androidx.compose.ui.platform.LocalContext
 import ru.plastinka.data.HistoryContext
 import ru.plastinka.data.Relink
 import ru.plastinka.data.Track
+import ru.plastinka.offline.OfflineState
 import ru.plastinka.playback.QueueHolder
 import ru.plastinka.sync.PlayRole
 import ru.plastinka.sync.SyncPlayBridge
@@ -20,7 +21,12 @@ const val TRACK_UNAVAILABLE_HINT = "Трек недоступен: его убр
  * копию ещё не искали, и сервис найдёт её перед воспроизведением. Единый фильтр для
  * [PlayerController.playQueue] и [planListTap]; читает снимок Compose (состояние поиска копий).
  */
-internal fun isQueueable(track: Track): Boolean = track.playable || Relink.current?.worthQueueing(track) == true
+internal fun isQueueable(track: Track): Boolean {
+    val stored = track.id in OfflineState.ids
+    // Без сети в очередь идут только скачанные.
+    if (OfflineState.offline) return stored
+    return stored || track.playable || Relink.current?.worthQueueing(track) == true
+}
 
 /** Что делает нажатие на строку трека в списке. */
 internal sealed interface ListTap {
@@ -87,7 +93,8 @@ internal fun PlayerController.playFromList(
         ListTap.Toggle -> toggle()
         is ListTap.Seek -> playIndex(tap.index)
         ListTap.Replace -> playQueue(tracks, index, title, source = source, exact = true)
-        ListTap.Unavailable -> Toast.makeText(context.applicationContext, TRACK_UNAVAILABLE_HINT, Toast.LENGTH_LONG).show()
+        ListTap.Unavailable ->
+            Toast.makeText(context.applicationContext, unavailableHint(), Toast.LENGTH_LONG).show()
     }
 }
 
@@ -129,9 +136,12 @@ internal fun PlayerController.playFromHistory(context: Context, item: Track) {
         HistoryTap.Replace ->
             playQueue(listOf(item), 0, "История", source = HistoryContext.History, exact = true)
         HistoryTap.Unavailable ->
-            Toast.makeText(context.applicationContext, TRACK_UNAVAILABLE_HINT, Toast.LENGTH_LONG).show()
+            Toast.makeText(context.applicationContext, unavailableHint(), Toast.LENGTH_LONG).show()
     }
 }
+
+private fun unavailableHint(): String =
+    if (OfflineState.offline) "Без сети играют только скачанные треки" else TRACK_UNAVAILABLE_HINT
 
 /** Обработчик нажатия на строку списка для экрана: `player` может быть `null` (плеер ещё не готов). */
 @Composable

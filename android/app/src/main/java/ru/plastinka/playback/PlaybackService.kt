@@ -46,6 +46,12 @@ import ru.plastinka.data.Prefs
 import ru.plastinka.data.StreamResult
 import ru.plastinka.data.Track
 import ru.plastinka.data.TrackUris
+import ru.plastinka.data.ownTrack
+import ru.plastinka.offline.DIRECT_SOURCE
+import ru.plastinka.offline.NetworkMonitor
+import ru.plastinka.offline.OfflineGate
+import ru.plastinka.offline.OfflineHolder
+import ru.plastinka.offline.OfflineState
 import ru.plastinka.sync.LinkState
 import ru.plastinka.sync.PlayerSnap
 import ru.plastinka.sync.SyncPlayBridge
@@ -198,21 +204,22 @@ class PlaybackService : MediaSessionService() {
         QueueHolder.clear()
         Wave.reset()
 
-        // Источник данных: plastinka://track/<id> решается в сетевой адрес —
-        // сначала FckCensor, потом поток Яндекса. Звук только потоком; единственное
-        // исключение — свой файл из ручной замены FckCensor (чтение, без копирования).
+        // Источник данных: plastinka://track/<id> решается в адрес: сначала офлайн-копия,
+        // затем FckCensor и поток Яндекса. С диска читаются только копии и свой файл из
+        // ручной замены FckCensor (чтение, без копирования).
         val source = androidx.media3.datasource.DataSource.Factory {
             PlastinkaDataSource(
                 this,
                 app.http,
                 app.fckCensor::isReplacementFile,
                 onBadLink = { uri -> TrackUris.trackIdOf(uri)?.let(streamLinks::drop) },
+                isOfflineFile = OfflineHolder::isOfflineFile,
                 resolve = { uri -> resolveUri(uri) },
             )
         }
 
         // Буфер: трек целиком в памяти, как на десктопе (60 с минимум, до 6 минут и 48 МБ).
-        // Только оперативная память: ни SimpleCache, ни файлов (правило 1).
+        // Только оперативная память: ни SimpleCache, ни своих файлов буфера (правило 1).
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(60_000, 360_000, 2_500, 5_000)
             .setTargetBufferBytes(48 * 1024 * 1024)
@@ -263,13 +270,25 @@ class PlaybackService : MediaSessionService() {
 
             /** Очередь доиграна до конца: последний трек закрывается как «доигран». */
             override fun onPlaybackStateChanged(playbackState: Int) {
+                yieldToPlayer()
                 if (playbackState == Player.STATE_ENDED) {
                     Diagnostics.event("очередь доиграна (волна: ${QueueHolder.state.value.isWave})")
                     reportFinish(ended = true)
+                    savePlayed()
                     rememberSounded()
                     // Очередь волны кончилась: ждём порцию и переходим к первому новому треку.
                     if (QueueHolder.state.value.isWave) waitForWaveBatch(player)
                 }
+            }
+
+            /** Пока играющий трек буферизуется, новые офлайн-загрузки не начинаются. */
+            private fun yieldToPlayer() {
+                OfflineHolder.onBuffering(player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
+            }
+
+            /** «Сохранять прослушанное»: зазвучавший трек доигран до конца. */
+            private fun savePlayed() {
+                if (!isSlave) soundedTrack?.let(OfflineHolder::onPlayedToEnd)
             }
 
             /** Зазвучавший трек уходит в историю сеанса (только память); незвучавшие не идут. */
@@ -284,6 +303,7 @@ class PlaybackService : MediaSessionService() {
                 val state = QueueHolder.state.value
                 soundedTrack = state.currentTrack()
                 state.currentTrack()?.let {
+                    OfflineHolder.onSounded(it.id)
                     ru.plastinka.data.PlayLog.record(it, state.context)
                     // Выгрузка в общую историю через минуту (один таймер на все прослушивания).
                     ru.plastinka.datasync.HistorySyncHolder.onPlayRecorded()
@@ -291,6 +311,7 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                yieldToPlayer()
                 Diagnostics.event(
                     "плеер: играть $playWhenReady, причина ${playWhenReadyReasonName(reason)}, " +
                         "состояние ${player.playbackState}, приостановка ${player.playbackSuppressionReason}",
@@ -313,6 +334,11 @@ class PlaybackService : MediaSessionService() {
                 // Пока ждали порцию волны, трек сменился сам или выбран другой: ждать больше нечего.
                 Wave.advanceOnAppend = false
                 // Прежний трек зазвучал и сменился другим: запоминаем для «Недавно играли».
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+                ) {
+                    savePlayed()
+                }
                 rememberSounded()
                 // Звук уже идёт (автопереход к следующему) — пишем сразу, иначе ждём начала звука.
                 // Прежний трек закончился или сменился: сообщаем, сколько сыграно.
@@ -659,7 +685,7 @@ class PlaybackService : MediaSessionService() {
      * удаляется) и для пустой очереди. Главный поток.
      */
     private fun saveSnapshot(player: Player) {
-        if (isSlave || AccountHolder.uid == null) return
+        if (isSlave || (AccountHolder.uid == null && AccountHolder.offlineUid == null)) return
         val state = QueueHolder.state.value
         val playingId = player.currentMediaItem?.mediaId
         val position = if (playingId != null && playingId == state.currentTrack()?.id) player.currentPosition else 0L
@@ -672,7 +698,7 @@ class PlaybackService : MediaSessionService() {
     /** Вернул ли отказ-«ничего не играть» для future продолжения. */
     private class ResumeRefused(reason: String) : Exception(reason)
 
-    /** Проверка Плюса по сети, как при входе (`account/status`). Любой сбой, кроме 401, — «сети нет». */
+    /** Проверка Плюса по сети, как при входе (`account/status`). Без ответа — «сети нет», ошибка сервера — отказ. */
     private suspend fun checkPlus(token: String): PlusCheck {
         val status = withTimeoutOrNull(RESUME_CHECK_TIMEOUT_MS) {
             try {
@@ -681,15 +707,30 @@ class PlaybackService : MediaSessionService() {
                 throw e
             } catch (e: ru.plastinka.data.YandexApi.UnauthorizedException) {
                 return@withTimeoutOrNull e
-            } catch (_: Exception) {
+            } catch (_: java.io.IOException) {
                 null
+            } catch (_: Exception) {
+                PlusCheck.ServerError
             }
         }
         return when (status) {
             null -> PlusCheck.Network
-            is ru.plastinka.data.AccountInfo -> if (status.hasPlus) PlusCheck.Plus(status.uid) else PlusCheck.NoPlus
-            else -> PlusCheck.Unauthorized
+            PlusCheck.ServerError -> PlusCheck.ServerError
+            is ru.plastinka.data.AccountInfo -> {
+                OfflineGate.onStatus(status)
+                if (status.hasPlus) PlusCheck.Plus(status.uid) else PlusCheck.NoPlus
+            }
+            else -> {
+                OfflineGate.forget()
+                PlusCheck.Unauthorized
+            }
         }
+    }
+
+    /** Без сети: годная запись о проверке и копии из сохранённой очереди; иначе — как было. */
+    private suspend fun offlineCheck(snapshot: QueueSnapshot, uid: Long, checkedAt: Long): PlusCheck {
+        val stored = OfflineHolder.idsOf(uid)
+        return PlusCheck.Offline(uid, checkedAt, snapshot.tracks.any { it.id in stored })
     }
 
     /**
@@ -704,14 +745,22 @@ class PlaybackService : MediaSessionService() {
     ) {
         // Из окна подписку уже проверил экран входа: сеть не нужна (см. [trustedPlusCheck]). Главный поток.
         val trusted = trustedPlusCheck(fromWindow, AccountHolder.uid)
+        // Окно уже в режиме без сети: запись о проверке принята экраном.
+        val trustedOffline = AccountHolder.offlineUid?.takeIf { fromWindow && AccountHolder.offlineAllows() }
         scope.launch {
             val snapshot = QueueSnapshotStore.read()
             val token = app.tokenStore.load()
             val check = when {
                 snapshot == null || token == null -> PlusCheck.Skipped
                 trusted != null -> trusted
-                else -> checkPlus(token)
+                else -> {
+                    val pass = if (trustedOffline != null) OfflineGate.pass() else null
+                    val checked = if (pass != null) PlusCheck.Network else checkPlus(token)
+                    val valid = pass ?: if (checked == PlusCheck.Network) OfflineGate.pass() else null
+                    if (valid != null) offlineCheck(snapshot, valid.uid, valid.checkedAt) else checked
+                }
             }
+            val stored = if (check is PlusCheck.Offline) OfflineHolder.idsOf(check.uid) else emptySet()
             val decision = resumeDecision(snapshot != null, token != null, check)
             mainHandler.post {
                 val player = exo
@@ -721,7 +770,7 @@ class PlaybackService : MediaSessionService() {
                     decision is ResumeDecision.Play && snapshot != null && player != null && stale ->
                         onRefused("вход сброшен")
                     decision is ResumeDecision.Play && snapshot != null && player != null -> {
-                        if (trusted == null) ResumeGate.setPlus(true)
+                        if (trusted == null && !decision.offline) ResumeGate.setPlus(true)
                         if (player.mediaItemCount > 0 || isSlave ||
                             (fromWindow && QueueHolder.state.value.tracks.isNotEmpty())
                         ) {
@@ -729,11 +778,22 @@ class PlaybackService : MediaSessionService() {
                             Diagnostics.event("продолжение: в плеере уже есть очередь, снимок не применён")
                             onRefused("очередь уже есть")
                         } else {
-                            if (AccountHolder.uid != decision.uid) AccountHolder.allow(decision.uid)
+                            var restored = snapshot
+                            if (decision.offline && check is PlusCheck.Offline) {
+                                if (AccountHolder.uid != decision.uid) {
+                                    AccountHolder.allowOffline(decision.uid, check.checkedAt)
+                                }
+                                val start = offlineStart(snapshot.tracks.map { it.id }, snapshot.index, stored)
+                                    ?: snapshot.index
+                                if (start != snapshot.index) restored = snapshot.copy(index = start, positionMs = 0)
+                            } else if (AccountHolder.uid != decision.uid) {
+                                AccountHolder.allow(decision.uid)
+                            }
                             Diagnostics.event(
-                                "продолжение: очередь из снимка (${snapshot.tracks.size} треков, волна ${snapshot.isWave})",
+                                "продолжение: очередь из снимка (${snapshot.tracks.size} треков, волна " +
+                                    "${snapshot.isWave}, без сети ${decision.offline})",
                             )
-                            onItems(applyRestore(snapshot))
+                            onItems(applyRestore(restored))
                         }
                     }
                     decision is ResumeDecision.Refuse -> {
@@ -1007,6 +1067,8 @@ class PlaybackService : MediaSessionService() {
         val track = QueueHolder.currentTrack()
         Normalizer.onTrack(
             track?.let { t ->
+                // Играет офлайн-копия: громкость того, что лежит в файле.
+                if (isLocal(streamLinks.get(t.id))) OfflineHolder.loudnessOf(t.id)?.let { return@let it }
                 // Играет копия из другого релиза: её громкость (известна, если искали в этом сеансе).
                 val copy = app.relink.playingCopy(t)
                 if (copy != null) app.relink.copyTrack(copy.id)?.loudness else app.fckCensor.loudnessOf(t)
@@ -1182,6 +1244,16 @@ class PlaybackService : MediaSessionService() {
         val httpText = httpCode?.let { ", HTTP $it" } ?: ""
         Log.w(TAG, "ошибка плеера: трек $failedId, ${error.errorCodeName}, ${failure.kind}$httpText")
         Diagnostics.event("ошибка плеера: трек $failedId, ${error.errorCodeName}, ${failure.kind}$httpText")
+        // Не читается офлайн-копия: удаляем её и играем поток с той же позиции.
+        if (failedId != null && failure.kind != FailKind.Auth && failure.kind != FailKind.Audio &&
+            isLocal(streamLinks.get(failedId))
+        ) {
+            brokenCopies.add(failedId)
+            streamLinks.drop(failedId)
+            OfflineHolder.onBroken(failedId)
+            resumeCurrent(player)
+            return
+        }
         when (failure.kind) {
             FailKind.Auth -> {
                 streamLinks.clear()
@@ -1319,6 +1391,10 @@ class PlaybackService : MediaSessionService() {
         val mode = if (player.repeatMode == Player.REPEAT_MODE_ONE) Player.REPEAT_MODE_OFF else player.repeatMode
         val next = player.currentTimeline.getNextWindowIndex(current, mode, player.shuffleModeEnabled)
         val hasNext = next != C.INDEX_UNSET && next != current
+        if (OfflineState.offline) {
+            skipToStored(player, next, mode)
+            return
+        }
         val total = QueueHolder.state.value.tracks.size
         when {
             hasNext && silentSkips < total -> {
@@ -1336,6 +1412,26 @@ class PlaybackService : MediaSessionService() {
                 player.pause()
             }
         }
+    }
+
+    /** Без сети: сразу к следующему скачанному треку очереди, начиная с [first]. */
+    private fun skipToStored(player: Player, first: Int, mode: Int) {
+        val stored = OfflineState.ids
+        var index = first
+        var steps = 0
+        while (index != C.INDEX_UNSET && index != player.currentMediaItemIndex && steps < player.mediaItemCount) {
+            val id = player.getMediaItemAt(index).mediaId
+            if (id in stored && id !in brokenCopies) {
+                player.seekTo(index, C.TIME_UNSET)
+                player.prepare()
+                player.play()
+                return
+            }
+            index = player.currentTimeline.getNextWindowIndex(index, mode, player.shuffleModeEnabled)
+            steps++
+        }
+        toastLong("Дальше в очереди нет скачанных треков")
+        player.pause()
     }
 
     private fun giveUpOn(player: Player, trackId: String?, reason: String) {
@@ -1563,7 +1659,7 @@ class PlaybackService : MediaSessionService() {
     /** Событие волны: ошибки молча глотаем, как на десктопе; порядок событий сохраняется. */
     private fun feedback(type: String, trackId: Track? = null, played: Double? = null) {
         // Вручную добавленный трек не часть волны: обратной связи за него нет.
-        if (trackId?.userQueued == true) return
+        if (trackId?.userQueued == true || AccountHolder.offlineUid != null) return
         val token = app.tokenStore.load() ?: return
         val session = Wave.session ?: return
         val batchId = Wave.batchId ?: return
@@ -1618,13 +1714,15 @@ class PlaybackService : MediaSessionService() {
 
     /** Ждём порцию: переход к первому новому треку сделает дописывание порции. */
     private fun waitForWaveBatch(player: Player) {
+        // Без сети порции не придут.
+        if (AccountHolder.offlineUid != null) return
         Wave.advanceOnAppend = true
         topUp(player)
     }
 
     /** Впереди меньше трёх треков (или ждём порцию) — просим порцию; сессия протухла — новую. */
     private fun topUp(player: Player) {
-        if (!QueueHolder.state.value.isWave) return
+        if (!QueueHolder.state.value.isWave || AccountHolder.offlineUid != null) return
         val token = app.tokenStore.load() ?: return
         scope.launch {
             // Одна догрузка в полёте: пока идёт эта, она сама перечитывает состояние очереди.
@@ -1660,7 +1758,7 @@ class PlaybackService : MediaSessionService() {
             try {
                 // Треки, добавленные пользователем вручную, в «queue» сервису не отправляем: они не из волны.
                 val queueIds = snap.state.tracks.take(snap.state.current + 1)
-                    .filter { !it.userQueued }.map(app.api::waveTrackId)
+                    .filter { !it.userQueued && !ownTrack(it.id) }.map(app.api::waveTrackId)
                 // Сессии нет (снимок без неё) или восстановленная сессия устарела на сервере (ошибка 4xx, кроме
                 // 401 и 429) — как `unknownSession`: начинаем новую с теми же настройками, без сообщений.
                 val batch = if (snap.session.isNullOrEmpty()) {
@@ -1773,7 +1871,11 @@ class PlaybackService : MediaSessionService() {
      */
     private fun resolve(trackId: String): ResolvedSound {
         // Ссылка закреплена за треком: перемотка и повторы открывают тот же файл.
-        streamLinks.get(trackId)?.let { return it }
+        streamLinks.get(trackId)?.let { pinned ->
+            // Копию могли удалить: тогда решаем заново.
+            val allowed = AccountHolder.uid != null || AccountHolder.offlineAllows()
+            if (!isLocal(pinned) || (allowed && OfflineHolder.fileOf(trackId)?.isFile == true)) return pinned
+        }
         val fresh = resolveFresh(trackId)
         if (fresh is ResolvedSound.Url) streamLinks.put(trackId, fresh)
         return fresh
@@ -1785,6 +1887,15 @@ class PlaybackService : MediaSessionService() {
     private fun resolveFresh(trackId: String): ResolvedSound {
         val token = app.tokenStore.load() ?: return ResolvedSound.Failed(StreamAuthException())
         val queued = QueueHolder.state.value.tracks.firstOrNull { it.id == trackId }
+        localSound(trackId, queued)?.let { return it }
+        // Режим без сети играет только копии: поток по записи о проверке не запрашивается.
+        val passOnly = AccountHolder.offlineUid != null
+        val noNetwork = !NetworkMonitor.state.value.online && OfflineState.ids.isNotEmpty() &&
+            app.fckCensor.decideOffline(trackId, queued) !is FckSound.File
+        if (passOnly || noNetwork) {
+            QualityHolder.clear(trackId)
+            return ResolvedSound.Failed(TrackUnavailableException("нет сети, а трек не скачан", noCopy = true))
+        }
         return when (val sound = app.fckCensor.resolveSound(app.api, token, trackId, queued)) {
             is FckSound.Direct -> {
                 QualityHolder.clear(trackId)
@@ -1802,6 +1913,11 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             is FckSound.Yandex ->
+                if (ownTrack(sound.id)) {
+                    // Трек только из списка, а ссылки нет: плагин выключен или список не получен.
+                    QualityHolder.clear(trackId)
+                    ResolvedSound.Failed(TrackUnavailableException("нет списка FckCensor"))
+                } else
                 // FckCensor ничего не меняет, а трек недоступен: играет его копия из другого релиза.
                 if (sound.id == trackId && queued != null && !queued.available) {
                     relinkedStream(token, queued)
@@ -1812,6 +1928,43 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    /** Копии, которые не прочитались: до конца службы играет поток. */
+    private val brokenCopies: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    private fun isLocal(link: ResolvedSound.Url?): Boolean = link?.url?.startsWith("file:") == true
+
+    /** Офлайн-копия трека вместо потока; `null` — копии нет или она не годится. Поток загрузчика. */
+    private fun localSound(trackId: String, queued: Track?): ResolvedSound.Url? {
+        if (mp3Retry.contains(trackId) || brokenCopies.contains(trackId)) return null
+        // Правило 2: подтверждённый Плюс или годная запись о проверке.
+        if (AccountHolder.uid == null && !AccountHolder.offlineAllows()) return null
+        val entry = OfflineHolder.localCopy(trackId, queued) { app.fckCensor.decideOffline(trackId, it) } ?: return null
+        val file = OfflineHolder.fileOf(trackId) ?: return null
+        // Значок, громкость и отчёты — по тому, что лежит в файле. У копии из другого релиза
+        // это решает Relink, как у потока.
+        if (ownTrack(trackId) || (queued ?: entry.track)?.available != false) {
+            val source = entry.source
+            if (source == DIRECT_SOURCE) {
+                app.fckCensor.rememberOffline(trackId, FckSound.Direct(""))
+            } else if (source.startsWith("yandex:")) {
+                app.fckCensor.rememberOffline(trackId, FckSound.Yandex(source.removePrefix("yandex:")))
+            }
+        }
+        if (entry.codec.isNotEmpty()) QualityHolder.put(trackId, entry.codec, entry.kbps) else QualityHolder.clear(trackId)
+        mainHandler.post { applyNormalization() }
+        return ResolvedSound.Url(android.net.Uri.fromFile(file).toString())
+    }
+
+    /** Плюса больше нет (проверили, когда вернулась сеть): звук останавливается, очередь убирается. */
+    fun stopForNoPlus() {
+        exo?.let {
+            it.stop()
+            it.clearMediaItems()
+        }
+        streamLinks.clear()
+        QueueHolder.clear()
+    }
+
     /**
      * Звук недоступного трека: копия из другого релиза. Известна — играем; нет — поиск, не дольше
      * 10 с (как explicit-поиск FckCensor). Копии нет — трек не играет (дальше обычный пропуск),
@@ -1820,6 +1973,7 @@ class PlaybackService : MediaSessionService() {
     private fun relinkedStream(token: String, track: Track): ResolvedSound {
         app.relink.copyOf(track.id)?.let { return streamOf(token, track.id, it.id) }
         return when (val found = app.relink.lookupBlocking(track)) {
+            Lookup.Playable -> streamOf(token, track.id, track.id)
             is Lookup.Found -> {
                 Diagnostics.event("копия трека ${track.id}: ${found.copy.id}")
                 // Громкость копии стала известна уже после начала трека.
@@ -1887,6 +2041,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        OfflineHolder.onBuffering(false)
         Diagnostics.event("служба воспроизведения: остановлена")
         // Очередь на диск до сброса: с неё продолжит кнопка наушников.
         exo?.let { saveSnapshot(it) }
@@ -2042,9 +2197,9 @@ class PlaybackService : MediaSessionService() {
 
 /**
  * Источник данных плеера: `plastinka://track/<id>` решается в реальный адрес. Звук идёт из сети
- * (OkHttp-источник). Единственное локальное чтение — свой файл из ручной замены FckCensor по
- * `content://`, и только адрес, который есть в сохранённых заменах ([isReplacementFile]); файл
- * читается системным `ContentDataSource` как есть, без копирования и записи.
+ * (OkHttp-источник) или из офлайн-копии ([isOfflineFile]). Ещё один локальный источник — свой файл
+ * из ручной замены FckCensor по `content://`, и только адрес, который есть в сохранённых заменах
+ * ([isReplacementFile]); файл читается системным `ContentDataSource` как есть, без копирования.
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlastinkaDataSource(
@@ -2053,6 +2208,8 @@ class PlastinkaDataSource(
     private val isReplacementFile: (String) -> Boolean,
     /** Ссылка трека `plastinka://` не подошла (протухла или 416): закрепление надо сбросить. */
     private val onBadLink: (String) -> Unit,
+    /** Путь ведёт в хранилище офлайн-копий. */
+    private val isOfflineFile: (String) -> Boolean,
     private val resolve: (String) -> ResolvedSound,
 ) : androidx.media3.datasource.DataSource {
 
@@ -2066,13 +2223,15 @@ class PlastinkaDataSource(
             }
             else -> dataSpec.uri.toString()
         }
-        // Звук только потоком из сети. Исключение — файл замены из сохранённого списка
-        // (`content://`); file:// и любые другие схемы не принимаются.
+        // Звук из сети, из офлайн-копии (`file://` только внутри хранилища копий) или из файла
+        // замены из сохранённого списка (`content://`). Другие адреса не принимаются.
         val source: androidx.media3.datasource.DataSource = when {
             target.startsWith("http://") || target.startsWith("https://") ->
                 OkHttpDataSource.Factory(http)
                     .setUserAgent("Plastinka/0.1 Android")
                     .createDataSource()
+            target.startsWith("file:") && isOfflineFile(android.net.Uri.parse(target).path.orEmpty()) ->
+                androidx.media3.datasource.FileDataSource()
             target.startsWith("content://") && isReplacementFile(target) ->
                 androidx.media3.datasource.ContentDataSource(context)
             else -> throw TrackUnavailableException("звук трека недоступен")

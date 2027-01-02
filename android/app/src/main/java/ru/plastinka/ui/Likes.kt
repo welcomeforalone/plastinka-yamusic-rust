@@ -37,6 +37,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ru.plastinka.R
 import ru.plastinka.data.HistoryContext
 import ru.plastinka.data.TrackFilter
+import ru.plastinka.offline.OfflineState
 import ru.plastinka.playback.QueueHolder
 import ru.plastinka.playback.currentTrack
 
@@ -54,7 +55,12 @@ fun LikesTab(library: LibraryUi, model: AppViewModel, player: PlayerController?,
     val found = remember(tracks, haystacks, query) {
         TrackFilter.matching(haystacks, query)?.mapNotNull { tracks.getOrNull(it) }
     }
-    val shown = found ?: tracks
+    var storedOnly by rememberSaveable { mutableStateOf(false) }
+    val storedIds = OfflineState.ids
+    val hasStored = tracks.any { it.id in storedIds }
+    val shown = (found ?: tracks).let { list ->
+        if (storedOnly && hasStored) list.filter { it.id in storedIds } else list
+    }
 
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
         item { BackBar(onBack, DETAIL_BAR_HEIGHT) }
@@ -92,6 +98,16 @@ fun LikesTab(library: LibraryUi, model: AppViewModel, player: PlayerController?,
             item(key = "search") {
                 SearchField(query, { query = it }, placeholder = "Поиск трека")
                 Spacer(Modifier.height(8.dp))
+            }
+            if (hasStored) {
+                item(key = "stored") {
+                    Segmented(
+                        listOf("Все", "Только скачанные"),
+                        if (storedOnly) 1 else 0,
+                        { storedOnly = it == 1 },
+                        Modifier.padding(start = PAGE_INSET, end = PAGE_INSET, bottom = 8.dp),
+                    )
+                }
             }
             if (shown.isEmpty()) {
                 item(key = "nothing") {
@@ -192,7 +208,7 @@ fun TracksHeader(
     subtitleContent: (@Composable () -> Unit)? = null,
     /** Кнопка в конце ряда (сердце исполнителя); видна и без треков. */
     action: (@Composable () -> Unit)? = null,
-    /** «Скачать всё»; `null` — без неё (исполнитель, нет Плюса). */
+    /** «Сохранить всё файлами»; `null` — без неё (исполнитель, нет Плюса). */
     onDownload: (() -> Unit)? = null,
     /** Описание плейлиста под кнопками. */
     description: String? = null,
@@ -239,12 +255,12 @@ fun HeaderActions(
         if (playable) {
             PlButton("Слушать", Modifier.weight(1f), height = 44.dp, icon = R.drawable.ic_play_filled, onClick = onPlay)
             SquareButton(R.drawable.ic_shuffle, onShuffle, description = "Перемешать")
-            if (onDownload != null) SquareButton(R.drawable.ic_download, onDownload, description = "Скачать всё")
+            if (onDownload != null) SquareButton(R.drawable.ic_download, onDownload, description = "Сохранить всё файлами")
         }
         action?.invoke()
     }
 }
 
-/** «Скачать всё» для списка: только с подтверждённым Плюсом (правило 2) и непустым списком. */
+/** «Сохранить всё файлами» для списка: только с подтверждённым Плюсом (правило 2) и непустым списком. */
 internal fun downloadAllAction(tracks: List<ru.plastinka.data.Track>): (() -> Unit)? =
     if (AccountHolder.uid != null && tracks.isNotEmpty()) ({ DownloadHolder.request(tracks) }) else null

@@ -126,7 +126,7 @@ class LyricsRepository(
      * текст без меток — обычный. Как `yandex` на десктопе.
      */
     private suspend fun fromYandex(trackId: String, hint: LyricsHint?): LyricsResult {
-        if (!YandexApi.isNumericId(trackId)) return LyricsResult.Missing
+        if (!YandexApi.isNumericId(trackId) || ownTrack(trackId)) return LyricsResult.Missing
         val trySynced = hint?.synced ?: true
         val tryPlain = hint?.text ?: true
         if (trySynced) {

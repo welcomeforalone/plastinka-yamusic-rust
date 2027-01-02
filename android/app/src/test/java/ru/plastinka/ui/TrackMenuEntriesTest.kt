@@ -34,7 +34,7 @@ class TrackMenuEntriesTest {
         assertEquals(
             listOf(
                 MenuAction.PlayNext, MenuAction.AddToQueue, MenuAction.WaveByTrack, MenuAction.AddToPlaylist,
-                MenuAction.ShowLyrics, MenuAction.GoAlbum, MenuAction.GoArtist, MenuAction.About, MenuAction.Report,
+                MenuAction.SaveFile, MenuAction.ShowLyrics, MenuAction.GoAlbum, MenuAction.GoArtist, MenuAction.About, MenuAction.Report,
             ),
             actions(input()),
         )
@@ -47,6 +47,27 @@ class TrackMenuEntriesTest {
             menuTiles(input()),
         )
         assertEquals(listOf(MenuTile.Like, MenuTile.Share), menuTiles(input(signedIn = false)))
+    }
+
+    @Test
+    fun storedTrackCanBeRemovedWithoutNetwork() {
+        val offline = MenuInput(track(), true, false, true, false, null, stored = true)
+        assertTrue(MenuTile.Download in menuTiles(offline))
+        assertFalse(MenuAction.SaveFile in actions(offline))
+    }
+
+    @Test
+    fun listenedCopyIsPinnedByTheTileAndRemovedFromTheList() {
+        fun copy(signedIn: Boolean, playedOnly: Boolean) =
+            MenuInput(track(), true, signedIn, true, false, null, stored = true, playedOnly = playedOnly)
+        val listened = copy(signedIn = true, playedOnly = true)
+        assertFalse(listened.tileRemoves)
+        assertTrue(MenuAction.RemoveDownloaded in actions(listened))
+        // Скачанное вручную или по лайку и любая копия без сети: удаляет сама плитка.
+        for (input in listOf(copy(signedIn = true, playedOnly = false), copy(signedIn = false, playedOnly = true))) {
+            assertTrue(input.tileRemoves)
+            assertFalse(MenuAction.RemoveDownloaded in actions(input))
+        }
     }
 
     @Test

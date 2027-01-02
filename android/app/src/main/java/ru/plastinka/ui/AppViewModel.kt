@@ -3,6 +3,7 @@ package ru.plastinka.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import ru.plastinka.Diagnostics
 import ru.plastinka.PlastinkaApp
 import ru.plastinka.data.AccountInfo
@@ -21,6 +23,16 @@ import ru.plastinka.data.Prefs
 import ru.plastinka.data.WaveActivity
 import ru.plastinka.data.WaveSettings
 import ru.plastinka.data.YandexApi
+import ru.plastinka.data.isGone
+import ru.plastinka.data.listedTrack
+import ru.plastinka.data.ownTrack
+import ru.plastinka.data.restoreArtist
+import ru.plastinka.data.restoreArtistTracks
+import ru.plastinka.data.restoreSearch
+import ru.plastinka.playback.LocalLikesHolder
+import ru.plastinka.offline.OfflineGate
+import ru.plastinka.offline.OfflineHolder
+import ru.plastinka.offline.PassRecord
 import ru.plastinka.playback.AuthEvents
 import ru.plastinka.data.SearchKind
 import ru.plastinka.data.Track
@@ -149,7 +161,8 @@ data class SearchSlot(
 
 /** Следующая страница дописывается к списку без повторов (ключи элементов LazyColumn уникальны). */
 internal fun ru.plastinka.data.SearchResult.append(next: ru.plastinka.data.SearchResult) = copy(
-    tracks = tracks + next.tracks,
+    // Трек из списка FckCensor или от гостя мог уже стоять на прежней странице.
+    tracks = tracks + next.tracks.filter { added -> tracks.none { it.id == added.id } },
     albums = (albums + next.albums).distinctBy { it.id },
     artists = (artists + next.artists).distinctBy { it.id },
     playlists = (playlists + next.playlists).distinctBy { it.uid to it.kind },
@@ -280,6 +293,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (text.isEmpty()) return
         val gen = searchGen
         searchJobs[kind]?.cancel()
+        // Номера, которые уже на экране: гость не должен повторять их на следующих страницах.
+        val shown = _searchSlots.value[kind]?.result?.takeIf { page > 0 }?.let { result ->
+            when (kind) {
+                SearchKind.Track -> result.tracks.map { it.id }
+                SearchKind.Album -> result.albums.map { it.id }
+                SearchKind.Artist -> result.artists.map { it.id }
+                SearchKind.All, SearchKind.Playlist -> emptyList()
+            }
+        }.orEmpty().toSet()
         updateSlot(kind) {
             if (page == 0) SearchSlot(loading = true) else it.copy(loadingMore = true, moreFailed = false)
         }
@@ -291,7 +313,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             try {
-                val fresh = plastinka.api.search(token, kind, text, page)
+                var fresh = plastinka.catalog.search(token, kind, text, page, shown)
+                val list = plastinka.fckCensor.currentList()?.takeIf { page == 0 }
+                if (list != null) {
+                    val found = fresh
+                    fresh = withContext(Dispatchers.Default) { list.restoreSearch(kind, text, found) }
+                }
                 if (gen != searchGen) return@launch
                 updateSlot(kind) { old ->
                     val merged = if (page == 0) fresh else old.result.append(fresh)
@@ -367,6 +394,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Токен получен: сохраняем в хранилище ключей; не вышло — экран с «Повторить», токен остаётся в памяти. */
     private suspend fun finishLogin(token: String) {
+        // Новый вход: прежняя запись о проверке Плюса недействительна.
+        OfflineGate.forget()
         val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             plastinka.tokenStore.save(token)
         }
@@ -398,7 +427,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         // Сервис воспроизведения получил 401 от потока: токен не принят.
         viewModelScope.launch { AuthEvents.relogin.collect { relogin() } }
+        // Режим без сети кончился: обновить аккаунт и списки (или показать экран подписки).
+        viewModelScope.launch { OfflineGate.rechecked.collect { loadLibrary() } }
         viewModelScope.launch { QueueHolder.likedIds.collect(::syncLikedList) }
+        // Местные сердца встают в «Мне нравится», когда известны список, файл и список FckCensor.
+        viewModelScope.launch { LocalLikesHolder.likes.collect { insertLocalLikes() } }
+        viewModelScope.launch { ru.plastinka.data.FckCensor.revision.collect { insertLocalLikes() } }
+        viewModelScope.launch {
+            _library.collect { lib ->
+                val ready = lib.likesLoaded || (lib.account != null && ru.plastinka.playback.AccountHolder.offlineUid != null)
+                LocalLikesHolder.listIds = if (ready) lib.tracks.map { it.id } else null
+                if (ready) insertLocalLikes()
+            }
+        }
         // Трек добавлен в плейлист или плейлист создан из меню трека: коллекция и страница обновляются.
         viewModelScope.launch { PlaylistChanges.events.collect(::onPlaylistChanged) }
         // Ошибка запуска волны устаревает, когда пользователь включил другой список:
@@ -425,7 +466,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val token = plastinka.tokenStore.load() ?: return
         if (_waveStarting.value && !restart) return
         // «Моя волна по треку» — только для настоящего номера: у загруженного файла его нет.
-        val trackSeed = seedTrack?.takeIf { ru.plastinka.data.YandexApi.isNumericId(it.id) }?.let { "track:${it.id}" }
+        val trackSeed = seedTrack
+            ?.takeIf { ru.plastinka.data.YandexApi.isNumericId(it.id) && !ownTrack(it.id) }?.let { "track:${it.id}" }
         waveJob?.cancel()
         val gen = ++waveGen
         _waveStarting.value = true
@@ -514,7 +556,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is ru.plastinka.data.SearchBest.AlbumHit -> playAlbum(best.card)
             is ru.plastinka.data.SearchBest.PlaylistHit -> playPlaylist(best.card)
             is ru.plastinka.data.SearchBest.ArtistHit -> playLoaded(PLAY_ARTIST_FAILED) { token ->
-                val tracks = plastinka.api.artistBrief(token, best.card.id).popular
+                val tracks = artistDetails(token, best.card.id).popular
                 val ctx = ru.plastinka.data.HistoryContext.Artist(best.card.id, best.card.name)
                 PlayerHolder.current?.playList(tracks, best.card.name, ctx)
             }
@@ -720,7 +762,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (missing.isEmpty()) return
         viewModelScope.launch {
             try {
-                val found = plastinka.api.tracks(token, missing, placeholders = false)
+                // Треки только из списка FckCensor берём из него: Яндекс их номеров не знает.
+                val list = if (missing.any(::ownTrack)) plastinka.fckCensor.listOrNull() else null
+                val found = plastinka.api.tracks(token, missing.filterNot(::ownTrack), placeholders = false) +
+                    missing.filter(::ownTrack).mapNotNull { list?.listedTrack(it) }
                 _sharedTracks.value = _sharedTracks.value + found.associateBy { it.id }
                 android.util.Log.d("HistorySync", "модели: запрошено ${missing.size}, пришло ${found.size}")
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -773,12 +818,35 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Альбом Яндекса; если FckCensor знает его состав (`volumes`), то с составом из списка. */
-    private suspend fun albumDetails(token: String, id: String): ru.plastinka.data.AlbumDetails =
-        plastinka.fckCensor.withAlbumVolumes(plastinka.api, token, plastinka.api.albumWithTracks(token, id))
+    private suspend fun albumDetails(token: String, id: String): ru.plastinka.data.AlbumDetails {
+        val found = try {
+            plastinka.catalog.album(token, id)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isGone(e)) throw e
+            // Альбома в Яндексе нет: собираем из списка FckCensor.
+            return plastinka.fckCensor.restoredAlbum(plastinka.api, token, id) ?: throw e
+        }
+        return plastinka.fckCensor.withAlbumVolumes(plastinka.api, token, found)
+    }
+
+    /** Страница исполнителя: Яндекс, скрытое по региону и удалённое, которое знает список. */
+    private suspend fun artistDetails(token: String, id: String): ru.plastinka.data.ArtistDetails {
+        val found = plastinka.catalog.artist(token, id)
+        val list = plastinka.fckCensor.listOrNull() ?: return found
+        return withContext(Dispatchers.Default) { list.restoreArtist(found) }
+    }
+
+    private suspend fun artistTracksPage(token: String, id: String, page: Int, known: Set<String>): ru.plastinka.data.ArtistTracksPage {
+        val found = plastinka.catalog.artistTracks(token, id, page, known)
+        val list = plastinka.fckCensor.listOrNull() ?: return found
+        return withContext(Dispatchers.Default) { list.restoreArtistTracks(id, page, found) }
+    }
 
     fun loadArtist(id: String, force: Boolean = false) {
         val token = plastinka.tokenStore.load() ?: return
-        artist.load(id, force) { plastinka.api.artistBrief(token, id) }
+        artist.load(id, force) { artistDetails(token, id) }
     }
 
     private val _artistTracks = MutableStateFlow(ArtistTracksUi())
@@ -798,7 +866,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _artistTracks.value = ArtistTracksUi(key = id, loading = true)
         artistTracksJob = viewModelScope.launch {
             try {
-                val page = plastinka.api.artistTracks(token, id, 0)
+                val page = artistTracksPage(token, id, 0, emptySet())
                 if (gen != artistTracksGen) return@launch
                 _artistTracks.value = ArtistTracksUi(
                     key = id,
@@ -837,7 +905,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _artistTracks.value = cur.copy(loadingMore = true, moreFailed = false)
         artistTracksJob = viewModelScope.launch {
             try {
-                val next = plastinka.api.artistTracks(token, id, page)
+                val next = artistTracksPage(token, id, page, cur.items.mapTo(HashSet()) { it.id })
                 if (gen != artistTracksGen) return@launch
                 val old = _artistTracks.value
                 val known = old.items.mapTo(HashSet()) { it.id }
@@ -883,8 +951,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // Сети нет при запуске: годная запись о проверке открывает скачанное.
+                val pass = if (e is java.io.IOException && !known) OfflineGate.pass() else null
                 if (e is YandexApi.UnauthorizedException) {
                     relogin()
+                } else if (pass != null) {
+                    openOffline(pass)
                 } else if (known) {
                     _library.value = _library.value.copy(loading = false)
                     toast("Не удалось обновить данные аккаунта. Проверьте соединение")
@@ -894,6 +966,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             ru.plastinka.playback.ResumeGate.setPlus(status.hasPlus)
+            OfflineGate.onStatus(status)
             if (!status.hasPlus) {
                 ru.plastinka.playback.AccountHolder.clear()
                 _library.value = LibraryUi(account = status)
@@ -914,6 +987,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { plastinka.fckCensor.refresh() }
     }
 
+    /** Без сети (правило 2): только копии; список «Мне нравится» — из снимка на устройстве. */
+    private suspend fun openOffline(pass: PassRecord) {
+        ru.plastinka.playback.AccountHolder.allowOffline(pass.uid, pass.checkedAt)
+        val tracks = OfflineHolder.likesSnapshot(pass.uid)
+        // Снимок мог отстать от файла сердец: для треков из списка прав файл.
+        val local = LocalLikesHolder.likes.value?.ids(pass.uid)?.toHashSet()
+        QueueHolder.setLikes(tracks.map { it.id }.filterTo(HashSet()) { local == null || !ownTrack(it) || it in local })
+        _library.value = LibraryUi(
+            tracks = tracks,
+            account = AccountInfo(pass.uid, pass.name, true),
+        )
+    }
+
+    /** Добавляет в «Мне нравится» сердца, которые храним у себя (как `insert_local_likes` на ПК). */
+    private fun insertLocalLikes() {
+        val lib = _library.value
+        val uid = lib.account?.uid ?: return
+        if (!lib.likesLoaded && ru.plastinka.playback.AccountHolder.offlineUid == null) return
+        val local = LocalLikesHolder.likes.value ?: return
+        val list = plastinka.fckCensor.currentList()
+        // Сердца ставятся и тем, что уже стоят в списке (из снимка без сети).
+        val liked = local.ids(uid).toHashSet()
+        val tracks = if (list == null) lib.tracks else local.insert(uid, lib.tracks, { it.id }, list::listedTrack)
+        // Сначала сердца, потом список: иначе сверка с сердцами убрала бы только что вставленное.
+        QueueHolder.addLikes(tracks.mapNotNullTo(HashSet()) { track -> track.id.takeIf { it in liked } })
+        // Без сети список из снимка: снятое после него сердце не возвращаем.
+        if (!lib.likesLoaded) tracks.filter { ownTrack(it.id) && it.id !in liked }.forEach { QueueHolder.removeLike(it.id) }
+        if (tracks.size != lib.tracks.size) _library.value = _library.value.copy(tracks = tracks)
+    }
+
     /** «Повторить» в «Мне нравится»: перезагружаются только лайки. */
     fun retryLikes() {
         val token = plastinka.tokenStore.load() ?: return
@@ -930,6 +1033,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // Пока набор сердец заменяется, список не сверяем с ним (likesLoaded = false).
             _library.value = _library.value.copy(likesLoaded = false)
             QueueHolder.setLikes(ids.toSet())
+            OfflineHolder.onLikesLoaded(tracks)
             _library.value = _library.value.copy(
                 tracks = tracks,
                 likesLoaded = true,
@@ -971,6 +1075,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun logout() {
+        // Копии, индекс, снимок и запись о Плюсе удаляются вместе с токеном.
+        OfflineHolder.deleteEverything()
         plastinka.tokenStore.clear()
         ru.plastinka.playback.ResumeGate.forgetPlus()
         ru.plastinka.datasync.DeviceSyncHolder.onLogout()
@@ -986,6 +1092,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun relogin() {
         if (!_loggedIn.value) return
+        OfflineGate.forget()
         resetSession(clearHistory = false)
         _loginNotice.value = "Вход больше не действует. Войдите заново."
         startLogin()

@@ -25,6 +25,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
+import ru.plastinka.offline.NetworkMonitor
+import ru.plastinka.offline.OfflineState
 import java.io.File
 
 /** Состояние списка FckCensor для страницы плагинов. */
@@ -61,7 +63,7 @@ data class ReplaceOutcome(val message: String, val ok: Boolean = true)
 data class FckPlaying(val sound: FckSound, val loudness: Loudness?)
 
 /**
- * FckCensor: список без цензуры Hazzz895/FckCensorData (`list_v2.json`). Из него берём
+ * FckCensor: список без цензуры fcensor-data/FkCensorData (`list_v2.json`). Из него берём
  * названия, исполнителей и обложки без цензуры ([TrackPatch], [AlbumPatch]) и хранилища
  * звука (`tracksStorages`): прямые ссылки на файлы без цензуры, `urlTemplate` с `%%`.
  *
@@ -73,7 +75,7 @@ data class FckPlaying(val sound: FckSound, val loudness: Loudness?)
  *
  * Плагин выключен по умолчанию: пока он выключен, список не запрашивается, а [trackPatch],
  * [albumPatch] всегда `null`, звук не меняется и explicit-версии не ищутся. Список живёт
- * в памяти и в кэше на диске (`cacheDir/plugins/fckcensor-list.json`, только метаданные): раз в
+ * в памяти и в кэше на диске (`cacheDir/plugins/fckcensor-list-v2.json`, только метаданные): раз в
  * 6 часов обновляется, без сети работает по кэшу. Звук на диск не пишется.
  *
  * Откуда брать звук трека, решает одно место — [resolveSound], по порядку десктопа:
@@ -134,6 +136,16 @@ class FckCensor(
         }
     }
 
+    /** Решение по заменам, списку и кэшу без сети; `null` — ещё неизвестно. Читает файлы: не на главном потоке. */
+    fun decideOffline(id: String, track: Track?): FckSound? {
+        explicit.ensureLoaded()
+        replacements.ensureLoaded()
+        return decideQuick(id, track)
+    }
+
+    /** Трек [id] играет офлайн-копию со звуком [sound]: значок, громкость и отчёты идут по нему. */
+    fun rememberOffline(id: String, sound: FckSound) = remember(id, FckPlaying(sound, null))
+
     /**
      * Звук трека [id]; [track] — он же из очереди (`null`, если его там нет). Вызывается при
      * открытии потока, на потоке загрузчика плеера: поиск explicit-версии блокирует его не
@@ -167,6 +179,10 @@ class FckCensor(
     private fun soundFor(api: YandexApi, token: String, id: String, track: Track?): FckSound {
         explicit.ensureLoaded()
         replacements.ensureLoaded()
+        // Без списка у такого трека звука нет вовсе (служба поднята с наушников): ждём список.
+        if (ownTrack(id) && loaded == null) {
+            runBlocking { withTimeoutOrNull(LIST_WAIT_MS) { refresh() } }
+        }
         return decideQuick(id, track)
             ?: track?.let { findExplicit(api, token, it) }
             ?: FckSound.Yandex(id)
@@ -245,8 +261,8 @@ class FckCensor(
 
     /** Номер трека Яндекса для `play-audio`. `null` — звук не с Яндекса (или ещё не ясно): не сообщаем. */
     fun reportedId(track: Track): String? = when (val sound = playingOf(track)?.sound) {
-        null -> track.id
-        is FckSound.Yandex -> sound.id
+        null -> track.id.takeIf { !ownTrack(it) }
+        is FckSound.Yandex -> sound.id.takeIf { !ownTrack(it) }
         is FckSound.Direct, is FckSound.File, FckSound.Pending -> null
     }
 
@@ -403,18 +419,38 @@ class FckCensor(
         if (loaded == null) withTimeoutOrNull(LIST_WAIT_MS) { refresh() }
         val patch = albumPatch(details.card.id)?.takeIf { it.volumes.isNotEmpty() } ?: return details
         val fetched = try {
-            api.tracks(token, patch.volumes, placeholders = false)
+            api.tracks(token, patch.volumes.filterNot(::ownTrack), placeholders = false)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, "состав альбома ${details.card.id} не загружен: ${e.javaClass.simpleName}")
             return details
         }
-        val byId = fetched.associateBy { it.id }
         val artists = patch.artists.takeIf { patch.replaceArtists }
-        val tracks = patch.volumes.distinct().mapNotNull { byId[it] }
+        val tracks = active.inOrder(patch.volumes.distinct(), fetched)
             .map { if (artists != null) it.copy(sourceArtists = artists) else it }
         return if (tracks.isEmpty()) details else details.copy(tracks = tracks)
+    }
+
+    // ------------------------------------------------------------ удалённое из Яндекса
+
+    /** Список, если плагин включён и он получен; ждём его не дольше [LIST_WAIT_MS]. */
+    suspend fun listOrNull(): CensorList? {
+        if (!enabled) return null
+        if (loaded == null) withTimeoutOrNull(LIST_WAIT_MS) { refresh() }
+        return currentList()
+    }
+
+    /** Список, который уже в памяти, без ожидания. */
+    fun currentList(): CensorList? = loaded?.takeIf { enabled }
+
+    /** Альбом, которого в Яндексе больше нет, собранный из списка; `null` — его нет и там. */
+    suspend fun restoredAlbum(api: YandexApi, token: String, id: String): AlbumDetails? {
+        val list = listOrNull() ?: return null
+        val card = list.listedAlbum(id) ?: return null
+        val volumes = list.albums[id]?.volumes.orEmpty()
+        val fetched = api.tracks(token, volumes.filterNot(::ownTrack), placeholders = false)
+        return AlbumDetails(card, list.inOrder(volumes, fetched))
     }
 
     /** Переключатель сменился (вызывает [Prefs]): включили — грузим список, выключили — забываем его. */
@@ -447,6 +483,8 @@ class FckCensor(
         mutex.withLock {
             if (!enabled) return@withLock
             if (loaded == null) {
+                // Прежний список был из другого источника: его кэш больше не нужен.
+                File(File(cacheDir, "plugins"), OLD_CACHE_FILE).delete()
                 readCache()?.let { (list, at) ->
                     if (!enabled) return@withLock
                     fetchedAtMs = at
@@ -456,6 +494,11 @@ class FckCensor(
             val age = System.currentTimeMillis() - fetchedAtMs
             if (!force && loaded != null && age in 0 until CACHE_MS) {
                 _state.value = FckState.Ready(active.count)
+                return@withLock
+            }
+            // Без сети новых запросов нет: работает то, что в кэше.
+            if (!NetworkMonitor.state.value.online || OfflineState.passMode) {
+                fail("нет соединения с сетью")
                 return@withLock
             }
             if (loaded == null) _state.value = FckState.Loading
@@ -542,10 +585,11 @@ class FckCensor(
 
     companion object {
         private const val TAG = "FckCensor"
-        const val LIST_URL = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json"
+        const val LIST_URL = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json"
         private const val LIST_LIMIT = 8 * 1024 * 1024
         private const val CACHE_FILE_LIMIT = 24L * 1024 * 1024
-        private const val CACHE_FILE = "fckcensor-list.json"
+        private const val CACHE_FILE = "fckcensor-list-v2.json"
+        private const val OLD_CACHE_FILE = "fckcensor-list.json"
         private const val CACHE_MS = 6 * 3600 * 1000L
         private const val EXPLICIT_FILE = "fckcensor-explicit.json"
 

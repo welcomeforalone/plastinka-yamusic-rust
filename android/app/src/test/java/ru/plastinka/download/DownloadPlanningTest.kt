@@ -11,7 +11,7 @@ class DownloadPlanningTest {
         assertEquals("Нет соединения.", sentence("нет соединения"))
         assertEquals("Уже готово.", sentence("Уже готово."))
         assertEquals("", sentence("  "))
-        assertEquals("Скачано 3, пропущено 1.", sentence("Скачано 3, пропущено 1"))
+        assertEquals("Сохранено файлами: 3, пропущено: 1.", sentence("Сохранено файлами: 3, пропущено: 1"))
     }
 
     @Test
@@ -28,8 +28,8 @@ class DownloadPlanningTest {
 
     @Test
     fun singleSkippedTrackGetsItsOwnText() {
-        assertEquals("«Песня» нельзя скачать: у трека нет звука для скачивания", finalText("Скачано 0, пропущено 1", "Песня"))
-        assertEquals("Скачано 2, пропущено 1.", finalText("Скачано 2, пропущено 1", null))
+        assertEquals("«Песня» нельзя скачать: у трека нет звука для скачивания", finalText("Сохранено файлами: 0, пропущено: 1", "Песня"))
+        assertEquals("Сохранено файлами: 2, пропущено: 1.", finalText("Сохранено файлами: 2, пропущено: 1", null))
         assertEquals("Нечего скачивать: у этих треков нет звука для скачивания", nothingToDownloadText(listOf("А", "Б")))
         assertEquals("«А» нельзя скачать: у трека нет звука для скачивания", nothingToDownloadText(listOf("А")))
     }

@@ -143,6 +143,11 @@ object QueueHolder {
     /** `true`, если лайк этого id вернулся откатом; отметка снимается. */
     fun consumeRollback(trackId: String): Boolean = rolledBack.remove(trackId)
 
+    /** Добавить сердца разом: сверка списка не увидит половину набора. */
+    fun addLikes(ids: Set<String>) {
+        _likes.update { if (it.containsAll(ids)) it else it + ids }
+    }
+
     /** Убрать сердце только у нас: сервер сам снимает «Нравится» при «Не нравится». */
     fun removeLike(trackId: String) {
         if (_likes.value.contains(trackId)) _likes.update { it - trackId }

@@ -19,7 +19,8 @@ object TrackShare {
      * ссылки нет — `null`.
      */
     fun url(track: Track): String? {
-        val id = digits(track.id) ?: return null
+        // Трека из списка FckCensor на сайте Яндекса нет: ссылка никуда не вела бы.
+        val id = digits(track.id)?.takeIf { !ownTrack(it) } ?: return null
         val album = digits(track.albumId)
         return if (album != null) "$SITE/album/$album/track/$id" else "$SITE/track/$id"
     }

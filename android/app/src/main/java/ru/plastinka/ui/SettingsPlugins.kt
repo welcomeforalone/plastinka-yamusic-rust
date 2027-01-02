@@ -151,7 +151,7 @@ private fun StatusRow(
 private fun FckCensorCard() {
     ToggleCard(
         title = "FckCensor",
-        hint = "Названия, обложки и звук без цензуры: из списка FckCensorData, " +
+        hint = "Названия, обложки и звук без цензуры и удалённые из Яндекса треки: из списка FkCensorData, " +
             "explicit-версия из каталога Яндекса или ваш файл. Звук играет потоком",
         checked = Prefs.fckCensor,
         onChange = Prefs::changeFckCensor,
@@ -187,6 +187,13 @@ private fun FckCensorDetails() {
             "В поиск Яндекса уходят исполнитель и название трека",
         checked = Prefs.fckExplicit,
         onChange = Prefs::changeFckExplicit,
+    )
+    SubToggle(
+        title = "Показывать скрытое в регионе",
+        hint = "Поиск и страницы исполнителей дополняются запросом без входа: так видно то, что Яндекс " +
+            "прячет по региону аккаунта. Текст поиска уходит в Яндекс второй раз, без токена",
+        checked = Prefs.fckRegion,
+        onChange = Prefs::changeFckRegion,
     )
     val replaced = app?.fckCensor?.replacementCount() ?: 0
     StatusRow(
