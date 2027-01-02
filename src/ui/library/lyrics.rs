@@ -194,7 +194,8 @@ impl Library {
 
     /// Крутится спиннер загрузки текста.
     pub fn lyrics_loading(&self) -> bool {
-        (self.lyrics_open() || self.fullscreen.value())
+        !self.net_off
+            && (self.lyrics_open() || self.fullscreen.value())
             && match self.lyrics_key() {
                 Some(key) => !matches!(
                     self.lyrics.view_for(&key),
@@ -302,7 +303,7 @@ impl Library {
     }
 
     fn lyrics_load(&mut self) -> Task<Message> {
-        let wanted = self.lyrics_open() || self.fullscreen.value();
+        let wanted = !self.net_off && (self.lyrics_open() || self.fullscreen.value());
         let (Some(key), Some(request)) = (self.lyrics_key(), self.lyrics_request()) else {
             return Task::none();
         };
@@ -331,6 +332,13 @@ impl Library {
             },
             move |result| Message::Lyrics(Msg::Loaded(key.clone(), result)),
         )
+    }
+
+    /// Сеть вернулась: неудачную загрузку повторяем.
+    pub(super) fn lyrics_retry(&mut self) {
+        if matches!(self.lyrics.load, Load::Failed(..)) {
+            self.lyrics.load = Load::Idle;
+        }
     }
 
     pub(super) fn lyrics_msg(&mut self, msg: Msg) -> (Task<Message>, Option<Effect>) {
@@ -495,7 +503,7 @@ impl Library {
                 ),
                 None,
             ),
-            Some(Load::Failed(_, text)) => (
+            Some(Load::Failed(_, text)) if !self.net_off => (
                 note(
                     Icon::Offline,
                     "Не удалось получить текст",
@@ -506,6 +514,15 @@ impl Library {
                         "Повторить",
                         Some(Lib(Message::Lyrics(Msg::Retry))),
                     )),
+                ),
+                None,
+            ),
+            _ if self.net_off => (
+                note(
+                    Icon::Offline,
+                    "Нет сети",
+                    "Текст загрузится с интернетом",
+                    None,
                 ),
                 None,
             ),

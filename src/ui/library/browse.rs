@@ -439,6 +439,16 @@ impl Library {
                 rows: self.shown_count(),
                 row: ROW,
             },
+            Section::Downloaded => Body {
+                top: self.downloaded_top(),
+                rows: self.downloaded_count(),
+                row: ROW,
+            },
+            Section::Search if self.net_off => Body {
+                top: self.local_search_top(),
+                rows: self.down.found.len(),
+                row: ROW,
+            },
             Section::Search => {
                 let note = if self.search.corrected.is_some() {
                     SEARCH_NOTE
@@ -636,6 +646,16 @@ impl Library {
                         .map(|uri| (Grade::Small, uri)),
                 );
             }
+            Section::Downloaded => {
+                let tracks = self.off.downloaded();
+                uris.extend(
+                    (first..last)
+                        .filter_map(|row| self.downloaded_at(row))
+                        .filter_map(|index| tracks.get(index))
+                        .filter_map(|track| self.art_track(track).cover_uri.as_deref())
+                        .map(|uri| (Grade::Small, uri)),
+                );
+            }
             Section::Search => match self.search.tab {
                 SearchKind::All => {
                     if let Some(all) = self.search.all.as_ref().and_then(Load::ready) {
@@ -799,11 +819,22 @@ impl Library {
             return out;
         }
         match self.section {
+            Section::Search if self.net_off => {
+                out.extend(self.down.found.iter().skip(first).take(rows));
+            }
             Section::Liked => {
                 let tracks = self.tracks();
                 out.extend(
                     (first..last)
                         .filter_map(|row| self.shown_at(row))
+                        .filter_map(|index| tracks.get(index)),
+                );
+            }
+            Section::Downloaded => {
+                let tracks = self.off.downloaded();
+                out.extend(
+                    (first..last)
+                        .filter_map(|row| self.downloaded_at(row))
                         .filter_map(|index| tracks.get(index)),
                 );
             }
@@ -870,7 +901,10 @@ impl Library {
             .as_ref()
             .is_some_and(|(selected, at)| selected == key && *at == index);
         let liked = self.liked.contains(&track.id);
-        let playable = self.track_playable(track);
+        // Играющий из памяти трек без сети остаётся управляемым.
+        let playable = self.track_playable(track) || (self.net_off && current);
+        let no_net = self.net_off && !playable;
+        let downloaded = self.is_offline(track);
         let link = self.link(track);
         let art = self.art_track(track);
         let ai = self.ai_track(track);
@@ -899,6 +933,8 @@ impl Library {
                     ai,
                     replaced,
                     menu_open,
+                    downloaded,
+                    no_net,
                 },
             ))
             .height(ROW)
@@ -927,14 +963,17 @@ impl Library {
         } else {
             theme::clear(theme::surface_2())
         };
-        mouse_area(
+        let mut area = mouse_area(
             anim::hover_fill(content, idle, theme::surface_2(), super::NAV_RADIUS)
                 .pressed(theme::surface_3())
                 .outline(selected.then(theme::surface_4)),
         )
-        .on_press(Lib(Message::Select(key.clone(), index)))
-        .on_double_click(Lib(Message::PlayFrom(key.clone(), index)))
-        .on_right_press(Lib(Message::TrackMenu(TrackMenuMsg::Open(
+        .on_press(Lib(Message::Select(key.clone(), index)));
+        // Без сети нескачанное не включается.
+        if !no_net {
+            area = area.on_double_click(Lib(Message::PlayFrom(key.clone(), index)));
+        }
+        area.on_right_press(Lib(Message::TrackMenu(TrackMenuMsg::Open(
             key.clone(),
             index,
         ))))
@@ -944,6 +983,12 @@ impl Library {
     /// Строка в конце списка с догрузкой: спиннер или ошибка с кнопкой.
     fn tail_row<'a>(&self, error: Option<&'a str>, retry: Message, turn: f32) -> Element<'a, App> {
         let content: Element<'a, App> = match error {
+            _ if self.net_off => theme::line(
+                "Нет сети: дальше список загрузится после подключения",
+                Style::Secondary,
+                theme::text_secondary(),
+            )
+            .into(),
             Some(error) => row![
                 icon(Icon::Error, 18.0, theme::error()),
                 theme::line(
@@ -979,6 +1024,18 @@ impl Library {
         turn: f32,
         now: Instant,
     ) -> Element<'a, App> {
+        // Без сети незагруженную страницу не ждём и не повторяем.
+        if self.net_off
+            && entry.serial == self.stack.last().map_or(0, |top| top.serial)
+            && self.page_unready()
+            && !matches!(&entry.page, Page::ArtistTracks { load, .. } if load.ready().is_some())
+        {
+            return column![
+                self.back_alone(),
+                self.nonet_block("Эта страница откроется, когда вернётся интернет."),
+            ]
+            .into();
+        }
         match &entry.page {
             Page::Album { load, .. } => match load {
                 Load::Ready(album) => self.album_page(entry.serial, album, covers),
@@ -1513,6 +1570,9 @@ impl Library {
             Section::Albums => state_of(self.collections.albums.as_ref()),
             _ => state_of(self.collections.artists.as_ref()),
         };
+        if self.net_off && !matches!(failure, State::Ready) {
+            return self.nonet_block(&format!("Раздел «{title}» откроется с интернетом."));
+        }
         match failure {
             State::Missing => return Space::new().into(),
             State::Loading(since) => return loading_grid(since, now, turn),
@@ -1680,6 +1740,9 @@ impl Library {
         turn: f32,
         now: Instant,
     ) -> Element<'a, App> {
+        if self.net_off {
+            return self.nonet_search(covers);
+        }
         let search = &self.search;
         let field = super::search_field(
             super::SearchField {
@@ -2214,6 +2277,10 @@ struct Flags<'a> {
     replaced: bool,
     /// У этой строки открыто меню трека: кнопка «…» остаётся на месте.
     menu_open: bool,
+    /// Есть копия на устройстве.
+    downloaded: bool,
+    /// Без сети и без копии.
+    no_net: bool,
 }
 
 fn track_cells<'a>(
@@ -2249,7 +2316,9 @@ fn track_cells<'a>(
             }
             _ => theme::line(number.to_string(), Style::Secondary, theme::text_tertiary()).into(),
         };
-    let cover = if available {
+    // Без сети обложка остаётся, но приглушена.
+    let cover = if available || flags.no_net {
+        let _ink = theme::Ink::enter(if flags.no_net { DIM_COVER } else { 1.0 });
         widgets::cover(
             super::cover_art(covers, flags.art),
             super::ROW_COVER,
@@ -2289,6 +2358,9 @@ fn track_cells<'a>(
     ));
     // «E» стоит перед исполнителями.
     let mut artists = row![].spacing(6).align_y(Alignment::Center);
+    if flags.downloaded {
+        artists = artists.push(saved_mark());
+    }
     if super::plugins::is_explicit(track) {
         artists = artists.push(super::plugins::explicit_badge());
     }
@@ -2348,12 +2420,25 @@ fn track_cells<'a>(
     if available {
         cells
     } else {
-        widgets::with_tooltip(
-            cells,
-            "Трек недоступен: его убрали из каталога или он недоступен в вашем регионе",
-            tooltip::Position::FollowCursor,
-        )
+        let why = if flags.no_net {
+            "Нет сети: трек не скачан"
+        } else {
+            "Трек недоступен: его убрали из каталога или он недоступен в вашем регионе"
+        };
+        widgets::with_tooltip(cells, why, tooltip::Position::FollowCursor)
     }
+}
+
+/// Яркость обложки трека, который без сети не включить.
+pub(super) const DIM_COVER: f32 = 0.4;
+
+/// Значок «скачано» перед исполнителями.
+pub(super) fn saved_mark<'a>() -> Element<'a, App> {
+    widgets::with_tooltip(
+        icon(Icon::Download, 13.0, theme::text_tertiary()),
+        "Скачано",
+        tooltip::Position::Top,
+    )
 }
 
 /// Шапка страницы: обложка слева, справа подпись, название, автор,

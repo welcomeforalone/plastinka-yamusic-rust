@@ -262,7 +262,7 @@ impl Library {
     /// Запускает цикл, если расписание разрешает. Состояние других устройств
     /// уходит в задачу и возвращается с итогом: второго цикла параллельно нет.
     pub(super) fn sync_start(&mut self, reason: Reason) -> Task<Message> {
-        if !should_sync(reason, &self.sync_facts(Instant::now())) {
+        if self.net_off || !should_sync(reason, &self.sync_facts(Instant::now())) {
             return Task::none();
         }
         let Some(sync) = self.dsync.sync.clone() else {

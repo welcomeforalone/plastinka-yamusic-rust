@@ -198,7 +198,10 @@ impl Library {
         on_press: Option<App>,
     ) -> Element<'a, App> {
         let track = self.shown(original);
+        // Без сети нескачанное приглушено и не нажимается.
+        let no_net = self.net_off && place != Place::Now && !self.track_playable(original);
         let title_color = match place {
+            _ if no_net => theme::text_disabled(),
             Place::Past => theme::text_secondary(),
             Place::Now => theme::accent_text(),
             Place::Next => theme::text_primary(),
@@ -218,6 +221,9 @@ impl Library {
         );
         // «E» и исполнители-ссылки; исполнители без id — просто текст.
         let mut artists = row![].spacing(6).align_y(Alignment::Center);
+        if self.is_offline(original) {
+            artists = artists.push(super::browse::saved_mark());
+        }
         if plugins::is_explicit(track) {
             artists = artists.push(plugins::explicit_badge());
         }
@@ -227,7 +233,9 @@ impl Library {
             theme::text_secondary(),
         ));
         let cover = {
-            let _ink = theme::Ink::enter(if place == Place::Past {
+            let _ink = theme::Ink::enter(if no_net {
+                super::browse::DIM_COVER
+            } else if place == Place::Past {
                 PAST_COVER
             } else {
                 1.0
@@ -271,6 +279,9 @@ impl Library {
                 })
                 .into();
         };
+        if no_net {
+            return container(content).width(Length::Fill).into();
+        }
         let button = button(content)
             .width(Length::Fill)
             .padding(0)

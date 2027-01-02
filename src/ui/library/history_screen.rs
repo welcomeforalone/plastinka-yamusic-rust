@@ -234,6 +234,10 @@ impl Library {
                 liked_context()
             }
             ListKey::Wave => HistoryContext::Wave,
+            ListKey::Downloaded | ListKey::DownloadedFound(_) => {
+                HistoryContext::Other("Скачанное".to_owned())
+            }
+            ListKey::LocalFound(_) => HistoryContext::Other("Поиск".to_owned()),
             ListKey::History => HistoryContext::History,
             // Восстановленная очередь помнит свой контекст сама.
             ListKey::Restored => self.play_context.clone(),
@@ -400,6 +404,9 @@ impl Library {
         if !self.history_shown.is_empty() {
             return self.history_list(covers, &self.history_shown);
         }
+        if self.net_off && !matches!(self.server_history, HistoryLoad::Ready(_)) {
+            return self.nonet_block("История аккаунта загрузится с интернетом.");
+        }
         match &self.server_history {
             HistoryLoad::Idle | HistoryLoad::Loading => container(iced::widget::center(
                 column![
@@ -439,6 +446,10 @@ impl Library {
             HistoryLoad::Idle | HistoryLoad::Loading
         );
         let (text, retry) = match (self.server_history.failure(), self.history_sync_error()) {
+            _ if self.net_off => (
+                "Нет сети: показано то, что есть на устройстве".to_owned(),
+                None,
+            ),
             (Some(failure), _) => (
                 format!("Не удалось обновить историю с сервера: {}", failure.text),
                 Some(Message::HistoryReload),
@@ -618,7 +629,9 @@ impl Library {
             Some(Lib(Message::ToggleLike(original.clone()))),
         );
         let link = self.link(original);
-        let (title_color, other_color) = if link != Link::Gone || track.id != original.id {
+        let no_net = self.net_off && !self.track_playable(original);
+        let playable = link != Link::Gone || track.id != original.id;
+        let (title_color, other_color) = if playable && !no_net {
             (theme::text_primary(), theme::text_secondary())
         } else {
             (theme::text_disabled(), theme::text_disabled())
@@ -637,11 +650,17 @@ impl Library {
             .clip(true),
         );
         // Исполнители, а у трека с другого устройства — ещё и его имя.
-        let mut artists = row![theme::line(
+        let mut artists = row![].align_y(Alignment::Center);
+        if self.is_offline(original) {
+            artists = artists
+                .push(super::browse::saved_mark())
+                .push(Space::new().width(6));
+        }
+        artists = artists.push(theme::line(
             track.artists_text(),
             Style::Secondary,
-            other_color
-        )];
+            other_color,
+        ));
         if let Some(device) = device {
             artists = artists.push(theme::line(
                 format!(" · {device}"),
@@ -650,12 +669,20 @@ impl Library {
             ));
         }
         let artists = container(artists).clip(true);
-        let content = row![
+        let cover = {
+            let _ink = theme::Ink::enter(if no_net {
+                super::browse::DIM_COVER
+            } else {
+                1.0
+            });
             widgets::cover(
                 cover_art(covers, self.art_track(original)),
                 COVER,
-                widgets::RADIUS_S
-            ),
+                widgets::RADIUS_S,
+            )
+        };
+        let content = row![
+            cover,
             column![name, artists].spacing(1).width(Length::Fill),
             heart,
             theme::line(
@@ -684,7 +711,7 @@ impl Library {
                 border: Border::default().rounded(widgets::RADIUS_M),
                 ..button::Style::default()
             })
-            .on_press(play);
+            .on_press_maybe((!no_net).then_some(play));
         anim::hover_fill(
             row,
             theme::clear(theme::surface_2()),

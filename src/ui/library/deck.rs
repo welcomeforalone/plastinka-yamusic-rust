@@ -189,8 +189,12 @@ impl Library {
             Section::Albums => self.deck_albums(&mut view, limit),
             Section::Artists => self.deck_artists(&mut view, limit),
             Section::Search => self.deck_search(&mut view, limit),
-            // Истории, статистики и настроек на панели нет.
-            Section::Wave | Section::History | Section::Stats | Section::Settings => {
+            // Истории, статистики, настроек и скачанного на панели нет.
+            Section::Wave
+            | Section::Downloaded
+            | Section::History
+            | Section::Stats
+            | Section::Settings => {
                 let (loading, error) = self.wave_start_state();
                 view.loading = loading;
                 view.error = error;
@@ -619,9 +623,11 @@ impl Library {
                 broken(self.collections.artists.as_ref()).then_some(Message::RetryCollection)
             }
             Section::Search => Some(Message::RetrySearch),
-            Section::Wave | Section::History | Section::Stats | Section::Settings => {
-                Some(Message::Wave(WaveMsg::Start))
-            }
+            Section::Wave
+            | Section::Downloaded
+            | Section::History
+            | Section::Stats
+            | Section::Settings => Some(Message::Wave(WaveMsg::Start)),
         }
     }
 }

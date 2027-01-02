@@ -664,3 +664,31 @@ mod player {
         }
     }
 }
+
+#[test]
+fn copy_by_link_has_its_own_key_and_follows_the_link() {
+    const OLD: &str = "https://example.invalid/old.mp3";
+    const NEW: &str = "https://example.invalid/new.mp3";
+    let temp = Temp::new();
+    let store = temp.store(1);
+    put(&store, "42", 10, Reason::Single).unwrap();
+    let track = Track::missing("42");
+    store.hint(OLD, &track);
+    assert!(store.put_url(OLD, &mp3(20), Reason::Liked(3)).unwrap());
+    let key = url_key("42");
+    // Одна копия на трек: прежняя уступает, её повод переходит к новой.
+    assert_eq!(ids(&store), std::slice::from_ref(&key));
+    assert_eq!(key_track(&key), "42");
+    assert_eq!(store.find_url(OLD).unwrap().as_deref(), Some(key.as_str()));
+    assert_eq!(store.load_url(OLD).unwrap().unwrap().data, mp3(20));
+    assert!(store.load_url(NEW).unwrap().is_none());
+    // Ссылка сменилась: новая копия на месте старой, поводы остаются.
+    store.hint(NEW, &track);
+    assert!(store.put_url(NEW, &mp3(30), Reason::Single).unwrap());
+    assert!(store.find_url(OLD).unwrap().is_none());
+    let entry = store.entry(&key).unwrap().unwrap();
+    assert_eq!(entry.source.as_deref(), Some(NEW));
+    assert_eq!((entry.reasons.liked, entry.reasons.single), (Some(3), true));
+    assert_eq!(entry.origin(&key), "42");
+    assert_eq!(std::fs::read(temp.file(1, &key)).unwrap(), mp3(30));
+}

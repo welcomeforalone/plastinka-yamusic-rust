@@ -556,6 +556,8 @@ fn source_text(key: &ListKey, title: Option<&str>) -> String {
             None => "Исполнитель".to_owned(),
         },
         ListKey::TopTracks(_) => "Топ месяца".to_owned(),
+        ListKey::Downloaded | ListKey::DownloadedFound(_) => "Скачанное".to_owned(),
+        ListKey::LocalFound(_) => "Поиск".to_owned(),
         ListKey::SearchTracks(_) | ListKey::SearchAll(_) | ListKey::SearchBest(_) => {
             "Поиск".to_owned()
         }
@@ -618,7 +620,11 @@ impl Library {
 
     /// Фон движется и при выключенном спектре, но не под полноэкранным плеером.
     pub(super) fn wave_animating(&self) -> bool {
-        if self.section != Section::Wave || !self.stack.is_empty() || self.fullscreen.value() {
+        if self.net_off
+            || self.section != Section::Wave
+            || !self.stack.is_empty()
+            || self.fullscreen.value()
+        {
             return false;
         }
         match self.wave_screen() {
@@ -1359,6 +1365,9 @@ impl Library {
         turn: f32,
         now: Instant,
     ) -> Element<'a, App> {
+        if self.net_off {
+            return self.nonet_wave();
+        }
         let screen = self.wave_screen();
         let playing = screen != Screen::Start;
         let body = if playing {

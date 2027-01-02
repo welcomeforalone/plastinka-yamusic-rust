@@ -18,9 +18,10 @@ use crate::api::{self, AudioQuality, Track};
 use crate::download::{Access, DownloadError};
 use crate::net;
 use crate::offline::sync::{self, Download, Like, Queue, Target};
-use crate::offline::{self, Change, Offline, OfflineError, Prefs, Reason, metered};
+use crate::offline::{self, Change, Index, Offline, OfflineError, Prefs, Reason, metered};
 use crate::player::{Kept, Sound};
 use crate::plugins::fckcensor::{self, Decision, ListState};
+use crate::plugins::restored::own_track;
 use crate::storage::token::StoredToken;
 use crate::texts::sentence;
 use crate::ui::settings::Entry;
@@ -67,6 +68,8 @@ pub(super) struct OfflineUi {
     error: Option<String>,
     /// Номер копии по номеру трека из списка: замены и другие релизы.
     by_origin: HashMap<String, String>,
+    /// Треки всех копий, новые впереди: раздел «Скачанное».
+    downloaded: Arc<Vec<Track>>,
     /// Копии только из «прослушанного»: их ещё можно закрепить.
     played_only: HashSet<String>,
     /// Невыполненные просьбы прошлого запуска, ждут данных о заменах.
@@ -105,6 +108,22 @@ impl OfflineUi {
     /// Сколько копий на устройстве.
     pub(super) fn count(&self) -> usize {
         self.count
+    }
+
+    /// Треки всех копий, новые впереди.
+    pub(super) fn downloaded(&self) -> &Arc<Vec<Track>> {
+        &self.downloaded
+    }
+
+    /// Сколько байт занимают копии.
+    pub(super) fn used(&self) -> u64 {
+        self.used
+    }
+
+    /// Сколько качается и ждёт.
+    pub(super) fn pending(&self) -> usize {
+        let (running, waiting) = self.queue.counts();
+        running + waiting
     }
 
     /// Копия, из которой без сети играет трек `origin`: под тем номером, что
@@ -148,6 +167,16 @@ impl OfflineUi {
         self.liked_at.insert(id.to_owned(), now);
     }
 
+    /// Пришёл список FckCensor: у копий без данных может найтись описание.
+    pub(super) fn describe_again(&mut self) {
+        self.described = false;
+    }
+
+    /// Копии могли добавиться мимо окна (плеер сохранил сыгранный трек).
+    pub(super) fn rescan(&mut self) {
+        self.dirty = true;
+    }
+
     /// Повод снова спросить, лимитное ли подключение.
     pub(super) fn retry_metered(&mut self) {
         self.metered = false;
@@ -177,6 +206,16 @@ pub struct Scanned {
     count: usize,
     /// Копии без данных трека.
     undescribed: Vec<String>,
+    /// Треки всех копий, новые впереди.
+    downloaded: Vec<Track>,
+    /// Индекс целиком: ищем копии с устаревшей ссылкой.
+    index: Arc<Index>,
+}
+
+/// Снят ли локальный лайк трека из списка FckCensor: в списке сервиса его нет
+/// никогда, а сам список сердец (`local`) мог ещё не прочитаться.
+fn keeps_local_like(origin: &str, local: Option<&HashSet<String>>) -> bool {
+    own_track(origin) && local.is_none_or(|local| local.contains(origin))
 }
 
 fn copy_for(
@@ -270,6 +309,8 @@ pub enum Msg {
     /// Снимок «Мне нравится» с диска: им показываем список без сети.
     Snapshot(Option<Arc<Vec<Track>>>),
     SnapshotSaved,
+    /// Копиям дозаписаны данные треков.
+    Rescan,
 }
 
 fn msg(msg: Msg) -> Message {
@@ -337,8 +378,15 @@ async fn run_inner(
         finished(&store, manual, &job).await;
         return Ok(Done::Saved(job.id));
     }
-    let (copies, id) = (store.clone(), job.id.clone());
-    let exists = !job.search && blocking(move || Ok(copies.entry(&id)?.is_some())).await?;
+    let (copies, id, url) = (store.clone(), job.id.clone(), job.url.clone());
+    let exists = !job.search
+        && blocking(move || {
+            Ok(copies.entry(&id)?.is_some_and(|entry| {
+                url.as_deref()
+                    .is_none_or(|url| entry.source.as_deref() == Some(url))
+            }))
+        })
+        .await?;
     if !exists {
         if block_metered
             && tokio::task::spawn_blocking(metered::is_metered)
@@ -364,14 +412,19 @@ async fn run_inner(
     } else {
         job.id.clone()
     };
-    store.hint(&id, &job.track);
     let access = Access {
         http: &http,
         audio_http: &audio_http,
         token: &token.access_token,
         quality,
     };
-    offline::save(&store, &access, &id, job.reason).await?;
+    match &job.url {
+        Some(url) => offline::save_url(&store, &access, &job.track, url, job.reason).await?,
+        None => {
+            store.hint(&id, &job.track);
+            offline::save(&store, &access, &id, job.reason).await?;
+        }
+    }
     finished(&store, manual, &job).await;
     Ok(Done::Saved(id))
 }
@@ -391,6 +444,7 @@ fn scan(
     prefs: Prefs,
     likes: Option<&[Like]>,
     partial: bool,
+    local: Option<&HashSet<String>>,
 ) -> Result<Scanned, OfflineError> {
     let limits = prefs.limits();
     store.set_limits(limits);
@@ -402,6 +456,14 @@ fn scan(
                     .changes
                     .retain(|change| !matches!(change, Change::Drop(..)));
             }
+            let index = store.snapshot()?;
+            found.changes.retain(|change| match change {
+                Change::Drop(key, _) => !index
+                    .tracks
+                    .get(key)
+                    .is_some_and(|entry| keeps_local_like(entry.origin(key), local)),
+                _ => true,
+            });
             store.update(&found.changes)?;
             Some(found.downloads)
         }
@@ -435,12 +497,14 @@ fn scan(
         by_origin,
         played_only,
         wanted: index.wanted_tracks(),
+        downloaded: super::downloaded::tracks(&index),
         undescribed,
+        index: Arc::new(index),
     })
 }
 
 /// «1,2 ГБ», «340 МБ».
-fn size_text(bytes: u64) -> String {
+pub(super) fn size_text(bytes: u64) -> String {
     let megabytes = bytes >> 20;
     if megabytes < 1024 {
         format!("{megabytes} МБ")
@@ -530,9 +594,28 @@ impl Library {
     fn offline_target(&self, track: &Track) -> Target {
         match self.decide(track) {
             Decision::Play(Sound::Track(id)) => Target::Copy(id),
+            Decision::Play(Sound::Url(url)) => Target::Url(url),
             Decision::Search => Target::Search,
-            _ => Target::Skip,
+            Decision::Play(Sound::File(_)) | Decision::Silent => Target::Skip,
         }
+    }
+
+    /// Задание на трек: под каким ключом и откуда брать звук.
+    fn offline_job(&self, track: Track, reason: Reason) -> Option<Download> {
+        let (id, search, url) = match self.offline_target(&track) {
+            Target::Copy(id) => (id, false, None),
+            Target::Url(url) => (offline::url_key(&track.id), false, Some(url)),
+            Target::Search => (track.id.clone(), true, None),
+            Target::Skip => return None,
+        };
+        Some(Download {
+            track,
+            id,
+            search,
+            reason,
+            url,
+            refresh: false,
+        })
     }
 
     /// Списки для сверки: `None` — ещё не всё загружено (без данных FckCensor
@@ -592,20 +675,13 @@ impl Library {
         }
         let mut dropped = Vec::new();
         for track in std::mem::take(&mut self.off.wanted) {
-            let (id, search) = match self.offline_target(&track) {
-                Target::Copy(id) => (id, false),
-                Target::Search => (track.id.clone(), true),
-                Target::Skip => {
-                    dropped.push(track.id);
-                    continue;
+            let origin = track.id.clone();
+            match self.offline_job(track, Reason::Single) {
+                Some(job) => {
+                    self.off.queue.push_manual(job);
                 }
-            };
-            self.off.queue.push_manual(Download {
-                track,
-                id,
-                search,
-                reason: Reason::Single,
-            });
+                None => dropped.push(origin),
+            }
         }
         self.offline_unwant(dropped);
     }
@@ -697,9 +773,10 @@ impl Library {
             let store = store.clone();
             let likes = self.offline_likes();
             let partial = self.off.partial;
+            let local = self.local_like_ids();
             tasks.push(Task::perform(
                 async move {
-                    blocking(move || scan(&store, prefs, likes.as_deref(), partial))
+                    blocking(move || scan(&store, prefs, likes.as_deref(), partial, local.as_ref()))
                         .await
                         .map_err(|err| err.to_string())
                 },
@@ -740,20 +817,23 @@ impl Library {
             let Some(job) = self.off.queue.start() else {
                 break;
             };
-            let manual = !matches!(job.reason, Reason::Liked(_));
-            // Играющий трек, уже открытый в плеере, берём из памяти.
+            let manual = !job.refresh && !matches!(job.reason, Reason::Liked(_));
+            // Играющий трек, уже открытый в плеере, берём из памяти. Плеер
+            // узнаёт его по номеру, а звук по ссылке — по самой ссылке.
+            let sound = job.url.clone().unwrap_or_else(|| job.id.clone());
             let playing = self.player.loaded
                 && !job.search
-                && self.current().is_some_and(|track| {
-                    matches!(
-                        self.decide(track),
-                        Decision::Play(Sound::Track(id)) if id == job.id
-                    )
-                });
+                && self
+                    .current()
+                    .is_some_and(|track| match self.decide(track) {
+                        Decision::Play(Sound::Track(id)) => job.url.is_none() && id == sound,
+                        Decision::Play(Sound::Url(url)) => url == sound,
+                        _ => false,
+                    });
             let keep = match &self.engine {
                 Ok(engine) if playing => {
-                    store.hint(&job.id, &job.track);
-                    Some(engine.keep(job.id.clone(), job.reason))
+                    store.hint(&sound, &job.track);
+                    Some(engine.keep(sound, job.reason))
                 }
                 _ => None,
             };
@@ -793,6 +873,8 @@ impl Library {
         self.off.by_origin.clear();
         self.off.played_only.clear();
         self.off.wanted.clear();
+        self.off.downloaded = Arc::default();
+        self.downloaded_changed();
         self.off.metered_timer = None;
         self.off.error = None;
         self.off.backoff = None;
@@ -858,7 +940,7 @@ impl Library {
                         // Не записалось — спросим в следующий запуск.
                         let _ = blocking(move || store.update(&changes)).await;
                     },
-                    |()| Message::Noop,
+                    |()| msg(Msg::Rescan),
                 );
                 (task, None)
             }
@@ -878,6 +960,10 @@ impl Library {
                 self.show_snapshot(tracks);
                 (Task::none(), None)
             }
+            Msg::Rescan => {
+                self.offline_changed();
+                (Task::none(), None)
+            }
             Msg::SnapshotSaved => {
                 self.off.snapshot_saving = false;
                 (Task::none(), None)
@@ -891,20 +977,14 @@ impl Library {
             return None;
         }
         let title = self.shown(&track).display_title();
-        let (id, search) = match self.offline_target(&track) {
-            Target::Copy(id) => (id, false),
-            Target::Search => (track.id.clone(), true),
-            Target::Skip => {
-                return Some(Effect::Toast(format!(
-                    "«{title}» нельзя скачать: он играет не из Яндекса или недоступен"
-                )));
-            }
-        };
-        let job = Download {
-            track,
-            id,
-            search,
-            reason: Reason::Single,
+        let own_file = matches!(self.decide(&track), Decision::Play(Sound::File(_)));
+        let Some(job) = self.offline_job(track, Reason::Single) else {
+            let why = if own_file {
+                "он играет из вашего файла, а тот уже на этом устройстве"
+            } else {
+                "трек недоступен"
+            };
+            return Some(Effect::Toast(format!("«{title}» нельзя скачать: {why}")));
         };
         let wanted = Some(job.track.clone());
         if !self.off.queue.push_manual(job) {
@@ -944,6 +1024,7 @@ impl Library {
         if let Target::Copy(id) = self.offline_target(&track) {
             self.off.have.remove(&id);
         }
+        self.off.have.remove(&offline::url_key(&origin));
         let title = self.shown(&track).display_title();
         let task = Task::perform(
             async move {
@@ -967,13 +1048,30 @@ impl Library {
         }
         self.off.used = found.used;
         self.off.count = found.count;
-        if let Some(downloads) = found.downloads {
+        if self.off.downloaded.as_ref() != &found.downloaded {
+            self.off.downloaded = Arc::new(found.downloaded);
+            self.downloaded_changed();
+        } else {
+            // Названия те же, а что отмечено скачанным, могло измениться.
+            self.refresh_only_downloaded();
+        }
+        if let Some(mut downloads) = found.downloads {
             // Устаревшая сверка: следом придёт свежая.
             if !self.off.dirty {
+                // Копии по ссылке, чья ссылка в списке сменилась.
+                if !self.net_off && self.replacements_ready() {
+                    let queued = downloads.iter().map(|job| job.track.id.clone()).collect();
+                    let url = |track: &Track| match self.decide(track) {
+                        Decision::Play(Sound::Url(url)) => Some(url),
+                        _ => None,
+                    };
+                    downloads.extend(sync::stale(&found.index, url, &queued));
+                }
                 self.off.queue.set_auto(downloads);
             }
         }
-        if found.undescribed.is_empty() || self.off.described {
+        // Без сети не спрашиваем: спросим, когда она вернётся.
+        if found.undescribed.is_empty() || self.off.described || self.net_off {
             return Task::none();
         }
         let Some(http) = self.http.clone() else {
@@ -981,15 +1079,43 @@ impl Library {
         };
         self.off.described = true;
         let (token, keys) = (self.token.clone(), found.undescribed);
+        // Номера треков из списка FckCensor Яндексу не шлём.
+        let listed: Vec<(String, Track)> = keys
+            .iter()
+            .filter(|key| own_track(offline::key_track(key)))
+            .filter_map(|key| {
+                let track = self.censor_list()?.listed_track(offline::key_track(key))?;
+                Some((key.clone(), track))
+            })
+            .collect();
+        let keys: Vec<String> = keys
+            .into_iter()
+            .filter(|key| !own_track(offline::key_track(key)))
+            .collect();
         Task::perform(
             async move {
-                let tracks = api::fetch_tracks(&http, &token.access_token, &keys, |_| {}).await;
-                tracks
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|track| track.title.is_some())
-                    .map(|track| (track.id.clone(), track))
-                    .collect()
+                let ids: Vec<String> = keys
+                    .iter()
+                    .map(|key| offline::key_track(key).to_owned())
+                    .collect();
+                let tracks = if ids.is_empty() {
+                    Vec::new()
+                } else {
+                    api::fetch_tracks(&http, &token.access_token, &ids, |_| {})
+                        .await
+                        .unwrap_or_default()
+                };
+                let mut described = listed;
+                for key in keys {
+                    let id = offline::key_track(&key);
+                    if let Some(track) = tracks
+                        .iter()
+                        .find(|track| track.id == id && track.title.is_some())
+                    {
+                        described.push((key.clone(), track.clone()));
+                    }
+                }
+                described
             },
             |tracks| msg(Msg::Described(tracks)),
         )
@@ -1090,6 +1216,8 @@ impl Library {
             }
             Done::Failed { limited, text } => {
                 if !self.off.queue.retry(job, manual) && manual {
+                    // Попытки кончились — просьбу больше не повторяем.
+                    self.offline_unwant(vec![origin.to_owned()]);
                     effect = Some(Effect::Toast(sentence(&format!(
                         "Не удалось скачать «{title}»: {text}"
                     ))));
@@ -1112,8 +1240,14 @@ impl Library {
         })
     }
 
+    /// Номера сердец треков из списка FckCensor; `None` — ещё не прочитаны.
+    fn local_like_ids(&self) -> Option<HashSet<String>> {
+        let uid = self.status.account().uid;
+        self.local_likes.as_ref().map(|likes| likes.ids(uid))
+    }
+
     /// Ход загрузки одной строкой.
-    fn offline_status(&self) -> String {
+    pub(super) fn offline_status(&self) -> String {
         let (running, waiting) = self.off.queue.counts();
         let mut text = if running + waiting == 0 {
             "Загрузок нет".to_owned()
@@ -1323,6 +1457,16 @@ mod tests {
         ] {
             assert!(!needs_recheck(metered, waiting, paused));
         }
+    }
+
+    #[test]
+    fn hearts_kept_on_the_device_are_not_taken_for_removed_likes() {
+        let local: HashSet<String> = ["600000001000001".to_owned()].into();
+        assert!(keeps_local_like("600000001000001", Some(&local)));
+        assert!(!keeps_local_like("600000001000002", Some(&local)));
+        // Сердца ещё не прочитаны: свои треки не трогаем.
+        assert!(keeps_local_like("600000001000002", None));
+        assert!(!keeps_local_like("5", None));
     }
 
     #[test]

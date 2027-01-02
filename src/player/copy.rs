@@ -9,7 +9,7 @@ use super::buffer::Failure;
 use super::download::{self, Relink};
 use super::output::Shared;
 use crate::api::{StreamInfo, StreamSource};
-use crate::offline::{Offline, OfflineError, Reason};
+use crate::offline::{self, Offline, OfflineError, Reason};
 
 /// Итог просьбы сохранить играющий трек.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,13 +33,7 @@ pub(super) async fn track(
     if let Some(offline) = offline {
         let read = tokio::task::spawn_blocking(move || offline.load(&id)).await;
         if let Ok(Ok(Some(copy))) = read {
-            // Признак и значок — до байт: декодер не должен их обогнать.
-            from_copy.store(true, Ordering::SeqCst);
-            shared.set_stream(copy.info);
-            if let Err(failure) = buffer.fill(copy.data) {
-                buffer.fail(failure);
-            }
-            return;
+            return fill(&shared, &from_copy, copy);
         }
     }
     let Some(relink) = relink else {
@@ -48,6 +42,55 @@ pub(super) async fn track(
     };
     let on_link = move |source: &StreamSource| shared.set_stream(source.info());
     download::run(buffer, audio_http, relink, on_link).await;
+}
+
+/// То же для звука по прямой ссылке `url`: копия, взятая по этой ссылке, а
+/// без неё — сама ссылка.
+pub(super) async fn linked(
+    offline: Option<Offline>,
+    url: String,
+    shared: Arc<Shared>,
+    from_copy: Arc<AtomicBool>,
+    audio_http: reqwest::Client,
+    relink: Relink,
+) {
+    if let Some(offline) = offline {
+        let read = tokio::task::spawn_blocking(move || offline.load_url(&url)).await;
+        if let Ok(Ok(Some(copy))) = read {
+            return fill(&shared, &from_copy, copy);
+        }
+    }
+    let buffer = shared.buffer.clone();
+    let on_link = move |source: &StreamSource| shared.set_stream(source.info());
+    download::run(buffer, audio_http, relink, on_link).await;
+}
+
+/// Копия целиком в буфер сеанса.
+fn fill(shared: &Shared, from_copy: &AtomicBool, copy: offline::Copy) {
+    // Признак и значок — до байт: декодер не должен их обогнать.
+    from_copy.store(true, Ordering::SeqCst);
+    shared.set_stream(copy.info);
+    if let Err(failure) = shared.buffer.fill(copy.data) {
+        shared.buffer.fail(failure);
+    }
+}
+
+/// Записывает копию звука по ссылке `url` из `data`; без них — добавляет
+/// причину готовой копии. Блокирует поток.
+pub(super) fn keep_url(
+    offline: &Offline,
+    url: &str,
+    data: Option<Vec<u8>>,
+    reason: Reason,
+) -> Result<Kept, OfflineError> {
+    let saved = match data {
+        Some(data) => offline.put_url(url, &data, reason)?,
+        None => match offline.find_url(url)? {
+            Some(key) => offline.add_reason(&key, reason)?,
+            None => false,
+        },
+    };
+    Ok(if saved { Kept::Saved } else { Kept::NotReady })
 }
 
 /// Виновата ли копия в ошибке: тогда её удаляют и играют поток.

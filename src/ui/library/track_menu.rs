@@ -282,6 +282,8 @@ pub(super) struct Facts {
     pub can_offline: bool,
     /// Уже скачан.
     pub downloaded: bool,
+    /// Без сети: пункты, которым нужен сервис, скрыты.
+    pub no_net: bool,
     /// Копия только из «прослушанного».
     pub played_only: bool,
     pub album: bool,
@@ -318,8 +320,21 @@ pub(super) fn main_entries(f: &Facts) -> Vec<Entry> {
     add(f.album, Slot::Album);
     add(f.artist, Slot::Artist);
     add(true, Slot::About);
+    if f.no_net {
+        slots.retain(|slot| {
+            !matches!(
+                slot,
+                Slot::Wave
+                    | Slot::Dislike { .. }
+                    | Slot::AddToPlaylist
+                    | Slot::Lyrics
+                    | Slot::About
+            )
+        });
+    }
     let mut entries: Vec<Entry> = slots.into_iter().map(Entry::Slot).collect();
-    if f.censor {
+    // Замена ищется в каталоге: без сети её не подобрать.
+    if f.censor && !f.no_net {
         entries.push(Entry::Separator);
         entries.push(Entry::Slot(Slot::Replace));
         entries.push(Entry::Slot(Slot::PickFile));
@@ -479,6 +494,7 @@ impl Library {
             can_download: self.can_download(),
             can_offline: self.can_offline(),
             downloaded: self.is_offline(track),
+            no_net: self.net_off,
             played_only: self.is_played_only(track),
             album: shown.album_id.is_some(),
             artist: shown.artists.iter().any(|artist| artist.id.is_some()),
@@ -2038,10 +2054,25 @@ mod tests {
     }
 
     #[test]
+    fn without_network_service_entries_are_hidden() {
+        let f = Facts {
+            no_net: true,
+            ..facts()
+        };
+        let all = slots(&main_entries(&f));
+        for slot in [Slot::AddToPlaylist, Slot::Lyrics, Slot::About] {
+            assert!(!all.contains(&slot), "{slot:?}");
+        }
+        assert!(!all.contains(&Slot::Dislike { on: false }));
+        assert!(all.contains(&Slot::PlayNext));
+    }
+
+    #[test]
     fn downloaded_track_offers_removal_instead_of_download() {
         let f = Facts {
             can_offline: true,
             downloaded: true,
+            no_net: false,
             playable: false,
             ..facts()
         };

@@ -30,7 +30,7 @@ use crate::download::{self, Access, DownloadError};
 use crate::player::MAX_LEN;
 use crate::storage::{self, AppDirs};
 use crate::ui::queue_store::StoredTrack;
-pub use index::{Entry, Index, Reason, Reasons, Stop, Wanted};
+pub use index::{Entry, Index, Reason, Reasons, Stop, Wanted, is_url_key, key_track, url_key};
 pub use limits::Limits;
 pub use prefs::Prefs;
 
@@ -384,11 +384,58 @@ impl Offline {
         self.put_at(self.epoch(), id, data, info, reason)
     }
 
+    /// Сохраняет звук, взятый по прямой ссылке `url`. Номер трека — из
+    /// подсказки по ссылке ([`Offline::hint`]); без неё сохранить нечего.
+    /// Уже есть копия по этой ссылке — добавляет причину.
+    pub fn put_url(&self, url: &str, data: &[u8], reason: Reason) -> Result<bool, OfflineError> {
+        let track = lock(&self.inner.settings).hints.get(url).cloned();
+        let Some(track) = track else {
+            return Ok(false);
+        };
+        let info = url_info(data)?;
+        let key = url_key(&track.id);
+        self.put_from(self.epoch(), &key, Some(url), data, info, reason)?;
+        Ok(true)
+    }
+
+    /// Ключ копии, взятой по ссылке `url`.
+    pub fn find_url(&self, url: &str) -> Result<Option<String>, OfflineError> {
+        self.with(|_, index| {
+            Ok(index
+                .tracks
+                .iter()
+                .find(|(_, entry)| entry.source.as_deref() == Some(url))
+                .map(|(key, _)| key.clone()))
+        })
+    }
+
+    /// Копия, взятая по ссылке `url`, для плеера ([`Offline::load`]).
+    pub fn load_url(&self, url: &str) -> Result<Option<Copy>, OfflineError> {
+        match self.find_url(url)? {
+            Some(key) => self.load(&key),
+            None => Ok(None),
+        }
+    }
+
     /// То же для загрузки, начатой при номере `epoch` ([`Offline::epoch`]).
     pub fn put_at(
         &self,
         epoch: u64,
         id: &str,
+        data: &[u8],
+        info: StreamInfo,
+        reason: Reason,
+    ) -> Result<(), OfflineError> {
+        self.put_from(epoch, id, None, data, info, reason)
+    }
+
+    /// То же для звука по ссылке `source` (`None` — звук Яндекса). Копия под
+    /// тем же ключом, взятая по другой ссылке, заменяется.
+    fn put_from(
+        &self,
+        epoch: u64,
+        id: &str,
+        source: Option<&str>,
         data: &[u8],
         info: StreamInfo,
         reason: Reason,
@@ -399,13 +446,29 @@ impl Offline {
         if !download::is_audio(data) || data.len() as u64 > MAX_LEN {
             return Err(OfflineError::NotAudio);
         }
-        let hint = lock(&self.inner.settings).hints.get(id).cloned();
+        let hint = lock(&self.inner.settings)
+            .hints
+            .get(source.unwrap_or(id))
+            .cloned();
         self.with_epoch(Some(epoch), |dir, index| {
-            if self.mark(dir, index, id, reason)? {
+            let same = index
+                .tracks
+                .get(id)
+                .is_none_or(|old| old.source.as_deref() == source);
+            if same && self.mark(dir, index, id, reason)? {
                 return Ok(());
             }
             let size = data.len() as u64;
             let mut entry = Entry::new(info, size, now());
+            entry.source = source.map(str::to_owned);
+            // Замена устаревшей копии: её причины и данные остаются.
+            if let Some(old) = index.tracks.get(id) {
+                entry.reasons = old.reasons;
+                entry.played = old.played;
+                if let Some(track) = old.track() {
+                    entry.describe(&track);
+                }
+            }
             entry.mark(reason, now());
             let mut next = index.tracks.clone();
             // Прежняя копия того же трека под другим номером (заменили на
@@ -464,7 +527,11 @@ impl Offline {
         id: &str,
         reason: Reason,
     ) -> Result<bool, OfflineError> {
-        let hint = lock(&self.inner.settings).hints.get(id).cloned();
+        // Подсказка о треке копии по ссылке лежит под самой ссылкой.
+        let hint = index.tracks.get(id).and_then(|entry| {
+            let key = entry.source.as_deref().unwrap_or(id);
+            lock(&self.inner.settings).hints.get(key).cloned()
+        });
         let Some(entry) = index.tracks.get_mut(id) else {
             return Ok(false);
         };
@@ -729,6 +796,49 @@ impl Offline {
             None => Ok(()),
         }
     }
+}
+
+/// Сведения о звуке по ссылке: сервис их не называет, узнаём по файлу.
+fn url_info(data: &[u8]) -> Result<StreamInfo, OfflineError> {
+    download::codec_of(data)
+        .map(|codec| StreamInfo { codec, kbps: None })
+        .ok_or(OfflineError::NotAudio)
+}
+
+/// Скачивает звук по прямой ссылке `url` в копию трека `track` — тем же
+/// кодом, что «Сохранить файлом». Копия по этой ссылке уже есть — без трафика.
+pub async fn save_url(
+    offline: &Offline,
+    access: &Access<'_>,
+    track: &Track,
+    url: &str,
+    reason: Reason,
+) -> Result<(), OfflineError> {
+    let key = url_key(&track.id);
+    if !safe_id(&key) {
+        return Err(OfflineError::BadId);
+    }
+    offline.hint(url, track);
+    let epoch = offline.epoch();
+    let (store, id, link) = (offline.clone(), key.clone(), url.to_owned());
+    let exists = blocking(move || {
+        let same = store
+            .entry(&id)?
+            .is_some_and(|entry| entry.source.as_deref() == Some(link.as_str()));
+        let exists = same && store.add_reason(&id, reason)?;
+        if !exists {
+            store.check_free(0)?;
+        }
+        Ok(exists)
+    })
+    .await?;
+    if exists {
+        return Ok(());
+    }
+    let data = download::fetch_url(access, url).await?;
+    let info = url_info(&data)?;
+    let (store, link) = (offline.clone(), url.to_owned());
+    blocking(move || store.put_from(epoch, &key, Some(&link), &data, info, reason)).await
 }
 
 /// Скачивает трек в хранилище «как пришёл»: ссылка, докачка и повторы — те же,

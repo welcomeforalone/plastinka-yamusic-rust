@@ -189,7 +189,7 @@ impl Warning {
 
 impl Track {
     /// Заглушка для трека, данные которого получить не удалось.
-    pub(super) fn missing(id: &str) -> Self {
+    pub(crate) fn missing(id: &str) -> Self {
         Self {
             id: id.to_owned(),
             title: None,
@@ -1091,9 +1091,18 @@ mod tests {
     #[tokio::test]
     async fn implausible_ids_are_never_sent() {
         let sent = RefCell::new(Vec::new());
-        let ids: Vec<String> = ["5", "0", "-1", "2147483648", "abc", "", "12"]
-            .map(str::to_owned)
-            .into();
+        let ids: Vec<String> = [
+            "5",
+            "0",
+            "-1",
+            "2147483648",
+            "600000001000001",
+            "abc",
+            "",
+            "12",
+        ]
+        .map(str::to_owned)
+        .into();
         let tracks = load_tracks(
             &ids,
             |batch: Vec<String>| {

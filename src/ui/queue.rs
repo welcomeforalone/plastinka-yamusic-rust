@@ -20,8 +20,15 @@ use crate::relink::CopyRef;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListKey {
     Liked,
-    /// «Мне нравится», отфильтрованный поиском по запросу.
+    /// «Мне нравится», отфильтрованный поиском по запросу или переключателем
+    /// «Только скачанные».
     LikedFound(String),
+    /// «Скачанное»: все копии.
+    Downloaded,
+    /// «Скачанное», отфильтрованное поиском.
+    DownloadedFound(String),
+    /// Найденное поиском без сети (по запросу).
+    LocalFound(String),
     /// Страницы по номеру их записи в истории переходов.
     Album(u64),
     Playlist(u64),
@@ -58,6 +65,9 @@ impl ListKey {
         match self {
             Self::Liked
             | Self::LikedFound(_)
+            | Self::Downloaded
+            | Self::DownloadedFound(_)
+            | Self::LocalFound(_)
             | Self::Album(_)
             | Self::Playlist(_)
             | Self::ArtistPopular(_)

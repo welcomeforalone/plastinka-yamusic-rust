@@ -350,6 +350,21 @@ impl Covers {
         self.pump(http)
     }
 
+    /// Сеть вернулась: не загрузившиеся обложки просим снова.
+    pub fn retry_failed(&mut self) {
+        let mut freed = 0;
+        self.entries.retain(|_, entry| {
+            let failed = matches!(entry, Entry::Failed { .. });
+            if failed {
+                freed += entry.weight();
+            }
+            !failed
+        });
+        self.cached_bytes = self.cached_bytes.saturating_sub(freed);
+        self.big
+            .retain(|(_, entry)| !matches!(entry, BigEntry::Failed));
+    }
+
     /// Кладёт запись, поддерживая сумму весов (старая запись того же ключа
     /// вычитается).
     fn put(&mut self, key: Key, entry: Entry) {

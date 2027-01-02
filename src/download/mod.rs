@@ -229,6 +229,13 @@ pub(crate) async fn fetch_track(
     Ok((data, info))
 }
 
+/// Звук по прямой ссылке целиком: те же проверки и повторы, что у «Сохранить
+/// файлом».
+pub(crate) async fn fetch_url(access: &Access<'_>, url: &str) -> Result<Vec<u8>, DownloadError> {
+    let (data, _) = fetch_audio(access, &Resolved::Url(url.to_owned())).await?;
+    Ok(data)
+}
+
 /// Итог одного задания.
 #[derive(Debug)]
 pub enum Outcome {

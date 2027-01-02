@@ -29,6 +29,25 @@ pub enum Reason {
     Played,
 }
 
+/// Начало ключа копии, взятой по прямой ссылке: звук Яндекса того же номера
+/// лежит под самим номером, и путать их нельзя.
+const URL_PREFIX: &str = "url-";
+
+/// Ключ копии по прямой ссылке для трека `origin` из списка.
+pub fn url_key(origin: &str) -> String {
+    format!("{URL_PREFIX}{origin}")
+}
+
+/// Это ключ копии по прямой ссылке: Яндексу такой номер не шлют.
+pub fn is_url_key(key: &str) -> bool {
+    key.starts_with(URL_PREFIX)
+}
+
+/// Номер трека за ключом копии.
+pub fn key_track(key: &str) -> &str {
+    key.strip_prefix(URL_PREFIX).unwrap_or(key)
+}
+
 /// Все причины хранения копии. Без причин копия удаляется.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -69,6 +88,10 @@ pub struct Entry {
     #[serde(default)]
     pub played: Option<u64>,
     pub reasons: Reasons,
+    /// Прямая ссылка, по которой взят звук (копия с ключом [`url_key`]).
+    /// `None` — звук Яндекса или индекс восстановлен по файлам.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Данные трека, чтобы показать и включить его без сети. У копии под
     /// чужим номером (замена, другой релиз) это трек из списка, а не замена.
     /// `None` — индекс восстановлен по файлам, дозагрузим при сети.
@@ -86,7 +109,9 @@ impl Entry {
 
     /// Номер трека из списка, вместо которого лежит копия `key`.
     pub fn origin<'a>(&'a self, key: &'a str) -> &'a str {
-        self.meta.as_deref().map_or(key, |meta| meta.id.as_str())
+        self.meta
+            .as_deref()
+            .map_or_else(|| key_track(key), |meta| meta.id.as_str())
     }
 
     pub fn has_meta(&self) -> bool {
@@ -106,8 +131,23 @@ impl Entry {
             saved,
             played: None,
             reasons: Reasons::default(),
+            source: None,
             meta: None,
         }
+    }
+
+    /// Запись для тестов окна: сохранена в `saved`, с данными `track`.
+    #[cfg(test)]
+    pub(crate) fn sample(saved: u64, track: Option<&Track>) -> Self {
+        let info = StreamInfo {
+            codec: Codec::Mp3,
+            kbps: None,
+        };
+        let mut entry = Self::new(info, 1, saved);
+        if let Some(track) = track {
+            entry.describe(track);
+        }
+        entry
     }
 
     pub fn info(&self) -> StreamInfo {

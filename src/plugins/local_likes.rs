@@ -4,7 +4,7 @@
 //! `<настройки>/local-likes.json`, отдельно для каждого аккаунта. Сам трек не
 //! сохраняем: его собирает список.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -55,6 +55,16 @@ impl LocalLikes {
                     .collect(),
             });
         }
+    }
+
+    /// Номера треков с сердцем у аккаунта.
+    pub fn ids(&self, uid: u64) -> HashSet<String> {
+        self.accounts
+            .get(&uid)
+            .into_iter()
+            .flatten()
+            .map(|like| like.id.clone())
+            .collect()
     }
 
     /// Вставляет треки аккаунта в «Мне нравится» на их места. `build`

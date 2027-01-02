@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
-use super::{Change, Index, Limits, Reason};
+use super::{Change, Entry, Index, Limits, Reason, is_url_key, url_key};
 use crate::api::Track;
 
 /// Сколько загрузок идёт сразу.
@@ -24,7 +24,9 @@ pub enum Target {
     Copy(String),
     /// Номер станет известен после поиска версии без цензуры.
     Search,
-    /// Играет не потоком Яндекса (ссылка, свой файл) или не играет вовсе.
+    /// Прямая ссылка из списка FckCensor: копия под ключом [`url_key`].
+    Url(String),
+    /// Свой файл пользователя или не играет вовсе.
     Skip,
 }
 
@@ -45,6 +47,10 @@ pub struct Download {
     pub id: String,
     pub search: bool,
     pub reason: Reason,
+    /// Звук по прямой ссылке, а не потоком Яндекса.
+    pub url: Option<String>,
+    /// Замена устаревшей копии, а не просьба пользователя.
+    pub refresh: bool,
 }
 
 /// Итог просмотра списка лайков.
@@ -86,6 +92,11 @@ pub fn scan(index: &Index, limits: &Limits, likes: &[Like], auto: bool) -> Scan 
         }
         let existing = match &like.target {
             Target::Copy(id) => index.tracks.get_key_value(id),
+            // Копия по прежней ссылке устарела: качаем заново.
+            Target::Url(url) => index
+                .tracks
+                .get_key_value(&url_key(origin))
+                .filter(|(_, entry)| is_current(entry, url)),
             _ => by_origin
                 .get(origin)
                 .and_then(|key| index.tracks.get_key_value(*key)),
@@ -104,18 +115,65 @@ pub fn scan(index: &Index, limits: &Limits, likes: &[Like], auto: bool) -> Scan 
         if index.bad.contains(origin) || stop.is_some_and(|rank| like.rank <= rank) {
             continue;
         }
-        let (id, search) = match &like.target {
-            Target::Copy(id) => (id.clone(), false),
-            _ => (origin.to_owned(), true),
+        let (id, search, url) = match &like.target {
+            Target::Copy(id) => (id.clone(), false, None),
+            Target::Url(url) => (url_key(origin), false, Some(url.clone())),
+            _ => (origin.to_owned(), true, None),
         };
         scan.downloads.push(Download {
             track: like.track.clone(),
             id,
             search,
             reason: Reason::Liked(like.rank),
+            url,
+            refresh: false,
         });
     }
     scan
+}
+
+/// Годится ли копия по ссылке под нынешнюю ссылку `url`. Без записанной
+/// ссылки (индекс восстановлен по файлам) — играет как есть.
+pub fn is_current(entry: &Entry, url: &str) -> bool {
+    entry.source.as_deref().is_none_or(|source| source == url)
+}
+
+/// Копии по ссылке, чья ссылка в списке сменилась: их перекачать. `current` —
+/// нынешняя ссылка для трека (`None` — играет уже не по ссылке: не трогаем).
+/// Треки из `queued` уже в очереди.
+pub fn stale(
+    index: &Index,
+    current: impl Fn(&Track) -> Option<String>,
+    queued: &HashSet<String>,
+) -> Vec<Download> {
+    index
+        .tracks
+        .iter()
+        .filter(|(key, _)| is_url_key(key))
+        .filter_map(|(key, entry)| {
+            let track = entry.track()?;
+            let url = current(&track)?;
+            if is_current(entry, &url)
+                || queued.contains(&track.id)
+                || index.bad.contains(&track.id)
+            {
+                return None;
+            }
+            let reason = match entry.reasons.liked {
+                Some(rank) => Reason::Liked(rank),
+                None if entry.reasons.single => Reason::Single,
+                None => Reason::Played,
+            };
+            Some(Download {
+                track,
+                id: key.clone(),
+                search: false,
+                reason,
+                url: Some(url),
+                refresh: true,
+            })
+        })
+        .collect()
 }
 
 /// Очередь загрузок: сначала ручные, затем лайки от новых к старым.
@@ -285,7 +343,7 @@ impl Queue {
 mod tests {
     use super::*;
     use crate::api::{Codec, StreamInfo, Warning};
-    use crate::offline::{Entry, Stop};
+    use crate::offline::Stop;
 
     fn track(id: &str) -> Track {
         Track {
@@ -339,6 +397,30 @@ mod tests {
 
     fn wanted(scan: &Scan) -> Vec<&str> {
         scan.downloads.iter().map(|job| job.id.as_str()).collect()
+    }
+
+    #[test]
+    fn changed_link_makes_the_copy_stale() {
+        let (_, mut entry) = copy("5", Some(2));
+        assert!(is_current(&entry, "any"));
+        entry.source = Some("old".to_owned());
+        assert!(is_current(&entry, "old"));
+        assert!(!is_current(&entry, "new"));
+        let index = Index {
+            tracks: [(url_key("5"), entry)].into(),
+            ..Index::default()
+        };
+        let none = HashSet::new();
+        let jobs = stale(&index, |_| Some("new".to_owned()), &none);
+        let job = jobs.first().unwrap();
+        assert_eq!(job.id, url_key("5"));
+        assert_eq!(job.url.as_deref(), Some("new"));
+        assert!(job.refresh && job.reason == Reason::Liked(2));
+        assert!(stale(&index, |_| Some("old".to_owned()), &none).is_empty());
+        // Трек играет уже не по ссылке — старую копию не трогаем.
+        assert!(stale(&index, |_| None, &none).is_empty());
+        let queued = HashSet::from(["5".to_owned()]);
+        assert!(stale(&index, |_| Some("new".to_owned()), &queued).is_empty());
     }
 
     #[test]
@@ -432,6 +514,8 @@ mod tests {
             id: id.to_owned(),
             search: false,
             reason,
+            url: None,
+            refresh: false,
         }
     }
 

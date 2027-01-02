@@ -291,6 +291,7 @@ impl App {
                     return remember;
                 };
                 library.go_online(&permit, status);
+                self.covers.retry_failed();
                 let flush = self.flush_library();
                 let sync = self.bind_sync();
                 let history = self.bind_history_sync();

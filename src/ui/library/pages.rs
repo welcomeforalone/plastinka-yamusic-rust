@@ -225,6 +225,13 @@ pub enum ShelfId {
 }
 
 impl Collections {
+    /// Забыть незагруженное: разделы запросятся заново.
+    pub(super) fn forget_unready(&mut self) {
+        self.playlists = self.playlists.take().filter(|load| load.ready().is_some());
+        self.albums = self.albums.take().filter(|load| load.ready().is_some());
+        self.artists = self.artists.take().filter(|load| load.ready().is_some());
+    }
+
     pub fn is_expanded(&self, shelf: ShelfId) -> bool {
         self.expanded.contains(&shelf)
     }
@@ -489,6 +496,9 @@ impl Library {
             tasks.push(self.jump(0.0));
         }
         tasks.push(self.load_collection(section, false, http));
+        if section == Section::Downloaded {
+            self.off.rescan();
+        }
         // История обновляется при каждом открытии вкладки.
         if section == Section::History {
             tasks.push(self.history_load(http));
@@ -613,6 +623,19 @@ impl Library {
             },
             move |loaded| Message::PageLoaded(serial, page, loaded),
         )
+    }
+
+    /// Открытая страница не загрузилась (или ещё не загружена).
+    pub(super) fn page_unready(&self) -> bool {
+        self.stack.last().is_some_and(|entry| match &entry.page {
+            Page::Album { load, .. } => load.ready().is_none(),
+            Page::Playlist { load, .. } => load.ready().is_none(),
+            Page::Artist { load, .. } => load.ready().is_none(),
+            Page::ArtistTracks { load, .. } => {
+                load.ready().is_none_or(|paged| paged.error.is_some())
+            }
+            Page::TopArtists { load } => load.ready().is_none(),
+        })
     }
 
     /// «Повторить» на странице с ошибкой.
@@ -932,6 +955,11 @@ impl Library {
     pub(super) fn search_input(&mut self, text: String) -> Task<Message> {
         self.search.input = text;
         self.search.edit = self.search.edit.wrapping_add(1);
+        if self.net_off {
+            self.selected = None;
+            self.refresh_local_search();
+            return self.jump(0.0);
+        }
         let edit = self.search.edit;
         if self.search.input.trim().is_empty() {
             // Пустое поле — сразу подсказка, без ожидания.
@@ -948,7 +976,7 @@ impl Library {
         edit: Option<u64>,
         http: Option<&reqwest::Client>,
     ) -> Task<Message> {
-        if edit.is_some_and(|edit| edit != self.search.edit) {
+        if self.net_off || edit.is_some_and(|edit| edit != self.search.edit) {
             return Task::none();
         }
         let query = self.search.input.trim().to_owned();
@@ -1213,7 +1241,9 @@ impl Library {
             ListKey::Liked => self.liked_tracks(),
             ListKey::LikedFound(query) => {
                 let tracks = self.liked_tracks()?;
-                let shown = super::filter::matching(&self.haystacks, query)?;
+                let Some(shown) = self.liked_shown(query) else {
+                    return Some(tracks);
+                };
                 Some(Arc::new(
                     shown
                         .into_iter()
@@ -1226,6 +1256,11 @@ impl Library {
             | ListKey::ArtistPopular(serial)
             | ListKey::ArtistTracks(serial)
             | ListKey::TopTracks(serial) => page_tracks(*serial),
+            ListKey::Downloaded => Some(self.downloaded_list("")),
+            ListKey::DownloadedFound(query) => Some(self.downloaded_list(query)),
+            ListKey::LocalFound(query) => {
+                (*query == self.search.input).then(|| self.down.found.clone())
+            }
             ListKey::Detached
             | ListKey::History
             | ListKey::Wave

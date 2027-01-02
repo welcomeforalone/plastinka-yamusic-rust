@@ -52,7 +52,7 @@ use tokio::sync::{mpsc as async_mpsc, oneshot};
 
 use crate::api::{self, AudioQuality, Codec, OfflinePermit, PlaybackPermit, StreamInfo};
 use crate::net;
-use crate::offline::{Offline, OfflineError, Reason};
+use crate::offline::{self, Offline, OfflineError, Reason};
 use crate::storage::token::StoredToken;
 pub use buffer::MAX_LEN;
 use buffer::{Failure, LinkFailure, StreamBuffer};
@@ -517,10 +517,18 @@ impl Control {
     /// Сообщает офлайну играющий трек: его не вытесняют.
     fn mark_playing(&self, sound: Option<&Sound>) {
         if let Some(offline) = &self.offline {
-            offline.set_playing(match sound {
-                Some(Sound::Track(id)) => Some(id),
-                _ => None,
-            });
+            match sound {
+                Some(Sound::Track(id)) => offline.set_playing(Some(id)),
+                // Ключ копии по ссылке ищется в индексе: не в этом потоке.
+                Some(Sound::Url(url)) => {
+                    let (offline, url) = (offline.clone(), url.clone());
+                    self.runtime.spawn_blocking(move || {
+                        let key = offline.find_url(&url).ok().flatten();
+                        offline.set_playing(key.as_deref());
+                    });
+                }
+                _ => offline.set_playing(None),
+            }
         }
     }
 
@@ -627,7 +635,11 @@ impl Control {
                 let task = self.track(&shared, track_id.clone(), mp3_only, offline, &from_copy);
                 (task, None)
             }
-            Sound::Url(url) => (self.direct(&shared, url.clone()), None),
+            Sound::Url(url) => {
+                let offline = self.offline.clone().filter(|_| !skip_copy);
+                let task = self.direct(&shared, url.clone(), offline, &from_copy);
+                (task, None)
+            }
             Sound::File(path) => {
                 let path = path.clone();
                 let extension = path
@@ -689,8 +701,10 @@ impl Control {
         // обрыв) просят тот же формат, иначе размер файла изменился бы.
         let quality = self.quality;
         let copy_id = track_id.clone();
-        // Без пропуска к потоку запроса нет вовсе.
-        let relink: Option<download::Relink> = self.streaming.then(|| -> download::Relink {
+        // Без пропуска к потоку запроса нет вовсе, как и для копии по ссылке:
+        // Яндекс такого номера не знает.
+        let streaming = self.streaming && !offline::is_url_key(&track_id);
+        let relink: Option<download::Relink> = streaming.then(|| -> download::Relink {
             Box::new(move || {
                 let (http, token, track_id) = (http.clone(), token.clone(), track_id.clone());
                 Box::pin(async move {
@@ -716,9 +730,16 @@ impl Control {
     /// Загрузка звука по прямой ссылке из списка FckCensor. Ссылка
     /// постоянная: «переполучение» возвращает её же. Кодек в значке — MP3,
     /// битрейт неизвестен; формат определяет декодер.
-    fn direct(&self, shared: &Arc<Shared>, url: String) -> tokio::task::JoinHandle<()> {
+    fn direct(
+        &self,
+        shared: &Arc<Shared>,
+        url: String,
+        offline: Option<Offline>,
+        from_copy: &Arc<AtomicBool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let link = url.clone();
         let relink: download::Relink = Box::new(move || {
-            let url = url.clone();
+            let url = link.clone();
             Box::pin(async move {
                 Ok(api::StreamSource::Url {
                     url,
@@ -727,14 +748,14 @@ impl Control {
                 })
             })
         });
-        let (buffer, audio_http, session) = (
-            shared.buffer.clone(),
-            self.audio_http.clone(),
+        self.runtime.spawn(copy::linked(
+            offline,
+            url,
             shared.clone(),
-        );
-        let on_link = move |source: &api::StreamSource| session.set_stream(source.info());
-        self.runtime
-            .spawn(download::run(buffer, audio_http, relink, on_link))
+            from_copy.clone(),
+            self.audio_http.clone(),
+            relink,
+        ))
     }
 
     /// Копия играющего трека по просьбе окна ([`Player::keep`]).
@@ -747,20 +768,29 @@ impl Control {
         let playing = self
             .session
             .as_ref()
-            .filter(|session| matches!(&session.sound, Sound::Track(id) if *id == track));
+            .filter(|session| match &session.sound {
+                Sound::Track(id) => *id == track,
+                Sound::Url(url) => *url == track,
+                Sound::File(_) => false,
+            });
         let (Some(offline), Some(session)) = (self.offline.clone(), playing) else {
             let _ = reply.send(Ok(Kept::NotReady));
             return;
         };
         let from_copy = session.from_copy.load(Ordering::SeqCst);
         let shared = session.shared.clone();
+        let linked = matches!(session.sound, Sound::Url(_));
         self.runtime.spawn_blocking(move || {
             let data = if from_copy {
                 None
             } else {
                 shared.buffer.complete()
             };
-            let result = copy::keep(&offline, &track, data, shared.stream(), reason);
+            let result = if linked {
+                copy::keep_url(&offline, &track, data, reason)
+            } else {
+                copy::keep(&offline, &track, data, shared.stream(), reason)
+            };
             let _ = reply.send(result);
         });
     }
@@ -768,12 +798,15 @@ impl Control {
     /// Трек доигран до конца: при [`Player::set_keep_played`] он остаётся
     /// копией (или получает причину «сыграно»).
     fn keep_finished(&self, sound: &Sound, shared: &Arc<Shared>, from_copy: bool) {
-        let (true, Some(offline), Sound::Track(track)) =
-            (self.keep_played, self.offline.clone(), sound)
-        else {
+        let (true, Some(offline)) = (self.keep_played, self.offline.clone()) else {
             return;
         };
-        let (track, shared) = (track.clone(), shared.clone());
+        let (track, linked) = match sound {
+            Sound::Track(id) => (id.clone(), false),
+            Sound::Url(url) => (url.clone(), true),
+            Sound::File(_) => return,
+        };
+        let shared = shared.clone();
         self.runtime.spawn_blocking(move || {
             let data = if from_copy {
                 None
@@ -781,7 +814,11 @@ impl Control {
                 shared.buffer.take_complete()
             };
             // Нет места или прав — музыка играет дальше, копии просто нет.
-            let _ = copy::keep(&offline, &track, data, shared.stream(), Reason::Played);
+            let _ = if linked {
+                copy::keep_url(&offline, &track, data, Reason::Played)
+            } else {
+                copy::keep(&offline, &track, data, shared.stream(), Reason::Played)
+            };
         });
     }
 
@@ -818,12 +855,19 @@ impl Control {
             // позиции.
             if let Err(error) = &result
                 && copy::broken(error, from_copy)
-                && let Sound::Track(track) = &session.sound
+                && !matches!(session.sound, Sound::File(_))
             {
                 if let Some(offline) = self.offline.clone() {
-                    let track = track.clone();
+                    let sound = session.sound.clone();
                     // Пометка: эту копию офлайн по кругу не качает.
-                    self.runtime.spawn_blocking(move || offline.reject(&track));
+                    self.runtime.spawn_blocking(move || match sound {
+                        Sound::Track(track) => offline.reject(&track),
+                        Sound::Url(url) => match offline.find_url(&url)? {
+                            Some(key) => offline.reject(&key),
+                            None => Ok(()),
+                        },
+                        Sound::File(_) => Ok(()),
+                    });
                 }
                 let (sound, norm) = (session.sound.clone(), session.norm);
                 let (position, paused) = (shared.position(), shared.is_paused());

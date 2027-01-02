@@ -25,6 +25,7 @@ use crate::api::{self, Track, Ymd};
 use crate::datasync::{
     DeviceInfo, HistoryState, RealHistorySync, RemoteDevice, SharedPlay, SyncError, history_trace,
 };
+use crate::plugins::restored::own_track;
 use crate::storage;
 use crate::ui::history::LocalPlay;
 
@@ -194,6 +195,11 @@ fn foreign_plays(
         .collect()
 }
 
+/// Номера треков из списка FckCensor отдельно от номеров Яндекса.
+fn split_own(ids: Vec<String>) -> (Vec<String>, Vec<String>) {
+    ids.into_iter().partition(|id| own_track(id))
+}
+
 /// Свои и чужие прослушивания одним журналом по времени (от старых к новым).
 /// За день трек остаётся один раз: самый свежий (при равенстве — свой), с
 /// именем того устройства, где он играл последним.
@@ -357,6 +363,9 @@ impl Library {
 
     /// Запускает полный цикл, если расписание разрешает.
     pub(super) fn hsync_start(&mut self, reason: Reason) -> Task<Message> {
+        if self.net_off {
+            return Task::none();
+        }
         let facts = self.hsync_facts(Instant::now());
         if !should_sync(reason, &facts) {
             self.hsync_trace_skip("цикл", &format!("{reason:?}"), &facts);
@@ -467,11 +476,9 @@ impl Library {
     }
 
     /// Запрашивает модели треков, которых у нас ещё нет (одной пачкой).
-    fn hsync_want_models(&mut self, http: Option<&reqwest::Client>) -> Task<Message> {
-        let Some(http) = http.cloned() else {
-            history_trace(|| "модели: нет http-клиента".to_owned());
-            return Task::none();
-        };
+    /// Номера из списка FckCensor Яндексу не шлём: их данные берутся из списка,
+    /// а пока его нет — когда он придёт.
+    pub(super) fn hsync_want_models(&mut self, http: Option<&reqwest::Client>) -> Task<Message> {
         let mut ids: Vec<String> = Vec::new();
         for (play, _) in newest_foreign(&self.hsync.devices, FOREIGN_LIMIT) {
             let id = &play.track_id;
@@ -482,9 +489,26 @@ impl Library {
                 ids.push(id.clone());
             }
         }
+        let (listed, ids) = split_own(ids);
+        if let Some(list) = self.censor_list() {
+            let mut added = false;
+            for id in &listed {
+                if let Some(track) = list.listed_track(id) {
+                    self.hsync.models.insert(id.clone(), track);
+                    added = true;
+                }
+            }
+            if added {
+                self.refresh_history_shown();
+            }
+        }
         if ids.is_empty() {
             return Task::none();
         }
+        let Some(http) = http.cloned() else {
+            history_trace(|| "модели: нет http-клиента".to_owned());
+            return Task::none();
+        };
         self.hsync.requested.extend(ids.iter().cloned());
         history_trace(|| format!("модели: запрошено {}", ids.len()));
         let token = self.token.access_token.clone();
@@ -503,11 +527,15 @@ impl Library {
     /// времени. `None` — чужих нет, журнал прежний. Запоминает подписи
     /// устройств.
     pub(super) fn hsync_merged(&mut self) -> Option<Vec<LocalPlay>> {
-        let foreign = if self.hsync.enabled {
+        let mut foreign = if self.hsync.enabled {
             foreign_plays(&self.hsync.devices, &self.hsync.models, FOREIGN_LIMIT)
         } else {
             Vec::new()
         };
+        // Без плагина треков из списка нет и строк о них тоже.
+        if !self.plugins.fckcensor {
+            foreign.retain(|play| !own_track(&play.track.id));
+        }
         if foreign.is_empty() {
             self.hsync.labels.clear();
             return None;
@@ -847,6 +875,14 @@ mod tests {
             track.title = None;
         }
         assert!(foreign_plays(&devices, &stub, 10).is_empty());
+    }
+
+    #[test]
+    fn listed_tracks_are_kept_away_from_yandex() {
+        let ids = ["5", "600000001000001", "12", "600000000000000"].map(str::to_owned);
+        let (own, yandex) = split_own(ids.into());
+        assert_eq!(own, ["600000001000001", "600000000000000"]);
+        assert_eq!(yandex, ["5", "12"]);
     }
 
     #[test]

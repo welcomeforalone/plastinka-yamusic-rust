@@ -11,6 +11,7 @@ mod browse;
 mod copies;
 mod deck;
 mod device_sync;
+mod downloaded;
 mod downloads;
 mod history_screen;
 mod history_sync;
@@ -447,6 +448,8 @@ pub enum Section {
     Wave,
     Search,
     Liked,
+    /// Офлайн-копии.
+    Downloaded,
     Playlists,
     Albums,
     Artists,
@@ -462,6 +465,7 @@ impl Section {
             Self::Wave => "Моя волна",
             Self::Search => "Поиск",
             Self::Liked => "Мне нравится",
+            Self::Downloaded => "Скачанное",
             Self::Playlists => "Плейлисты",
             Self::Albums => "Альбомы",
             Self::Artists => "Исполнители",
@@ -476,6 +480,7 @@ impl Section {
             Self::Wave => Icon::Wave,
             Self::Search => Icon::Search,
             Self::Liked => Icon::Heart,
+            Self::Downloaded => Icon::Download,
             Self::Playlists => Icon::Playlist,
             Self::Albums => Icon::Album,
             Self::Artists => Icon::Artist,
@@ -529,6 +534,8 @@ pub enum Message {
     /// Поиск трека в списке: новый текст запроса.
     Search(String),
     ClearSearch,
+    /// «Только скачанные» в «Мне нравится».
+    ToggleOnlyDownloaded,
     /// Строка списка выбрана.
     Select(ListKey, usize),
     /// Включить трек списка.
@@ -792,6 +799,10 @@ pub struct Library {
     dl: downloads::Downloads,
     /// Офлайн: копии, настройки, загрузки.
     off: offline::OfflineUi,
+    /// Плашка «Нет сети»: появляется и уходит плавно.
+    banner: Animation<bool>,
+    /// Списки из копий: «Скачанное», «Только скачанные», поиск без сети.
+    down: downloaded::Down,
     /// Сети нет: играют только копии.
     net_off: bool,
     /// Окно запущено без сети: пропуска к потоку у него нет.
@@ -1152,6 +1163,8 @@ impl Library {
             tasks: Vec::new(),
             dl: downloads::Downloads::default(),
             off: offline::OfflineUi::new(copies),
+            down: downloaded::Down::default(),
+            banner: anim::settled(matches!(permit, Permit::Offline(_)), anim::PANEL),
             net_off: matches!(permit, Permit::Offline(_)),
             offline_permit: match permit {
                 Permit::Offline(permit) => Some(permit),
@@ -1473,7 +1486,7 @@ impl Library {
     /// Новый запрос: список фильтруется и встаёт в начало.
     fn search(&mut self, query: String) -> Task<Message> {
         self.query = query;
-        self.shown = filter::matching(&self.haystacks, &self.query);
+        self.shown = self.liked_shown(&self.query);
         self.selected = None;
         self.jump(0.0)
     }
@@ -1486,6 +1499,9 @@ impl Library {
         }
         match self.section {
             Section::Liked if !self.query.is_empty() => Some(self.search(String::new())),
+            Section::Downloaded if !self.down.query.is_empty() => {
+                Some(self.search_downloaded(String::new()))
+            }
             Section::Search if !self.search.input.is_empty() => Some(self.clear_catalog_search()),
             _ => None,
         }
@@ -1501,6 +1517,12 @@ impl Library {
                 // Поле стоит в шапке и прокручивается вместе со списком.
                 Task::batch([self.jump(0.0), iced::widget::operation::focus(SEARCH_ID)])
             };
+        }
+        if self.section == Section::Downloaded
+            && self.stack.is_empty()
+            && !self.off.downloaded().is_empty()
+        {
+            return Task::batch([self.jump(0.0), iced::widget::operation::focus(SEARCH_ID)]);
         }
         if self.section == Section::Search && self.stack.is_empty() {
             return iced::widget::operation::focus(pages::CATALOG_SEARCH_ID);
@@ -1568,6 +1590,8 @@ impl Library {
         let offline = matches!(
             message,
             Message::LikesLoaded(_)
+                | Message::LocalLikesLoaded(_)
+                | Message::LocalLikesSaved(_)
                 | Message::Plugin(
                     PluginMsg::CensorDisk(_)
                         | PluginMsg::CensorRefreshed(_)
@@ -1577,7 +1601,18 @@ impl Library {
         if !self.net_off && nonet::lost_network(&message) {
             self.net_check = true;
         }
+        // Пришёл список FckCensor: в нём данные треков чужой истории, которых
+        // нет в Яндексе.
+        let censor = matches!(
+            message,
+            Message::Plugin(PluginMsg::CensorDisk(_) | PluginMsg::CensorRefreshed(_))
+        );
         let (task, effect) = self.handle(message, http);
+        if censor {
+            self.off.describe_again();
+            let models = self.hsync_want_models(http.filter(|_| !self.net_off));
+            self.tasks.push(models);
+        }
         if lists {
             self.note_all();
         }
@@ -1613,6 +1648,11 @@ impl Library {
         if self.together_intercept(&message) {
             return (Task::none(), None);
         }
+        if let Some(effect) = self.refused_without_network(&message) {
+            return (Task::none(), Some(effect));
+        }
+        // Без сети запросов нет: виды покажут «Нет сети».
+        let http = http.filter(|_| !self.net_off);
         let effect = match message {
             Message::Together(msg) => return self.together_msg(msg, http),
             Message::Listen(msg) => return self.listen_msg(msg),
@@ -1678,7 +1718,7 @@ impl Library {
                     self.haystacks = tracks.iter().map(filter::haystack).collect();
                     self.liked = tracks.iter().map(|track| track.id.clone()).collect();
                     self.likes = Likes::Ready(tracks);
-                    self.shown = filter::matching(&self.haystacks, &self.query);
+                    self.shown = self.liked_shown(&self.query);
                     if changed {
                         self.likes_changed();
                     }
@@ -1732,8 +1772,15 @@ impl Library {
                 self.glide = None;
                 return (scroll_list(offset.clamp(0.0, self.max_scroll())), None);
             }
+            Message::Search(query) if self.section == Section::Downloaded => {
+                return (self.search_downloaded(query), None);
+            }
             Message::Search(query) => return (self.search(query), None),
+            Message::ClearSearch if self.section == Section::Downloaded => {
+                return (self.search_downloaded(String::new()), None);
+            }
             Message::ClearSearch => return (self.search(String::new()), None),
+            Message::ToggleOnlyDownloaded => return (self.toggle_only_downloaded(), None),
             Message::Select(key, index) => {
                 self.selected = Some((key, index));
                 None
@@ -2082,7 +2129,7 @@ impl Library {
         let ids: Vec<String> = self.tracks().iter().map(|track| track.id.clone()).collect();
         self.liked.extend(ids);
         self.haystacks = self.tracks().iter().map(filter::haystack).collect();
-        self.shown = filter::matching(&self.haystacks, &self.query);
+        self.shown = self.liked_shown(&self.query);
         if let Some(queue) = &mut self.queue
             && matches!(queue.key, ListKey::Liked | ListKey::LikedFound(_))
         {
@@ -2137,7 +2184,8 @@ impl Library {
     /// только про поток Яндекса: свой файл и поиск версии без цензуры нет.
     fn report_begin(&mut self, track: &Track, decision: &Decision) {
         let (id, reportable) = match decision {
-            Decision::Play(Sound::Track(id)) => (id.clone(), true),
+            // Копия по прямой ссылке — не поток Яндекса.
+            Decision::Play(Sound::Track(id)) => (id.clone(), !crate::offline::is_url_key(id)),
             _ => (track.id.clone(), false),
         };
         let shown = self.shown(track);
@@ -2223,6 +2271,8 @@ impl Library {
             self.history.record(previous, self.player.sounded);
         }
         self.now_playing = Some(track.clone());
+        // Прежний трек мог остаться копией («прослушанное»).
+        self.off.rescan();
         if let Some(queue) = &mut self.queue {
             queue.current = index;
         }
@@ -2263,7 +2313,7 @@ impl Library {
         }
         match decision {
             Decision::Play(sound) => {
-                if let Sound::Track(id) = &sound {
+                if let Sound::Track(id) | Sound::Url(id) = &sound {
                     self.offline_hint(id, &track);
                 }
                 let norm = self.sound_norm(&sound, &track);
@@ -2708,6 +2758,7 @@ impl Library {
         let content: Element<'a, App> = match (self.stack.last(), self.section) {
             (Some(entry), _) => self.page_view(entry, covers, turn, moment.now),
             (None, Section::Liked) => self.liked(covers, turn),
+            (None, Section::Downloaded) => self.downloaded_view(covers),
             (None, Section::Wave) => self.wave_view(covers, turn, moment.now),
             (None, Section::Settings) => settings::view(
                 settings::Ctx {
@@ -2732,14 +2783,11 @@ impl Library {
                 self.collection_view(covers, turn, moment.now)
             }
         };
-        let wave = self.stack.is_empty() && self.section == Section::Wave;
-        let content: Element<'a, App> = if self.net_off {
-            let banner = theme::line(nonet::BANNER, Style::Secondary, theme::text_secondary());
-            column![container(banner).padding([8, 24]), content].into()
-        } else {
-            content
-        };
-        let panel = container(super::appear(content, moment.page))
+        let wave = self.stack.is_empty() && self.section == Section::Wave && !self.net_off;
+        // Плашка не проявляется заново со страницей: она одна на все.
+        let content = super::appear(content, moment.page);
+        let content = column![self.net_banner(moment.now), content];
+        let panel = container(content)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| container::Style {
@@ -3041,11 +3089,17 @@ impl Library {
             item(Section::Search),
             collection,
             item(Section::Liked),
-            item(Section::Playlists),
-            item(Section::Albums),
-            item(Section::Artists),
-            item(Section::History),
         ];
+        // «Скачанное» видно, когда есть что показывать.
+        let downloaded_visible = self.downloaded_in_menu();
+        if downloaded_visible {
+            menu = menu.push(item(Section::Downloaded));
+        }
+        menu = menu
+            .push(item(Section::Playlists))
+            .push(item(Section::Albums))
+            .push(item(Section::Artists))
+            .push(item(Section::History));
         // «Статистика» (YandexMusicTime) видна, только если плагин и пункт
         // включены; без неё меню на один пункт короче.
         let stats_visible = listen::stats_in_menu(&self.plugins);
@@ -3067,7 +3121,7 @@ impl Library {
             });
         let menu = anim::nav_highlight(
             menu,
-            menu_index(self.section, stats_visible),
+            menu_index(self.section, stats_visible, downloaded_visible),
             self.nav_glide.map(|(_, started)| started),
             glide,
             theme::base_selected(),
@@ -3108,6 +3162,7 @@ impl Library {
             || self.glide.is_some()
             || self.wave_tint_running(now)
             || self.nav_gliding(now)
+            || self.banner.is_animating(now)
     }
 
     fn account_card(&self, compact: bool, pixel_scale: f32) -> Element<'_, App> {
@@ -3229,19 +3284,28 @@ impl Library {
         // Поле поиска всегда на одном месте в дереве виджетов, даже когда
         // ничего не нашлось: иначе при вводе оно теряло бы фокус.
         let below: Element<'a, App> = if self.shown_count() == 0 {
+            // Пусто без запроса — из-за «Только скачанные».
+            let (text, reset, press) = if self.query.trim().is_empty() {
+                (
+                    "В «Мне нравится» пока нет скачанных треков.".to_owned(),
+                    "Показать все",
+                    Message::ToggleOnlyDownloaded,
+                )
+            } else {
+                (
+                    format!(
+                        "В «Мне нравится» нет треков по запросу «{}».",
+                        self.query.trim()
+                    ),
+                    "Сбросить поиск",
+                    Message::ClearSearch,
+                )
+            };
             container(state_block(
                 widgets::badge(Icon::Search, theme::text_secondary(), theme::surface_2()),
                 "Ничего не нашлось",
-                format!(
-                    "В «Мне нравится» нет треков по запросу «{}».",
-                    self.query.trim()
-                ),
-                widgets::action(
-                    Kind::Secondary,
-                    Some(Icon::Close),
-                    "Сбросить поиск",
-                    Some(Lib(Message::ClearSearch)),
-                ),
+                text,
+                widgets::action(Kind::Secondary, Some(Icon::Close), reset, Some(Lib(press))),
             ))
             .height(NOTHING_FOUND)
             .into()
@@ -3252,7 +3316,7 @@ impl Library {
             Space::new().height(browse::TOP_PAD),
             browse::inset(self.liked_header(tracks)),
             Space::new().height(browse::HEADER_GAP),
-            browse::inset(search_box(&self.query)),
+            browse::inset(self.liked_search_row()),
             Space::new().height(SEARCH_GAP),
             below,
         ]
@@ -3293,7 +3357,8 @@ impl Library {
         let actions = if tracks.is_empty() {
             Space::new().into()
         } else {
-            self.list_actions(&ListKey::Liked, true, true)
+            // «Слушать» играет то, что показано.
+            self.list_actions(&self.liked_key(), self.shown_count() > 0, true)
         };
         browse::detail_header(
             head,
@@ -3306,14 +3371,19 @@ impl Library {
         )
     }
 
-    /// Строки «Мне нравится». Номер в строке — номер трека во всём списке,
-    /// даже при поиске; очередь при поиске — найденные треки.
-    fn liked_rows<'a>(&'a self, tracks: &'a [Track], covers: &'a Covers) -> Element<'a, App> {
-        let key = if self.query.trim().is_empty() {
+    /// Список «Мне нравится», как он показан.
+    fn liked_key(&self) -> ListKey {
+        if self.query.trim().is_empty() && self.shown.is_none() {
             ListKey::Liked
         } else {
             ListKey::LikedFound(self.query.clone())
-        };
+        }
+    }
+
+    /// Строки «Мне нравится». Номер в строке — номер трека во всём списке,
+    /// даже при поиске; очередь при поиске — найденные треки.
+    fn liked_rows<'a>(&'a self, tracks: &'a [Track], covers: &'a Covers) -> Element<'a, App> {
+        let key = self.liked_key();
         let filtered = !matches!(key, ListKey::Liked);
         let head = self.liked_head(tracks);
         self.scroller(self.body(), Some(head), move |row| {
@@ -4245,22 +4315,25 @@ fn sidebar_toggle<'a>(collapsed: bool) -> Element<'a, App> {
 
 /// Номер пункта `section` в колонке меню ([`Library::sidebar`]): под ним
 /// рисуется подсветка. Порядок тот же, что у детей колонки.
-fn menu_index(section: Section, stats_visible: bool) -> usize {
+fn menu_index(section: Section, stats_visible: bool, downloaded_visible: bool) -> usize {
     // 0 — шапка, 1 — отступ, 4 — «Коллекция», потом (если виден пункт
     // «Статистика» — 10) распорка, настройки, отступ, карточка аккаунта.
     // Скрытый пункт не сдвигает остальные; раздел, которого нет в меню,
     // получает номер несуществующего ребёнка, подсветки у него нет.
+    let extra = usize::from(downloaded_visible);
     match section {
         Section::Wave => 2,
         Section::Search => 3,
         Section::Liked => 5,
-        Section::Playlists => 6,
-        Section::Albums => 7,
-        Section::Artists => 8,
-        Section::History => 9,
-        Section::Stats if stats_visible => 10,
+        Section::Downloaded if downloaded_visible => 6,
+        Section::Downloaded => usize::MAX,
+        Section::Playlists => 6 + extra,
+        Section::Albums => 7 + extra,
+        Section::Artists => 8 + extra,
+        Section::History => 9 + extra,
+        Section::Stats if stats_visible => 10 + extra,
         Section::Stats => usize::MAX,
-        Section::Settings => 11 + usize::from(stats_visible),
+        Section::Settings => 11 + usize::from(stats_visible) + extra,
     }
 }
 
@@ -4452,6 +4525,27 @@ fn search_box(query: &str) -> Element<'_, App> {
     ))
     .max_width(SEARCH_WIDTH)
     .into()
+}
+
+/// То же поле для других видов: со своим номером и подсказкой.
+fn search_box_with<'a>(
+    id: &'static str,
+    placeholder: &'static str,
+    query: &'a str,
+    on_input: impl Fn(String) -> App + 'a,
+    on_clear: App,
+) -> Element<'a, App> {
+    search_field(
+        SearchField {
+            id,
+            placeholder,
+            height: SEARCH_HEIGHT,
+        },
+        query,
+        on_input,
+        None,
+        on_clear,
+    )
 }
 
 /// Поле поиска с лупой, крестик сбрасывает запрос.
@@ -4692,16 +4786,16 @@ mod tests {
     #[test]
     fn hidden_stats_item_does_not_shift_the_highlight() {
         // С пунктом «Статистика»: он 10-й, настройки на одну позицию ниже.
-        assert_eq!(menu_index(Section::History, true), 9);
-        assert_eq!(menu_index(Section::Stats, true), 10);
-        assert_eq!(menu_index(Section::Settings, true), 12);
+        assert_eq!(menu_index(Section::History, true, false), 9);
+        assert_eq!(menu_index(Section::Stats, true, false), 10);
+        assert_eq!(menu_index(Section::Settings, true, false), 12);
         // Без него: порядок прежний, у скрытого раздела подсветки нет.
-        assert_eq!(menu_index(Section::History, false), 9);
-        assert_eq!(menu_index(Section::Settings, false), 11);
-        assert_eq!(menu_index(Section::Stats, false), usize::MAX);
+        assert_eq!(menu_index(Section::History, false, false), 9);
+        assert_eq!(menu_index(Section::Settings, false, false), 11);
+        assert_eq!(menu_index(Section::Stats, false, false), usize::MAX);
         assert_eq!(
-            menu_index(Section::Wave, false),
-            menu_index(Section::Wave, true)
+            menu_index(Section::Wave, false, false),
+            menu_index(Section::Wave, true, false)
         );
     }
 
