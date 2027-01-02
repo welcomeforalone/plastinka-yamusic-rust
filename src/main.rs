@@ -456,13 +456,17 @@ async fn discard_token(http: &reqwest::Client, app: &OAuthApp, access_token: &st
 }
 
 async fn logout() -> Result<(), CliError> {
-    let (loaded, deleted) = storage::blocking(|| {
+    let (loaded, deleted, copies) = storage::blocking(|| {
         let store = TokenStore::open()?;
         // Удаляем и то, что прочитать не удалось: повреждённую запись, дубли.
         let loaded = store.load();
-        Ok((loaded, store.delete()?))
+        let deleted = store.delete()?;
+        Ok((loaded, deleted, plastinka::offline::forget_all()))
     })
     .await?;
+    if let Err(err) = copies {
+        warn(format_args!("{err}"));
+    }
     if deleted {
         // Сбой вывода не должен помешать отзыву.
         let _ = say("Токен удалён с этого компьютера.");

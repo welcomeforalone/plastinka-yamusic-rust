@@ -2936,7 +2936,12 @@ impl App {
         };
         // Сначала удаляем токен с компьютера, отзываем после удаления.
         Task::perform(
-            in_storage(|| TokenStore::open()?.delete().map(|_| ())),
+            in_storage(|| {
+                TokenStore::open()?.delete()?;
+                // Офлайн-копии уходят вместе с аккаунтом; сбой не отменяет выход.
+                let _ = crate::offline::forget_all();
+                Ok(())
+            }),
             move |result| Message::LoggedOut(token.clone(), result),
         )
     }

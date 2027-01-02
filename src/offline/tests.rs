@@ -1,0 +1,463 @@
+#![cfg(test)]
+
+use std::path::PathBuf;
+
+use super::*;
+
+const MP3: StreamInfo = StreamInfo {
+    codec: Codec::Mp3,
+    kbps: Some(320),
+};
+
+/// Временная папка теста: удаляется при выходе.
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("plastinka-offline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn store(&self, uid: u64) -> Offline {
+        let offline = Offline::new(&self.0, uid);
+        offline.ignore_disk();
+        offline
+    }
+
+    fn file(&self, uid: u64, name: &str) -> PathBuf {
+        self.0.join(uid.to_string()).join(name)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Похожее на MP3: синхрослово и нули.
+fn mp3(len: usize) -> Vec<u8> {
+    let mut data = vec![0; len];
+    for (to, from) in data.iter_mut().zip([0xFF, 0xFB, 0x90, 0x00]) {
+        *to = from;
+    }
+    data
+}
+
+fn put(store: &Offline, id: &str, len: usize, reason: Reason) -> Result<(), OfflineError> {
+    store.put(id, &mp3(len), MP3, reason)
+}
+
+fn ids(store: &Offline) -> Vec<String> {
+    store.entries().unwrap().into_keys().collect()
+}
+
+#[test]
+fn copy_is_saved_without_extension_and_read_back() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    put(&store, "42", 100, Reason::Single).unwrap();
+    assert_eq!(std::fs::read(temp.file(1, "42")).unwrap(), mp3(100));
+    assert!(temp.file(1, "index.json").is_file());
+    let copy = store.load("42").unwrap().unwrap();
+    assert_eq!((copy.data, copy.info), (mp3(100), MP3));
+    assert!(store.entry("42").unwrap().unwrap().played.is_some());
+    assert_eq!(store.total_size().unwrap(), 100);
+    assert!(store.load("43").unwrap().is_none());
+}
+
+#[test]
+fn reasons_add_up_and_last_one_removes_the_file() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    put(&store, "1", 10, Reason::Liked(5)).unwrap();
+    put(&store, "1", 10, Reason::Played).unwrap();
+    let reasons = store.entry("1").unwrap().unwrap().reasons;
+    assert_eq!((reasons.liked, reasons.played), (Some(5), true));
+    assert!(!store.remove_reason("1", Reason::Liked(0)).unwrap());
+    assert!(temp.file(1, "1").is_file());
+    assert!(store.remove_reason("1", Reason::Played).unwrap());
+    assert!(!temp.file(1, "1").exists());
+}
+
+#[test]
+fn lost_or_broken_index_is_rebuilt_from_files() {
+    let temp = Temp::new();
+    let dir = temp.0.join("1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("7"), mp3(50)).unwrap();
+    std::fs::write(dir.join("8"), b"<html>").unwrap();
+    for broken in [None, Some("не json"), Some(r#"{"version":99,"tracks":{}}"#)] {
+        match broken {
+            Some(text) => std::fs::write(dir.join("index.json"), text).unwrap(),
+            None => assert!(!dir.join("index.json").exists()),
+        }
+        // Каждый раз новое хранилище: старое уже прочитало индекс.
+        let store = temp.store(1);
+        let entry = store.entry("7").unwrap().unwrap();
+        assert_eq!((entry.codec, entry.size), (Codec::Mp3, 50));
+        assert!(entry.reasons.played);
+        assert_eq!(ids(&store), ["7"]);
+        assert!(!dir.join("8").exists(), "не звук удалён");
+        assert!(dir.join("index.json").is_file());
+        drop(store);
+        std::fs::remove_file(dir.join("index.json")).unwrap();
+    }
+}
+
+#[test]
+fn wrong_size_unknown_and_unfinished_files_are_removed() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    put(&store, "1", 100, Reason::Single).unwrap();
+    put(&store, "2", 100, Reason::Single).unwrap();
+    drop(store);
+    // Укороченный файл, файл без записи и обрыв посреди записи.
+    std::fs::write(temp.file(1, "1"), mp3(40)).unwrap();
+    std::fs::write(temp.file(1, "3"), mp3(100)).unwrap();
+    std::fs::write(temp.file(1, "4.part"), mp3(30)).unwrap();
+    std::fs::write(temp.file(1, "index.json.part"), b"{").unwrap();
+    let store = temp.store(1);
+    assert_eq!(ids(&store), ["2"]);
+    let mut names: Vec<_> = std::fs::read_dir(temp.0.join("1"))
+        .unwrap()
+        .map(|item| item.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["2", "index.json"]);
+}
+
+#[test]
+fn copy_damaged_while_open_is_dropped_on_load() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    put(&store, "1", 100, Reason::Single).unwrap();
+    put(&store, "2", 100, Reason::Single).unwrap();
+    std::fs::write(temp.file(1, "1"), mp3(99)).unwrap();
+    std::fs::write(temp.file(1, "2"), vec![b'x'; 100]).unwrap();
+    for id in ["1", "2"] {
+        assert!(store.load(id).unwrap().is_none());
+        assert!(!temp.file(1, id).exists());
+        assert!(store.entry(id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn other_account_does_not_see_the_copy() {
+    let temp = Temp::new();
+    put(&temp.store(1), "1", 10, Reason::Single).unwrap();
+    assert!(temp.store(2).load("1").unwrap().is_none());
+    assert!(temp.store(1).load("1").unwrap().is_some());
+}
+
+#[test]
+fn unsafe_track_numbers_are_rejected() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    let long = "1".repeat(65);
+    for id in [
+        "",
+        ".",
+        "..",
+        "../1",
+        "a/b",
+        r"a\b",
+        "C:1",
+        "1.part",
+        "index.json",
+        "con",
+        "COM1",
+        "тест",
+        "1 2",
+        long.as_str(),
+    ] {
+        assert!(
+            matches!(
+                put(&store, id, 10, Reason::Single),
+                Err(OfflineError::BadId)
+            ),
+            "{id:?}"
+        );
+        assert!(store.load(id).unwrap().is_none(), "{id:?}");
+    }
+    for id in ["29238706", "0f6c8a5e-1b2c-4d3e-9f00-123456789abc"] {
+        put(&store, id, 10, Reason::Single).unwrap();
+    }
+    // Чужой номер в подправленном индексе не становится путём.
+    let text = std::fs::read_to_string(temp.file(1, "index.json")).unwrap();
+    std::fs::write(
+        temp.file(1, "index.json"),
+        text.replace("29238706", "../../x"),
+    )
+    .unwrap();
+    drop(store);
+    assert_eq!(ids(&temp.store(1)).len(), 1);
+}
+
+#[test]
+fn not_audio_is_not_saved() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    let result = store.put("1", b"<html>", MP3, Reason::Single);
+    assert!(matches!(result, Err(OfflineError::NotAudio)));
+    assert!(!temp.file(1, "1").exists());
+}
+
+#[test]
+fn logout_removes_all_accounts_and_closes_open_stores() {
+    let temp = Temp::new();
+    let first = temp.store(1);
+    put(&first, "1", 10, Reason::Single).unwrap();
+    put(&temp.store(2), "1", 10, Reason::Single).unwrap();
+    remove_all(&temp.0).unwrap();
+    assert!(!temp.0.exists());
+    // Запоздавшая загрузка ничего не воскрешает.
+    assert!(matches!(
+        put(&first, "2", 10, Reason::Single),
+        Err(OfflineError::Closed)
+    ));
+    assert!(!temp.0.exists());
+    put(&temp.store(1), "2", 10, Reason::Single).unwrap();
+}
+
+#[test]
+fn clear_removes_everything_and_keeps_working() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    put(&store, "1", 10, Reason::Single).unwrap();
+    put(&temp.store(2), "1", 10, Reason::Single).unwrap();
+    store.clear().unwrap();
+    assert!(!temp.0.exists());
+    assert!(ids(&store).is_empty());
+    put(&store, "2", 10, Reason::Single).unwrap();
+}
+
+fn limits(liked: Option<usize>, played: usize, bytes: u64) -> Limits {
+    Limits {
+        liked,
+        played,
+        bytes,
+    }
+}
+
+#[test]
+fn limits_evict_on_save_and_protect_manual_and_playing() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    store.set_limits(limits(Some(2), 2, 1000));
+    put(&store, "1", 100, Reason::Liked(10)).unwrap();
+    put(&store, "2", 100, Reason::Liked(20)).unwrap();
+    // Третий лайк новее: уходит самый старый.
+    put(&store, "3", 100, Reason::Liked(30)).unwrap();
+    assert_eq!(ids(&store), ["2", "3"]);
+    // Лайк старее всех хранимых не сохраняется, никого не трогая.
+    let old = put(&store, "4", 100, Reason::Liked(1));
+    assert!(matches!(old, Err(OfflineError::OverCount)));
+    assert_eq!(ids(&store), ["2", "3"]);
+    // Места нет: вручную скачанное вытесняет сыгранное и старые лайки.
+    put(&store, "5", 100, Reason::Played).unwrap();
+    store.set_playing(Some("5"));
+    put(&store, "6", 750, Reason::Single).unwrap();
+    assert_eq!(ids(&store), ["3", "5", "6"]);
+    assert!(!temp.file(1, "2").exists());
+    // Остались ручная и играющий: новой не хватает места, ничего не удалено.
+    store.set_limits(limits(Some(2), 2, 900));
+    let over = put(&store, "7", 200, Reason::Single);
+    assert!(matches!(over, Err(OfflineError::Limit)));
+    assert_eq!(ids(&store), ["3", "5", "6"]);
+    // Уменьшение лимита приводит в порядок по просьбе.
+    store.enforce().unwrap();
+    assert_eq!(ids(&store), ["5", "6"]);
+}
+
+#[test]
+fn low_disk_space_stops_saving() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    lock(&store.inner.settings).free = |_| Some(RESERVE + 5);
+    let result = put(&store, "1", 10, Reason::Single);
+    assert!(matches!(result, Err(OfflineError::DiskFull)));
+    assert!(!temp.file(1, "1").exists());
+    lock(&store.inner.settings).free = |_| Some(RESERVE + 10);
+    put(&store, "1", 10, Reason::Single).unwrap();
+}
+
+/// Свободное место настоящего диска узнаётся и для ещё не созданной папки.
+#[cfg(windows)]
+#[test]
+fn free_space_is_known_on_windows() {
+    let temp = Temp::new();
+    assert!(disk::free(&temp.0.join("нет").join("такой")).unwrap() > 0);
+}
+
+/// Копия есть — `save` не ходит в сеть.
+#[test]
+fn save_of_existing_copy_makes_no_requests() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    put(&store, "1", 10, Reason::Single).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let http = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(proxy).unwrap())
+        .build()
+        .unwrap();
+    let access = Access {
+        http: &http,
+        audio_http: &http,
+        token: "test",
+        quality: crate::api::AudioQuality::default(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(save(&store, &access, "1", Reason::Played))
+        .unwrap();
+    assert!(listener.accept().is_err(), "запросов не было");
+    assert!(store.entry("1").unwrap().unwrap().reasons.played);
+}
+
+fn entry(size: u64, liked: Option<u64>, single: bool, played: Option<u64>) -> Entry {
+    Entry {
+        codec: Codec::Mp3,
+        kbps: None,
+        size,
+        saved: 0,
+        played,
+        reasons: Reasons {
+            liked,
+            single,
+            played: played.is_some(),
+        },
+    }
+}
+
+fn map(items: &[(&str, Entry)]) -> BTreeMap<String, Entry> {
+    items
+        .iter()
+        .map(|(id, entry)| ((*id).to_owned(), entry.clone()))
+        .collect()
+}
+
+fn removed(plan: &limits::Plan) -> Vec<&str> {
+    plan.remove.iter().map(|(id, _)| id.as_str()).collect()
+}
+
+#[test]
+fn over_count_takes_oldest_likes_and_longest_unplayed() {
+    let entries = map(&[
+        ("new", entry(1, Some(30), false, None)),
+        ("old", entry(1, Some(10), false, None)),
+        ("heard", entry(1, None, false, Some(5))),
+        ("stale", entry(1, None, false, Some(2))),
+    ]);
+    let plan = limits::plan(&entries, &limits(Some(1), 1, 100), None);
+    assert_eq!(removed(&plan), ["old", "stale"]);
+    assert!(plan.unlike.is_empty() && !plan.full);
+    // «Все» лайки: по числу не уходят.
+    let plan = limits::plan(&entries, &limits(None, 2, 100), None);
+    assert!(plan.is_empty());
+}
+
+#[test]
+fn over_space_takes_played_first_then_oldest_likes() {
+    let entries = map(&[
+        ("like-new", entry(10, Some(30), false, None)),
+        ("like-old", entry(10, Some(10), false, None)),
+        ("heard", entry(10, None, false, Some(9))),
+        ("stale", entry(10, None, false, Some(3))),
+    ]);
+    let space = |bytes| limits::plan(&entries, &limits(None, 10, bytes), None);
+    assert!(space(40).is_empty());
+    assert_eq!(removed(&space(30)), ["stale"]);
+    assert_eq!(removed(&space(20)), ["stale", "heard"]);
+    assert_eq!(removed(&space(10)), ["stale", "heard", "like-old"]);
+}
+
+#[test]
+fn track_with_two_reasons_loses_only_one() {
+    let entries = map(&[
+        ("manual", entry(10, Some(1), true, None)),
+        ("heard", entry(10, Some(2), false, Some(50))),
+        ("new", entry(10, Some(3), false, None)),
+    ]);
+    // Лайки сверх числа: у обоих остаётся другая причина.
+    let plan = limits::plan(&entries, &limits(Some(1), 5, 100), None);
+    assert_eq!(plan.unlike, ["manual", "heard"]);
+    assert!(plan.remove.is_empty());
+    // По месту лайкнутый и сыгранный идёт в очереди лайков; ручной остаётся.
+    let plan = limits::plan(&entries, &limits(None, 5, 20), None);
+    assert_eq!(removed(&plan), ["heard"]);
+}
+
+#[test]
+fn manual_copies_are_never_evicted() {
+    let entries = map(&[
+        ("a", entry(10, None, true, None)),
+        ("b", entry(10, None, true, Some(1))),
+        ("new", entry(10, None, false, Some(100))),
+    ]);
+    let plan = limits::plan(&entries, &limits(Some(0), 0, 15), None);
+    assert_eq!(removed(&plan), ["new"]);
+    assert!(plan.full);
+    assert!(matches!(plan.rejects("new"), Some(OfflineError::OverCount)));
+    assert!(matches!(plan.rejects("a"), Some(OfflineError::Limit)));
+}
+
+#[test]
+fn playing_track_is_not_evicted() {
+    let entries = map(&[
+        ("playing", entry(10, None, false, Some(1))),
+        ("other", entry(10, None, false, Some(2))),
+    ]);
+    let plan = limits::plan(&entries, &limits(None, 10, 10), Some("playing"));
+    assert_eq!(removed(&plan), ["other"]);
+    let plan = limits::plan(&entries, &limits(None, 0, 100), Some("playing"));
+    assert_eq!(removed(&plan), ["other"]);
+}
+
+/// Плеер берёт копию: ни одного запроса ни за ссылкой, ни за звуком; без копии
+/// и с битой копией — поток.
+#[cfg(debug_assertions)]
+mod player {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::player::test_support;
+
+    #[test]
+    fn copy_plays_without_requests() {
+        let temp = Temp::new();
+        let store = temp.store(1);
+        let audio = crate::player::fake_audio(false, 10);
+        store.put("1", &audio, MP3, Reason::Single).unwrap();
+        let played = test_support::play_track(Some(store), "1");
+        assert_eq!(played.links, 0, "поток не запрашивали");
+        assert!(played.from_copy);
+        assert_eq!(played.stream, Some(MP3));
+        assert!(
+            played.position > Duration::from_secs(9),
+            "{:?}",
+            played.position
+        );
+    }
+
+    #[test]
+    fn broken_or_missing_copy_falls_back_to_stream() {
+        let temp = Temp::new();
+        let store = temp.store(1);
+        put(&store, "1", 100, Reason::Single).unwrap();
+        std::fs::write(temp.file(1, "1"), mp3(20)).unwrap();
+        for id in ["1", "2"] {
+            let played = test_support::play_track(Some(store.clone()), id);
+            assert_eq!(played.links, 1, "{id}");
+            assert!(!played.from_copy);
+            assert!(played.position > Duration::from_secs(9), "{id}");
+        }
+        assert!(store.entry("1").unwrap().is_none());
+    }
+}

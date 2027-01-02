@@ -2,8 +2,8 @@
 //!
 //! Загрузчик пишет байты на их место, читатель (symphonia) ждёт байты на
 //! своей позиции. Если читатель ушёл далеко от того, что качается сейчас,
-//! загрузчик начинает новый запрос с этой позиции (HTTP Range). На диск
-//! ничего не пишется: буфер живёт, пока играет трек.
+//! загрузчик начинает новый запрос с этой позиции (HTTP Range). Сам буфер на
+//! диск ничего не пишет: он живёт, пока играет трек.
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -237,6 +237,40 @@ impl StreamBuffer {
                 Ok(())
             }
         }
+    }
+
+    /// Готовый файл целиком (офлайн-копия): переезжает в буфер без копии.
+    pub fn fill(&self, data: Vec<u8>) -> Result<(), Failure> {
+        let total = data.len() as u64;
+        if total > MAX_LEN {
+            return Err(Failure::TooLarge);
+        }
+        let mut state = self.lock();
+        if state.total.is_some() {
+            return Err(Failure::Storage("файл уже загружается".to_owned()));
+        }
+        state.data = data;
+        state.total = Some(total);
+        state.mark(0, total);
+        drop(state);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    /// Файл целиком, если он весь скачан: копия байт для офлайна.
+    pub fn complete(&self) -> Option<Vec<u8>> {
+        let state = self.lock();
+        (state.total.is_some() && state.first_gap(0).is_none()).then(|| state.data.clone())
+    }
+
+    /// То же, но забирает байты: только у остановленного трека.
+    pub fn take_complete(&self) -> Option<Vec<u8>> {
+        let mut state = self.lock();
+        if !state.cancelled || state.total.is_none() || state.first_gap(0).is_some() {
+            return None;
+        }
+        state.filled.clear();
+        Some(std::mem::take(&mut state.data))
     }
 
     /// Кладёт байты, пришедшие с позиции `offset`. Лишнее за концом файла

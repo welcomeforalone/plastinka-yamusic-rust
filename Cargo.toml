@@ -108,8 +108,9 @@ debug = false
 # Исключения с `#[allow(unsafe_code)]`: таймер перетаскивания окна в Windows
 # (src/ui/drag_pulse.rs), подключение к консоли терминала в релизе Windows
 # (`attach_console` в src/main.rs), выбор видеокарты через переменную окружения
-# (src/ui/gpu.rs), обход ошибок winit с окном (src/ui/win_dpi.rs) и
-# отдача системе неиспользуемой памяти (src/ui/trim.rs).
+# (src/ui/gpu.rs), обход ошибок winit с окном (src/ui/win_dpi.rs),
+# отдача системе неиспользуемой памяти (src/ui/trim.rs) и свободное место на
+# диске (src/offline/disk.rs).
 unsafe_code = "deny"
 
 # Правило проекта: в рабочем коде ничего не паникует. В тестах разрешено (см. clippy.toml).
@@ -141,11 +142,12 @@ windows-native-keyring-store = "1.1.0"
 souvlaki = { version = "0.9.3", default-features = false }
 # Таймер потока для кадров во время перетаскивания окна, окно на мониторах с
 # разным масштабом, консоль терминала для команд в релизе и сброс рабочего набора
-# памяти в свёрнутом окне (MIT OR Apache-2.0).
+# памяти в свёрнутом окне, свободное место для офлайн-копий (MIT OR Apache-2.0).
 windows-sys = { version = "0.61", features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",

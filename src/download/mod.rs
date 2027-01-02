@@ -1,7 +1,7 @@
 //! Скачивание треков в файл. Только по явному действию пользователя
 //! («Скачать» в меню трека или плеера, «Скачать всё» на странице альбома и
-//! плейлиста) и только в папку, которую он выбрал сам. Плеер по-прежнему
-//! держит поток в памяти: общего кэша треков и скрытых копий нет.
+//! плейлиста) и только в папку, которую он выбрал сам. Копии внутри приложения —
+//! отдельно, в [`crate::offline`]; ссылка и загрузка у них общие с этим модулем.
 //!
 //! Порядок одного трека ([`run`]): проверка «уже скачан» → прямая ссылка тем
 //! же путём, что у плеера → загрузка в память с докачкой при обрыве (до трёх
@@ -22,7 +22,7 @@ use std::time::Duration;
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, RANGE};
 
-use crate::api::{self, AudioQuality, Codec, StreamError, StreamSource, Track};
+use crate::api::{self, AudioQuality, Codec, StreamError, StreamInfo, StreamSource, Track};
 use crate::net::{self, NetError};
 use crate::plugins::fckcensor;
 
@@ -96,6 +96,22 @@ fn sniff(data: &[u8]) -> Option<Container> {
         }
         _ => None,
     }
+}
+
+/// Похоже ли начало файла на звук, который мы умеем хранить и играть.
+pub(crate) fn is_audio(data: &[u8]) -> bool {
+    sniff(data).is_some()
+}
+
+/// Кодек по началу файла. FLAC в mp4 узнаётся по метке `fLaC` внутри.
+pub(crate) fn codec_of(head: &[u8]) -> Option<Codec> {
+    Some(match sniff(head)? {
+        Container::Mp3 => Codec::Mp3,
+        Container::Adts => Codec::Aac,
+        Container::Flac => Codec::Flac,
+        Container::Mp4 if head.windows(4).any(|tag| tag == flac::MAGIC) => Codec::Flac,
+        Container::Mp4 => Codec::Aac,
+    })
 }
 
 /// Ошибки скачивания одного трека. Текст показывается пользователю.
@@ -177,6 +193,39 @@ impl std::fmt::Debug for Context {
     }
 }
 
+/// Чем ходить за звуком: общее для «Скачать» и офлайн-копий. Без `Debug`,
+/// чтобы токен никуда не попал.
+pub struct Access<'a> {
+    pub http: &'a reqwest::Client,
+    pub audio_http: &'a reqwest::Client,
+    pub token: &'a str,
+    pub quality: AudioQuality,
+}
+
+impl Context {
+    fn access(&self) -> Access<'_> {
+        Access {
+            http: &self.http,
+            audio_http: &self.audio_http,
+            token: &self.token,
+            quality: self.quality,
+        }
+    }
+}
+
+/// Трек Яндекса целиком в память, «как пришёл» (для офлайн-копии).
+pub(crate) async fn fetch_track(
+    access: &Access<'_>,
+    id: &str,
+) -> Result<(Vec<u8>, StreamInfo), DownloadError> {
+    let (data, info) = fetch_audio(access, &Resolved::Track(id.to_owned())).await?;
+    // Кодек называет сервис; если нет — узнаём по файлу.
+    let info = info
+        .or_else(|| codec_of(&data).map(|codec| StreamInfo { codec, kbps: None }))
+        .ok_or(DownloadError::Format)?;
+    Ok((data, info))
+}
+
 /// Итог одного задания.
 #[derive(Debug)]
 pub enum Outcome {
@@ -202,7 +251,8 @@ async fn run_inner(ctx: &Context, job: &Job) -> Result<Outcome, DownloadError> {
         return Ok(Outcome::Exists);
     }
     let resolved = resolve(ctx, &job.source).await;
-    let (data, codec) = fetch_audio(ctx, &resolved).await?;
+    let (data, info) = fetch_audio(&ctx.access(), &resolved).await?;
+    let codec = info.map(|info| info.codec);
     let (data, format) = blocking(move || prepare(codec, data)).await??;
     // Год и номер, обложка: не вышло — файл просто без них.
     let mut tags = job.tags.clone();
@@ -269,18 +319,20 @@ async fn resolve(ctx: &Context, source: &Source) -> Resolved {
 
 /// Ссылка на файл (или сами байты поддельного потока в отладке).
 enum Link {
-    Url(String, Option<Codec>),
+    Url(String, Option<StreamInfo>),
     #[cfg(debug_assertions)]
     Fake(Vec<u8>, Codec),
 }
 
-async fn link(ctx: &Context, resolved: &Resolved) -> Result<Link, DownloadError> {
+async fn link(access: &Access<'_>, resolved: &Resolved) -> Result<Link, DownloadError> {
     match resolved {
         Resolved::Url(url) => Ok(Link::Url(url.clone(), None)),
         Resolved::Track(id) => {
-            let source = api::fetch_stream_source(&ctx.http, &ctx.token, id, ctx.quality).await?;
+            let source =
+                api::fetch_stream_source(access.http, access.token, id, access.quality).await?;
+            let info = source.info();
             match source {
-                StreamSource::Url { url, codec, .. } => Ok(Link::Url(url, Some(codec))),
+                StreamSource::Url { url, .. } => Ok(Link::Url(url, Some(info))),
                 #[cfg(debug_assertions)]
                 StreamSource::Fake(name) => Ok(fake_bytes(&name)),
             }
@@ -302,21 +354,21 @@ fn fake_bytes(name: &str) -> Link {
 /// Загрузка в память с докачкой. Каждый повтор получает новую ссылку: старая
 /// живёт около минуты.
 async fn fetch_audio(
-    ctx: &Context,
+    access: &Access<'_>,
     resolved: &Resolved,
-) -> Result<(Vec<u8>, Option<Codec>), DownloadError> {
+) -> Result<(Vec<u8>, Option<StreamInfo>), DownloadError> {
     let mut data: Vec<u8> = Vec::new();
     let mut last = String::new();
     for attempt in 0..=RETRIES {
         if let Some(pause) = attempt.checked_sub(1).and_then(|index| BACKOFF.get(index)) {
             tokio::time::sleep(*pause).await;
         }
-        let (url, codec) = match link(ctx, resolved).await {
-            Ok(Link::Url(url, codec)) => (url, codec),
+        let (url, info) = match link(access, resolved).await {
+            Ok(Link::Url(url, info)) => (url, info),
             #[cfg(debug_assertions)]
             Ok(Link::Fake(bytes, codec)) => {
                 tokio::time::sleep(Duration::from_millis(400)).await;
-                return Ok((bytes, Some(codec)));
+                return Ok((bytes, Some(StreamInfo { codec, kbps: None })));
             }
             Err(DownloadError::Net(text)) => {
                 last = text;
@@ -324,8 +376,8 @@ async fn fetch_audio(
             }
             Err(err) => return Err(err),
         };
-        match transfer(&ctx.audio_http, &url, &mut data).await {
-            Ok(()) => return Ok((data, codec)),
+        match transfer(access.audio_http, &url, &mut data).await {
+            Ok(()) => return Ok((data, info)),
             Err(Step::Retry(text)) => last = text,
             Err(Step::Fatal(err)) => return Err(err),
         }

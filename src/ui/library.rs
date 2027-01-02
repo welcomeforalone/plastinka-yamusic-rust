@@ -1035,6 +1035,9 @@ impl Library {
         };
         if let Ok(engine) = &engine {
             engine.send(Command::Volume(START_VOLUME));
+            if let Some(offline) = crate::offline::Offline::for_account(permit.uid()) {
+                engine.set_offline(offline);
+            }
         }
         let tap = engine.as_ref().ok().map(audio::Player::tap);
         let mut library = Self {

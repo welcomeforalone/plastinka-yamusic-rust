@@ -305,7 +305,13 @@ impl Runner {
                     self.farewell(revoke(http, token));
                 }
             }
-            Job::ForgetHistory => self.farewell(library::forget_history_cache()),
+            Job::ForgetHistory => {
+                self.farewell(library::forget_history_cache());
+                // Офлайн-копии уходят вместе с аккаунтом.
+                self.farewell(async {
+                    let _ = tokio::task::spawn_blocking(crate::offline::forget_all).await;
+                });
+            }
             Job::RemoveQueue => {
                 self.farewell(queue_store::remove_in_background(queue_store::system_path()))
             }

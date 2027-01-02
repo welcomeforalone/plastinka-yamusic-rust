@@ -1,5 +1,6 @@
-//! Потоковое воспроизведение: загрузка трека в память, декодирование
-//! (symphonia) и вывод звука (rodio). Аудио никогда не пишется на диск.
+//! Воспроизведение: трек целиком в памяти (из сети или из офлайн-копии),
+//! декодирование (symphonia) и вывод звука (rodio). На диск звук попадает
+//! только через [`crate::offline`].
 //! Плеер создаётся только с пропуском [`PlaybackPermit`], то есть после
 //! успешной проверки подписки.
 //!
@@ -27,6 +28,7 @@ macro_rules! trace {
 }
 
 mod buffer;
+mod copy;
 mod decode;
 mod device;
 mod download;
@@ -42,16 +44,19 @@ mod output;
 
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc as async_mpsc;
+use tokio::sync::{mpsc as async_mpsc, oneshot};
 
 use crate::api::{self, AudioQuality, Codec, PlaybackPermit, StreamInfo};
 use crate::net;
+use crate::offline::{Offline, OfflineError, Reason};
 use crate::storage::token::StoredToken;
+pub use buffer::MAX_LEN;
 use buffer::{Failure, LinkFailure, StreamBuffer};
+pub use copy::Kept;
 use device::{Devices, Ready};
 use eq::{EqControl, EqSettings};
 use output::{Outlet, Shared, Volume};
@@ -199,6 +204,14 @@ enum Message {
     Command(Command),
     /// Поток устройства ответил на попытку открыть устройство.
     DeviceReady(Ready),
+    /// Офлайн-копии аккаунта: из них играют треки.
+    Offline(Offline),
+    KeepPlayed(bool),
+    Keep {
+        track: String,
+        reason: Reason,
+        reply: oneshot::Sender<Result<Kept, OfflineError>>,
+    },
     Shutdown,
 }
 
@@ -270,6 +283,8 @@ impl Player {
             eq: Arc::new(EqControl::default()),
             tap: tap.clone(),
             quality: AudioQuality::default(),
+            offline: None,
+            keep_played: false,
             session: None,
             last_progress: None,
         };
@@ -291,6 +306,35 @@ impl Player {
     /// окно узнает об этом по отсутствию событий.
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(Message::Command(command));
+    }
+
+    /// Офлайн-копии: треки Яндекса сначала ищутся в них. Действует со
+    /// следующего трека.
+    pub fn set_offline(&self, offline: Offline) {
+        let _ = self.commands.send(Message::Offline(offline));
+    }
+
+    /// Сохранять ли копию каждого трека, доигранного до конца.
+    pub fn set_keep_played(&self, keep: bool) {
+        let _ = self.commands.send(Message::KeepPlayed(keep));
+    }
+
+    /// Сохранить копию играющего трека из памяти, без нового трафика.
+    /// [`Kept::NotReady`] — это не он, он ещё не скачан целиком или офлайна
+    /// нет: тогда трек качают [`crate::offline::save`]. Ответ придёт после
+    /// записи; канал закрылся — плеер остановлен.
+    pub fn keep(
+        &self,
+        track: String,
+        reason: Reason,
+    ) -> oneshot::Receiver<Result<Kept, OfflineError>> {
+        let (reply, answer) = oneshot::channel();
+        let _ = self.commands.send(Message::Keep {
+            track,
+            reason,
+            reply,
+        });
+        answer
     }
 
     pub fn events(&self) -> Events {
@@ -317,6 +361,8 @@ struct Session {
     norm: f32,
     /// Поток запрошен запасным путём (MP3 через `download-info`).
     mp3_only: bool,
+    /// Играет офлайн-копия (ставит задача загрузки).
+    from_copy: Arc<AtomicBool>,
     shared: Arc<Shared>,
     /// Связь сеанса со звуковым устройством.
     outlet: Arc<Outlet>,
@@ -357,6 +403,8 @@ struct Control {
     eq: Arc<EqControl>,
     tap: Arc<Tap>,
     quality: AudioQuality,
+    offline: Option<Offline>,
+    keep_played: bool,
     session: Option<Session>,
     last_progress: Option<Event>,
 }
@@ -367,6 +415,13 @@ impl Control {
             match inbox.recv_timeout(TICK) {
                 Ok(Message::Command(command)) => self.handle(command),
                 Ok(Message::DeviceReady(ready)) => self.device_ready(ready),
+                Ok(Message::Offline(offline)) => self.offline = Some(offline),
+                Ok(Message::KeepPlayed(keep)) => self.keep_played = keep,
+                Ok(Message::Keep {
+                    track,
+                    reason,
+                    reply,
+                }) => self.keep(track, reason, reply),
                 Ok(Message::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -390,7 +445,7 @@ impl Control {
                 sound,
                 start,
                 norm,
-            } => self.play(id, sound, start, norm, false, false, 0),
+            } => self.play(id, sound, start, norm, false, false, 0, false),
             Command::Pause => self.with_session(|shared| shared.set_paused(true)),
             Command::Resume => self.with_session(|shared| shared.set_paused(false)),
             Command::Seek(to) => {
@@ -407,7 +462,18 @@ impl Control {
                 if let Some(session) = self.session.take() {
                     session.stop();
                 }
+                self.mark_playing(None);
             }
+        }
+    }
+
+    /// Сообщает офлайну играющий трек: его не вытесняют.
+    fn mark_playing(&self, sound: Option<&Sound>) {
+        if let Some(offline) = &self.offline {
+            offline.set_playing(match sound {
+                Some(Sound::Track(id)) => Some(id),
+                _ => None,
+            });
         }
     }
 
@@ -449,7 +515,8 @@ impl Control {
         let Some(session) = self.session.take() else {
             return;
         };
-        if !matches!(session.sound, Sound::Track(_)) {
+        // У копии качество своё: перезапускать нечего.
+        if !matches!(session.sound, Sound::Track(_)) || session.from_copy.load(Ordering::SeqCst) {
             self.session = Some(session);
             return;
         }
@@ -461,11 +528,12 @@ impl Control {
         );
         let (position, paused) = (session.shared.position(), session.shared.is_paused());
         session.stop();
-        self.play(id, sound, position, norm, false, paused, seeks);
+        self.play(id, sound, position, norm, false, paused, seeks, false);
     }
 
     /// Запускает трек. `mp3_only` — запасной путь (MP3 через `download-info`);
-    /// `paused` и `seeks` переносятся при перезапуске.
+    /// `paused` и `seeks` переносятся при перезапуске; `skip_copy` — копия
+    /// оказалась битой, берём поток.
     #[allow(clippy::too_many_arguments)]
     fn play(
         &mut self,
@@ -476,6 +544,7 @@ impl Control {
         mp3_only: bool,
         paused: bool,
         seeks: u64,
+        skip_copy: bool,
     ) {
         if let Some(session) = self.session.take() {
             session.stop();
@@ -495,8 +564,14 @@ impl Control {
             "старт трека с {start:?}, качество {:?}, только MP3 = {mp3_only}", self.quality
         );
 
+        self.mark_playing(Some(&sound));
+        let from_copy = Arc::new(AtomicBool::new(false));
         let (download, extension) = match &sound {
-            Sound::Track(track_id) => (self.stream(&shared, track_id.clone(), mp3_only), None),
+            Sound::Track(track_id) => {
+                let offline = self.offline.clone().filter(|_| !skip_copy);
+                let task = self.track(&shared, track_id.clone(), mp3_only, offline, &from_copy);
+                (task, None)
+            }
             Sound::Url(url) => (self.direct(&shared, url.clone()), None),
             Sound::File(path) => {
                 let path = path.clone();
@@ -528,6 +603,7 @@ impl Control {
             sound,
             norm,
             mp3_only,
+            from_copy,
             shared,
             outlet,
             download,
@@ -543,17 +619,20 @@ impl Control {
         self.pump_device();
     }
 
-    /// Загрузка трека Яндекса потоком в буфер сеанса.
-    fn stream(
+    /// Трек Яндекса в буфер сеанса: из офлайн-копии, а без неё потоком.
+    fn track(
         &self,
         shared: &Arc<Shared>,
         track_id: String,
         mp3_only: bool,
+        offline: Option<Offline>,
+        from_copy: &Arc<AtomicBool>,
     ) -> tokio::task::JoinHandle<()> {
         let (http, token) = (self.api_http.clone(), self.token.clone());
         // Качество берётся один раз на трек: повторные ссылки (перемотка,
         // обрыв) просят тот же формат, иначе размер файла изменился бы.
         let quality = self.quality;
+        let copy_id = track_id.clone();
         let relink: download::Relink = Box::new(move || {
             let (http, token, track_id) = (http.clone(), token.clone(), track_id.clone());
             Box::pin(async move {
@@ -564,14 +643,14 @@ impl Control {
                 }
             })
         });
-        let (buffer, audio_http, session) = (
-            shared.buffer.clone(),
-            self.audio_http.clone(),
+        self.runtime.spawn(copy::track(
+            offline,
+            copy_id,
             shared.clone(),
-        );
-        let on_link = move |source: &api::StreamSource| session.set_stream(source.info());
-        self.runtime
-            .spawn(download::run(buffer, audio_http, relink, on_link))
+            from_copy.clone(),
+            self.audio_http.clone(),
+            relink,
+        ))
     }
 
     /// Загрузка звука по прямой ссылке из списка FckCensor. Ссылка
@@ -598,6 +677,54 @@ impl Control {
             .spawn(download::run(buffer, audio_http, relink, on_link))
     }
 
+    /// Копия играющего трека по просьбе окна ([`Player::keep`]).
+    fn keep(
+        &self,
+        track: String,
+        reason: Reason,
+        reply: oneshot::Sender<Result<Kept, OfflineError>>,
+    ) {
+        let playing = self
+            .session
+            .as_ref()
+            .filter(|session| matches!(&session.sound, Sound::Track(id) if *id == track));
+        let (Some(offline), Some(session)) = (self.offline.clone(), playing) else {
+            let _ = reply.send(Ok(Kept::NotReady));
+            return;
+        };
+        let from_copy = session.from_copy.load(Ordering::SeqCst);
+        let shared = session.shared.clone();
+        self.runtime.spawn_blocking(move || {
+            let data = if from_copy {
+                None
+            } else {
+                shared.buffer.complete()
+            };
+            let result = copy::keep(&offline, &track, data, shared.stream(), reason);
+            let _ = reply.send(result);
+        });
+    }
+
+    /// Трек доигран до конца: при [`Player::set_keep_played`] он остаётся
+    /// копией (или получает причину «сыграно»).
+    fn keep_finished(&self, sound: &Sound, shared: &Arc<Shared>, from_copy: bool) {
+        let (true, Some(offline), Sound::Track(track)) =
+            (self.keep_played, self.offline.clone(), sound)
+        else {
+            return;
+        };
+        let (track, shared) = (track.clone(), shared.clone());
+        self.runtime.spawn_blocking(move || {
+            let data = if from_copy {
+                None
+            } else {
+                shared.buffer.take_complete()
+            };
+            // Нет места или прав — музыка играет дальше, копии просто нет.
+            let _ = copy::keep(&offline, &track, data, shared.stream(), Reason::Played);
+        });
+    }
+
     /// Позиция, конец трека, ошибки.
     fn poll(&mut self) {
         self.pump_device();
@@ -618,6 +745,23 @@ impl Control {
             let Some(session) = self.session.take() else {
                 return;
             };
+            let from_copy = session.from_copy.load(Ordering::SeqCst);
+            // Копия не декодируется: удаляем её и играем поток с той же
+            // позиции.
+            if let Err(error) = &result
+                && copy::broken(error, from_copy)
+                && let Sound::Track(track) = &session.sound
+            {
+                if let Some(offline) = self.offline.clone() {
+                    let track = track.clone();
+                    self.runtime.spawn_blocking(move || offline.remove(&track));
+                }
+                let (sound, norm) = (session.sound.clone(), session.norm);
+                let (position, paused) = (shared.position(), shared.is_paused());
+                session.stop();
+                self.last_progress = None;
+                return self.play(id, sound, position, norm, false, paused, seeks, true);
+            }
             // Поток не открылся: один раз молча пробуем MP3 с той же позиции.
             if let Err(error) = &result
                 && should_fall_back(error, session.mp3_only, &session.sound, shared.stream())
@@ -626,9 +770,14 @@ impl Control {
                 let (position, paused) = (shared.position(), shared.is_paused());
                 session.stop();
                 self.last_progress = None;
-                return self.play(id, sound, position, norm, true, paused, seeks);
+                return self.play(id, sound, position, norm, true, paused, seeks, true);
             }
+            let sound = session.sound.clone();
             session.stop();
+            self.mark_playing(None);
+            if result.is_ok() {
+                self.keep_finished(&sound, &shared, from_copy);
+            }
             return self.emit(match result {
                 Ok(()) => Event::Ended { id },
                 Err(error) => Event::Failed { id, error },
@@ -958,5 +1107,75 @@ mod tests {
     fn garbage_is_format_error() {
         let shared = run_fake("garbage", SeekAt::Never);
         assert!(shared.decode_error().is_some());
+    }
+}
+
+/// Для тестов офлайна: трек идёт тем же путём, что в плеере, а звук забирает
+/// тестовый микшер вместо устройства.
+#[cfg(test)]
+#[cfg(debug_assertions)]
+pub(crate) mod test_support {
+    use std::num::NonZero;
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    pub(crate) struct Played {
+        /// Сколько раз просили ссылку на поток.
+        pub links: usize,
+        pub from_copy: bool,
+        pub stream: Option<StreamInfo>,
+        pub position: Duration,
+    }
+
+    /// Играет трек `id` до конца; поток поддельный (10 с тишины).
+    pub(crate) fn play_track(offline: Option<Offline>, id: &str) -> Played {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let volume = Arc::new(Volume::default());
+        volume.set(1.0);
+        let shared = Shared::new(
+            StreamBuffer::new(),
+            volume,
+            Arc::new(Tap::default()),
+            Arc::new(EqControl::default()),
+            Duration::ZERO,
+        );
+        let links = Arc::new(AtomicUsize::new(0));
+        let counted = links.clone();
+        let relink: download::Relink = Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(api::StreamSource::Fake("silence".to_owned())) })
+        });
+        let from_copy = Arc::new(AtomicBool::new(false));
+        runtime.spawn(copy::track(
+            offline,
+            id.to_owned(),
+            shared.clone(),
+            from_copy.clone(),
+            reqwest::Client::new(),
+            relink,
+        ));
+        let (mixer, mut source) =
+            rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(44_100).unwrap());
+        let outlet = Arc::new(Outlet::new(shared.clone()));
+        outlet.connect(mixer);
+        let decoder = shared.clone();
+        std::thread::spawn(move || decode::run(decoder, outlet, None));
+        let started = Instant::now();
+        while !shared.finished() {
+            assert!(started.elapsed() < Duration::from_secs(60), "трек завис");
+            for _ in 0..44_100 {
+                let _ = source.next();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        shared.stop();
+        assert_eq!(shared.decode_error(), None);
+        Played {
+            links: links.load(Ordering::SeqCst),
+            from_copy: from_copy.load(Ordering::SeqCst),
+            stream: shared.stream(),
+            position: shared.position(),
+        }
     }
 }
