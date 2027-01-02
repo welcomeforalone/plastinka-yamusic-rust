@@ -46,6 +46,7 @@ import ru.plastinka.data.Prefs
 import ru.plastinka.data.StreamResult
 import ru.plastinka.data.Track
 import ru.plastinka.data.TrackUris
+import ru.plastinka.data.ownTrack
 import ru.plastinka.offline.DIRECT_SOURCE
 import ru.plastinka.offline.NetworkMonitor
 import ru.plastinka.offline.OfflineGate
@@ -1757,7 +1758,7 @@ class PlaybackService : MediaSessionService() {
             try {
                 // Треки, добавленные пользователем вручную, в «queue» сервису не отправляем: они не из волны.
                 val queueIds = snap.state.tracks.take(snap.state.current + 1)
-                    .filter { !it.userQueued }.map(app.api::waveTrackId)
+                    .filter { !it.userQueued && !ownTrack(it.id) }.map(app.api::waveTrackId)
                 // Сессии нет (снимок без неё) или восстановленная сессия устарела на сервере (ошибка 4xx, кроме
                 // 401 и 429) — как `unknownSession`: начинаем новую с теми же настройками, без сообщений.
                 val batch = if (snap.session.isNullOrEmpty()) {
@@ -1912,6 +1913,11 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             is FckSound.Yandex ->
+                if (ownTrack(sound.id)) {
+                    // Трек только из списка, а ссылки нет: плагин выключен или список не получен.
+                    QualityHolder.clear(trackId)
+                    ResolvedSound.Failed(TrackUnavailableException("нет списка FckCensor"))
+                } else
                 // FckCensor ничего не меняет, а трек недоступен: играет его копия из другого релиза.
                 if (sound.id == trackId && queued != null && !queued.available) {
                     relinkedStream(token, queued)
@@ -1936,7 +1942,7 @@ class PlaybackService : MediaSessionService() {
         val file = OfflineHolder.fileOf(trackId) ?: return null
         // Значок, громкость и отчёты — по тому, что лежит в файле. У копии из другого релиза
         // это решает Relink, как у потока.
-        if ((queued ?: entry.track)?.available != false) {
+        if (ownTrack(trackId) || (queued ?: entry.track)?.available != false) {
             val source = entry.source
             if (source == DIRECT_SOURCE) {
                 app.fckCensor.rememberOffline(trackId, FckSound.Direct(""))
@@ -1967,6 +1973,7 @@ class PlaybackService : MediaSessionService() {
     private fun relinkedStream(token: String, track: Track): ResolvedSound {
         app.relink.copyOf(track.id)?.let { return streamOf(token, track.id, it.id) }
         return when (val found = app.relink.lookupBlocking(track)) {
+            Lookup.Playable -> streamOf(token, track.id, track.id)
             is Lookup.Found -> {
                 Diagnostics.event("копия трека ${track.id}: ${found.copy.id}")
                 // Громкость копии стала известна уже после начала трека.

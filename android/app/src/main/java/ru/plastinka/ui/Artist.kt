@@ -24,6 +24,7 @@ import ru.plastinka.PlastinkaApp
 import ru.plastinka.data.ArtistCard
 import ru.plastinka.data.Prefs
 import ru.plastinka.data.SlopLabel
+import ru.plastinka.data.imageUrl
 
 /** Сколько популярных треков показываем (как на десктопе); «Слушать» и очередь берут весь список. */
 private const val POPULAR_SHOWN = 5
@@ -54,8 +55,7 @@ fun ArtistScreen(
     val albums = details?.albums.orEmpty()
     val aiArtist = rememberIsAiArtist(id)
     val stats = artistStatsText(details?.card, albums.size, details?.listeners)
-    val coverUrl = (details?.card?.coverUri ?: coverUri)?.takeIf { it.contains("%%") }
-        ?.let { "https://${it.replace("%%", "400x400")}" }
+    val coverUrl = imageUrl(details?.card?.coverUri ?: coverUri, "400x400")
     val error = state?.error
     Column(Modifier.fillMaxSize()) {
         BackBar(onBack, DETAIL_BAR_HEIGHT)

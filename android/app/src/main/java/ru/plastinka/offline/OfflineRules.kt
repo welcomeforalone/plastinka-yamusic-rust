@@ -2,6 +2,8 @@ package ru.plastinka.offline
 
 import ru.plastinka.data.AudioQuality
 import ru.plastinka.data.FckSound
+import ru.plastinka.data.LocalLikes
+import ru.plastinka.data.ownTrack
 import ru.plastinka.data.Track
 
 /*
@@ -90,6 +92,22 @@ fun planEviction(
         priority == null -> Eviction(false, remove)
         else -> Eviction(false, emptyList())
     }
+}
+
+/**
+ * Номера «Мне нравится» вместе с местными сердцами: причину «лайк» снимают по этому списку, а не
+ * только по списку сервиса, иначе копии треков из списка FckCensor удалялись бы. [local] `null` —
+ * файл сердец не прочитан: тогда уже скачанные как лайк остаются на своих местах.
+ */
+fun likeIdsWithLocal(service: List<String>, uid: Long, local: LocalLikes?, index: OfflineIndex): List<String> {
+    val ids = service.filterNot(::ownTrack)
+    if (local != null) return local.insert(uid, ids, { it }, { it })
+    val out = ids.toMutableList()
+    index.entries.values
+        .filter { ownTrack(it.id) && Reason.Like in it.reasons }
+        .sortedBy { it.likeRank }
+        .forEach { out.add(it.likeRank.coerceIn(0, out.size), it.id) }
+    return out
 }
 
 /** Индекс после пересчёта причин и номера копий, файлы которых надо удалить. */
@@ -221,7 +239,9 @@ fun copyUse(source: String, quick: FckSound?, id: String, available: Boolean): C
         is FckSound.File -> return CopyUse.Never
         is FckSound.Direct -> source == DIRECT_SOURCE
         is FckSound.Yandex ->
-            if (quick.id == id && !available) source != DIRECT_SOURCE else source == yandexSource(quick.id)
+            // Трек только из списка: без списка Яндекс не замена, копия — единственный звук.
+            if (ownTrack(id) && quick.id == id) true
+            else if (quick.id == id && !available) source != DIRECT_SOURCE else source == yandexSource(quick.id)
     }
     // Индекс восстановлен по файлам: что лежит в файле, неизвестно — играем как есть.
     return if (match || source.isEmpty()) CopyUse.Use else CopyUse.Stale

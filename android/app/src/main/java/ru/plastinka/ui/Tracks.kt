@@ -277,6 +277,7 @@ enum class RowLink {
 /** Состояние строки трека; чтение идёт через снимок Compose: строка перерисуется, когда копия найдётся. */
 fun trackLink(track: Track): RowLink = when {
     track.available || FckCensor.hasSound(track.id) -> RowLink.Plain
+    Relink.current?.playsItself(track.id) == true -> RowLink.Plain
     Relink.current?.playingCopy(track) != null -> RowLink.Copy
     else -> RowLink.Gone
 }

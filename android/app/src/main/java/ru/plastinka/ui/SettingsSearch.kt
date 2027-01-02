@@ -147,13 +147,13 @@ private val SETTINGS_INDEX: List<SettingsEntry> = listOf(
     ),
     SettingsEntry(
         SettingsPage.Plugins, "FckCensor",
-        "Названия, обложки и звук без цензуры: из списка FckCensorData, explicit-версия из каталога Яндекса или ваш файл",
+        "Названия, обложки и звук без цензуры и удалённые из Яндекса треки: из списка FkCensorData, explicit-версия из каталога Яндекса или ваш файл",
         "цензура explicit замена трека название обложка плагин свой файл заменить на",
     ),
     SettingsEntry(
         SettingsPage.Plugins, "Искать версию без цензуры",
         "Если на Яндексе есть explicit-версия трека, играет она. В поиск Яндекса уходят исполнитель и название трека",
-        "fckcensor explicit цензура мат поиск версия плагин",
+        "fckcensor fkcensor explicit цензура мат поиск версия регион скрытое плагин",
     ),
     SettingsEntry(
         SettingsPage.Plugins, "Slopless", "Метки ИИ-исполнителей и ИИ-треков по базе slopless.art",

@@ -2,6 +2,7 @@ package ru.plastinka.ui
 
 import ru.plastinka.data.Track
 import ru.plastinka.data.YandexApi
+import ru.plastinka.data.ownTrack
 
 /** Плитка верхнего ряда меню трека. */
 internal enum class MenuTile { Like, Dislike, Share, Download }
@@ -54,6 +55,9 @@ internal class MenuInput(
      * закрепить: иначе его молча вытеснит предел; удаление такой копии — строкой в списке.
      */
     val tileRemoves: Boolean get() = stored && !(playedOnly && signedIn)
+
+    /** Номер, который знает Яндекс: у своих файлов и треков из списка FckCensor действий аккаунта нет. */
+    val inCatalog: Boolean get() = YandexApi.isNumericId(track.id) && !ownTrack(track.id)
 }
 
 /**
@@ -62,7 +66,7 @@ internal class MenuInput(
  */
 internal fun menuTiles(input: MenuInput): List<MenuTile> = buildList {
     add(MenuTile.Like)
-    if (input.signedIn && YandexApi.isNumericId(input.track.id)) add(MenuTile.Dislike)
+    if (input.signedIn && input.inCatalog) add(MenuTile.Dislike)
     add(MenuTile.Share)
     if (input.signedIn || input.stored) add(MenuTile.Download)
 }
@@ -78,10 +82,10 @@ internal fun menuEntries(input: MenuInput): List<MenuEntry> = buildList {
         add(MenuEntry(MenuAction.PlayNext, "Играть следующим"))
         add(MenuEntry(MenuAction.AddToQueue, "Добавить в конец очереди"))
     }
-    if (input.queueable && YandexApi.isNumericId(track.id)) {
+    if (input.queueable && input.inCatalog) {
         add(MenuEntry(MenuAction.WaveByTrack, "Моя волна по треку"))
     }
-    if (input.signedIn && YandexApi.isNumericId(track.id)) {
+    if (input.signedIn && input.inCatalog) {
         add(MenuEntry(MenuAction.AddToPlaylist, "Добавить в плейлист"))
     }
     if (input.signedIn) add(MenuEntry(MenuAction.SaveFile, "Сохранить файлом"))

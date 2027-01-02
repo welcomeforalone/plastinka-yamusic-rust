@@ -82,6 +82,7 @@ object Prefs {
     private const val KEY_EQ = "equalizer"
     private const val KEY_FCKCENSOR = "plugin_fckcensor"
     private const val KEY_FCK_EXPLICIT = "plugin_fckcensor_explicit"
+    private const val KEY_FCK_REGION = "plugin_fckcensor_region"
     private const val KEY_SLOPLESS = "plugin_slopless"
     private const val KEY_SLOP_AUTOSKIP = "plugin_slopless_autoskip"
     private const val KEY_SLOP_DISLIKE = "plugin_slopless_dislike"
@@ -180,6 +181,10 @@ object Prefs {
 
     /** FckCensor: искать на Яндексе explicit-версию цензурного трека (включено по умолчанию, как на десктопе). */
     var fckExplicit by mutableStateOf(true)
+        private set
+
+    /** FckCensor: дополнять каталог скрытым по региону аккаунта (включено по умолчанию, как на десктопе). */
+    var fckRegion by mutableStateOf(true)
         private set
     var slopless by mutableStateOf(false)
         private set
@@ -299,6 +304,7 @@ object Prefs {
         eq = EqState.fromJson(all[KEY_EQ] as? String)
         fckCensor = bool(KEY_FCKCENSOR, true)
         fckExplicit = bool(KEY_FCK_EXPLICIT, true)
+        fckRegion = bool(KEY_FCK_REGION, true)
         slopless = bool(KEY_SLOPLESS, false)
         slopAutoskip = bool(KEY_SLOP_AUTOSKIP, true)
         slopDislike = bool(KEY_SLOP_DISLIKE, false)
@@ -529,6 +535,7 @@ object Prefs {
         changeEq(EqState(custom = eq.custom), save = true)
         if (!fckCensor) changeFckCensor(true)
         if (!fckExplicit) changeFckExplicit(true)
+        if (!fckRegion) changeFckRegion(true)
         if (slopless) changeSlopless(false)
         if (!slopAutoskip) changeSlopAutoskip(true)
         changeSlopDislike(false)
@@ -592,6 +599,12 @@ object Prefs {
         store?.edit()?.putBoolean(KEY_FCKCENSOR, on)?.apply()
         // Включили — список подгружается сразу, замены действуют со следующего трека.
         FckCensor.current?.onToggle()
+    }
+
+    /** Действует со следующего запроса поиска или страницы. */
+    fun changeFckRegion(on: Boolean) {
+        fckRegion = on
+        store?.edit()?.putBoolean(KEY_FCK_REGION, on)?.apply()
     }
 
     /** Действует со следующего трека, которому понадобится поиск; играющий доиграет как есть. */

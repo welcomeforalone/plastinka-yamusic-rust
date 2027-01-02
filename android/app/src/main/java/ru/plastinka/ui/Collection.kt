@@ -409,7 +409,7 @@ private fun RecentGrid(items: List<RecentItem>, onOpen: (CollectionRoute) -> Uni
                         else -> continue
                     }
                     MediaTile(
-                        item.coverUri?.takeIf { it.contains("%%") }?.let { "https://${it.replace("%%", "300x300")}" },
+                        ru.plastinka.data.imageUrl(item.coverUri, "300x300"),
                         seed, title, item.subtitle,
                         Modifier.weight(1f),
                         onClick = { route?.let(onOpen) },

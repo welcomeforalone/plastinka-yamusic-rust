@@ -6,6 +6,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Что список FckCensor меняет у трека. Поля, которых в списке нет, — `null`. */
 data class TrackPatch(
@@ -18,10 +19,7 @@ data class TrackPatch(
      * Яндекса). Второй в порядке решения о звуке, см. [FckCensor.resolveSound].
      */
     val audioSourceId: String?,
-) {
-    /** Список меняет то, что видно на экране (название, исполнителей или обложку). */
-    val changesDisplay: Boolean get() = title != null || artists != null || coverUri != null
-}
+)
 
 /** Что список FckCensor меняет у альбома. */
 data class AlbumPatch(
@@ -35,7 +33,11 @@ data class AlbumPatch(
     val volumes: List<String>,
     /** `__fckCensor.replaceArtistsInAlbumVolumes`: исполнители треков альбома = исполнители альбома. */
     val replaceArtists: Boolean,
-)
+    /** Дата выхода, как в списке: «2019-02-01T00:00:00+03:00». */
+    val released: String? = null,
+) {
+    val year: Int? get() = released?.take(4)?.toIntOrNull()
+}
 
 /** Хосты, с которых берутся обложки из списка (как `ALLOWED_HOSTS` на десктопе). */
 private val COVER_HOSTS = setOf(
@@ -44,6 +46,23 @@ private val COVER_HOSTS = setOf(
     "music-avatars.music.yandex.net",
     "t2.genius.com",
 )
+
+/** Здесь список хранит свои обложки: готовые файлы, без `%%` в адресе. */
+const val LIST_COVERS = "raw.githubusercontent.com/fcensor-data/"
+
+/** Адрес картинки из шаблона (`%%` вместо размера) или из файла самого списка; иначе `null`. */
+fun imageUrl(template: String?, size: String): String? {
+    if (template == null) return null
+    if (template.startsWith(LIST_COVERS)) return listCoverUrl(template)
+    return template.takeIf { it.contains("%%") }?.let { "https://${it.replace("%%", size)}" }
+}
+
+/**
+ * Адрес обложки из репозитория списка. Разбор адреса схлопывает `..` (в том числе `%2e%2e`),
+ * поэтому начало проверяется после него: путь не уйдёт в чужой репозиторий.
+ */
+fun listCoverUrl(template: String): String? =
+    "https://$template".toHttpUrlOrNull()?.toString()?.takeIf { it.startsWith("https://$LIST_COVERS") }
 
 /** Разобранный `list_v2.json`: подмены по номерам треков и альбомов и ссылки на звук. */
 class CensorList(
@@ -56,9 +75,15 @@ class CensorList(
      * [tracks] и пометкой `clean` решают, искать ли explicit-версию ([censored]).
      */
     val censoredIds: Set<String> = emptySet(),
+    /** Длительность файла без цензуры, мс. */
+    val durations: Map<String, Long> = emptyMap(),
+    /** Альбом, в состав которого список ставит трек. */
+    val trackAlbums: Map<String, String> = emptyMap(),
+    /** Популярные треки исполнителя, у которого в Яндексе ничего не осталось. */
+    val popular: Map<String, List<String>> = emptyMap(),
 ) {
     /** Сколько треков список меняет: названием, исполнителями, обложкой или звуком. */
-    val count: Int = (urls.keys + tracks.filterValues { it.changesDisplay }.keys).size
+    val count: Int = (urls.keys + tracks.keys).size
 
     /**
      * Нужна ли треку версия без цензуры (как `censored` на десктопе): explicit-треку не нужна;
@@ -84,21 +109,45 @@ class CensorList(
             val albums = HashMap<String, AlbumPatch>()
             val urls = HashMap<String, String>()
             val censored = HashSet<String>()
+            val durations = HashMap<String, Long>()
+            val trackAlbums = HashMap<String, String>()
+            val popular = HashMap<String, List<String>>()
             for (source in sources) {
                 val src = source as? JsonObject ?: continue
                 (src["tracks"] as? JsonObject)?.forEach { (key, value) ->
                     val id = idOf(key) ?: return@forEach
-                    tracks[id] = trackPatch(value as? JsonObject ?: return@forEach)
+                    val patch = trackPatch(value as? JsonObject ?: return@forEach)
+                    // Запись только с текстом песни: подменять нечего.
+                    if (patch != TrackPatch(null, null, null, null)) tracks[id] = patch
                 }
                 (src["albums"] as? JsonObject)?.forEach { (key, value) ->
                     val id = idOf(key) ?: return@forEach
-                    albums[id] = albumPatch(value as? JsonObject ?: return@forEach)
+                    val patch = albumPatch(value as? JsonObject ?: return@forEach)
+                    albums[id] = patch
+                    patch.volumes.forEach { trackAlbums.putIfAbsent(it, id) }
+                }
+                (src["artists"] as? JsonObject)?.forEach { (key, value) ->
+                    val id = idOf(key) ?: return@forEach
+                    val spoof = (value as? JsonObject)?.get("__fckCensor") as? JsonObject ?: return@forEach
+                    val ids = (spoof["popular"] as? JsonArray).orEmpty().mapNotNull(::numericId)
+                    if (ids.isNotEmpty()) popular[id] = ids
                 }
                 (src["tracksStorages"] as? JsonArray)?.forEach { storage ->
-                    parseStorage(storage as? JsonObject ?: return@forEach, urls, censored)
+                    val obj = storage as? JsonObject ?: return@forEach
+                    parseStorage(obj, urls, censored)
+                    parseDurations(obj, durations)
                 }
             }
-            return CensorList(tracks, albums, urls, censored)
+            return CensorList(tracks, albums, urls, censored, durations, trackAlbums, popular)
+        }
+
+        private fun parseDurations(storage: JsonObject, durations: MutableMap<String, Long>) {
+            (storage["trackIds"] as? JsonArray).orEmpty().forEach { item ->
+                val obj = item as? JsonObject ?: return@forEach
+                val id = numericId(obj["id"]) ?: return@forEach
+                val duration = (obj["durationMs"] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toLongOrNull()
+                if (duration != null && duration >= 0) durations[id] = duration
+            }
         }
 
         private fun trackPatch(obj: JsonObject) = TrackPatch(
@@ -120,6 +169,7 @@ class CensorList(
                 replaceArtists = (obj["__fckCensor"] as? JsonObject)
                     ?.get("replaceArtistsInAlbumVolumes")
                     ?.let { (it as? JsonPrimitive)?.content } == "true",
+                released = text(obj["releaseDate"]),
             )
         }
 
@@ -183,10 +233,15 @@ class CensorList(
         private fun text(element: JsonElement?): String? =
             (element as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(::clean)
 
-        /** Шаблон обложки: без схемы, с `%%` и с разрешённого хоста; иначе остаётся обложка Яндекса. */
+        /**
+         * Обложка без схемы: шаблон с `%%` с разрешённого хоста или файл самого списка; иначе
+         * остаётся обложка Яндекса.
+         */
         private fun cover(element: JsonElement?): String? {
             val uri = text(element) ?: return null
-            if (uri.contains("://") || !uri.contains("%%")) return null
+            if (uri.contains("://")) return null
+            if (uri.startsWith(LIST_COVERS)) return uri.takeIf { listCoverUrl(it) != null }
+            if (!uri.contains("%%")) return null
             return uri.takeIf { it.substringBefore('/') in COVER_HOSTS }
         }
 

@@ -23,6 +23,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import ru.plastinka.offline.NetworkMonitor
 import ru.plastinka.playback.AccountHolder
 
 /** Номера копии: то, что хранится на диске (звука и названий там нет). */
@@ -32,6 +33,9 @@ data class CopyRef(val id: String, val albumId: String?)
 sealed interface Lookup {
     /** Копия найдена. [track] есть, только если поиск шёл в этом сеансе (после перезапуска из кэша известны лишь номера). */
     data class Found(val copy: CopyRef, val track: Track?) : Lookup
+
+    /** Пометка «недоступен» неверна: звук самого трека Яндекс отдаёт. */
+    data object Playable : Lookup
 
     /** Поиск удался, копии нет. */
     data object Missing : Lookup
@@ -71,6 +75,9 @@ class Relink(
 
     /** Найденные в этом сеансе треки-копии: громкость, альбом, обложка, подсказка о тексте. */
     private val found = HashMap<String, Track>()
+
+    /** Помечены недоступными, но играют сами. Только до перезапуска: права меняются. */
+    private val open = HashSet<String>()
     private val inFlight = HashMap<String, Deferred<Lookup>>()
 
     /** Не искать этот трек раньше (после сбоя): время по [SystemClock.elapsedRealtime]. */
@@ -102,8 +109,13 @@ class Relink(
     /** Найденная копия трека [id] (свежая запись кэша). */
     fun copyOf(id: String): CopyRef? {
         if (revision.intValue < 0) return null
-        return synchronized(lock) { entries[id]?.takeIf { fresh(it) }?.copy }
+        return synchronized(lock) {
+            if (id in open) CopyRef(id, null) else entries[id]?.takeIf { fresh(it) }?.copy
+        }
     }
+
+    /** Трек помечен недоступным зря и играет сам; чтение подписывает экран на изменения. */
+    fun playsItself(id: String): Boolean = revision.intValue >= 0 && synchronized(lock) { id in open }
 
     /** Трек-копия целиком, если он найден в этом сеансе. */
     fun copyTrack(copyId: String): Track? = synchronized(lock) { found[copyId] }
@@ -114,6 +126,7 @@ class Relink(
         return synchronized(lock) {
             val entry = entries[id]?.takeIf { fresh(it) }
             when {
+                id in open -> RelinkState.Found
                 entry == null -> RelinkState.Unknown
                 entry.copy == null -> RelinkState.Missing
                 else -> RelinkState.Found
@@ -127,7 +140,8 @@ class Relink(
      */
     fun playingCopy(track: Track): CopyRef? {
         if (track.available) return null
-        val copy = copyOf(track.id) ?: return null
+        // Сам трек вместо себя — не копия.
+        val copy = copyOf(track.id)?.takeIf { it.id != track.id } ?: return null
         val sound = FckCensor.current?.playingOf(track)?.sound
         return if (sound == null || (sound is FckSound.Yandex && sound.id == track.id)) copy else null
     }
@@ -142,7 +156,8 @@ class Relink(
     // ------------------------------------------------------------ поиск
 
     private fun searchable(track: Track): Boolean =
-        AccountHolder.uid != null && track.sourceTitle.isNotBlank() && track.sourceArtists.isNotEmpty()
+        // Без сети новых запросов нет.
+        NetworkMonitor.state.value.online && AccountHolder.uid != null && !ownTrack(track.id) && track.sourceTitle.isNotBlank() && track.sourceArtists.isNotEmpty()
 
     /**
      * Поставить трек в очередь поиска: видимые строки и следующие в очереди. Недоступный,
@@ -166,13 +181,14 @@ class Relink(
      * главный): ответ из кэша мгновенный, иначе поиск не дольше [SEARCH_TIMEOUT_MS].
      */
     fun lookupBlocking(track: Track): Lookup {
-        if (AccountHolder.uid == null) return Lookup.Failed
-        if (track.sourceTitle.isBlank() || track.sourceArtists.isEmpty()) return Lookup.Missing
+        if (AccountHolder.uid == null || !NetworkMonitor.state.value.online) return Lookup.Failed
+        if (ownTrack(track.id) || track.sourceTitle.isBlank() || track.sourceArtists.isEmpty()) return Lookup.Missing
         ensureLoaded()
         cached(track.id)?.let { return it }
         val search = startSearch(track, limited = false) ?: return cached(track.id) ?: Lookup.Failed
         return try {
-            runBlocking { withTimeoutOrNull(SEARCH_TIMEOUT_MS) { search.await() } } ?: Lookup.Failed
+            // Проверка самого трека и поиск копии — два запроса.
+            runBlocking { withTimeoutOrNull(2 * SEARCH_TIMEOUT_MS) { search.await() } } ?: Lookup.Failed
         } catch (e: InterruptedException) {
             // Загрузку отменили: возвращаем флаг, копия не получена.
             Thread.currentThread().interrupt()
@@ -183,6 +199,7 @@ class Relink(
     }
 
     private fun cached(id: String): Lookup? = synchronized(lock) {
+        if (id in open) return@synchronized Lookup.Playable
         val entry = entries[id]?.takeIf { fresh(it) } ?: return@synchronized null
         val copy = entry.copy ?: return@synchronized Lookup.Missing
         Lookup.Found(copy, found[copy.id])
@@ -192,6 +209,7 @@ class Relink(
     private fun startSearch(track: Track, limited: Boolean): Deferred<Lookup>? {
         val search = synchronized(lock) {
             inFlight[track.id]?.let { return it }
+            if (track.id in open) return null
             if (entries[track.id]?.let { fresh(it) } == true) return null
             // Паузу после сбоя соблюдает фоновый поиск; воспроизведение пробует снова.
             if (limited && (retryAt[track.id] ?: 0L) > SystemClock.elapsedRealtime()) return null
@@ -220,6 +238,12 @@ class Relink(
     /** Один запрос «первый исполнитель + название», страница 0 (как `find_copy`). */
     private suspend fun find(original: Track): Lookup {
         val token = tokens() ?: return Lookup.Failed
+        // Пометка бывает неверной: сначала просим звук самого трека.
+        when (withTimeoutOrNull(SEARCH_TIMEOUT_MS) { api.playable(token, original.id) }) {
+            true -> return Lookup.Playable
+            null -> return Lookup.Failed
+            false -> Unit
+        }
         val artist = original.sourceArtists.firstOrNull()?.name.orEmpty()
         val query = "$artist ${original.sourceTitle}"
         val result = try {
@@ -247,6 +271,10 @@ class Relink(
                     }
                     retryAt.remove(id)
                 }
+                Lookup.Playable -> {
+                    open.add(id)
+                    retryAt.remove(id)
+                }
                 Lookup.Missing -> {
                     put(id, Entry(null, now))
                     retryAt.remove(id)
@@ -260,6 +288,7 @@ class Relink(
                 Log.i(TAG, "копия трека $id: ${lookup.copy.id}")
                 scheduleSave()
             }
+            Lookup.Playable -> Log.i(TAG, "трек $id играет сам")
             Lookup.Missing -> {
                 Log.i(TAG, "копии трека $id нет")
                 scheduleSave()

@@ -64,9 +64,7 @@ data class Track(
     val coverUri: String? get() = FckCensor.trackPatch(id)?.coverUri ?: sourceCoverUri
 
     val artistNames: String get() = artists.joinToString(", ") { it.name }
-    fun coverUrl(size: String = "400x400"): String? =
-        coverUri?.takeIf { it.contains("%%") }
-            ?.let { "https://${it.replace("%%", size)}" }
+    fun coverUrl(size: String = "400x400"): String? = imageUrl(coverUri, size)
 }
 
 /** Громкость трека по EBU R128: интегральная (LUFS) и истинный пик (дБFS). */
@@ -151,8 +149,7 @@ data class AlbumCard(
             }
         }
     val artistNames: String get() = artists.joinToString(", ") { it.name }
-    fun coverUrl(size: String = "300x300"): String? =
-        coverUri?.takeIf { it.contains("%%") }?.let { "https://${it.replace("%%", size)}" }
+    fun coverUrl(size: String = "300x300"): String? = imageUrl(coverUri, size)
 }
 
 /** Исполнитель в списке или в шапке. */
@@ -164,8 +161,7 @@ data class ArtistCard(
     /** `counts.tracks`; нет поля — `null` (0 у Яндекса бывает настоящим, поэтому не 0). */
     val tracksCount: Int? = null,
 ) {
-    fun coverUrl(size: String = "300x300"): String? =
-        coverUri?.takeIf { it.contains("%%") }?.let { "https://${it.replace("%%", size)}" }
+    fun coverUrl(size: String = "300x300"): String? = imageUrl(coverUri, size)
 }
 
 /**

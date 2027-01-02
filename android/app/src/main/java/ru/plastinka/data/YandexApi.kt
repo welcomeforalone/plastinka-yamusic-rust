@@ -200,7 +200,7 @@ class YandexApi(private val http: OkHttpClient) {
      */
     suspend fun addDisliked(token: String, uid: Long, trackId: String) {
         withContext(Dispatchers.IO) {
-            if (!isNumericId(trackId)) return@withContext
+            if (!isNumericId(trackId) || ownTrack(trackId)) return@withContext
             val body = FormBody.Builder().add("track-ids", trackId).build()
             http.newCall(
                 Request.Builder()
@@ -479,6 +479,8 @@ class YandexApi(private val http: OkHttpClient) {
         mp3Only: Boolean = false,
     ): StreamResult =
         withContext(Dispatchers.IO) {
+            // Трека из списка FckCensor в Яндексе нет: его номер не спрашиваем.
+            if (ownTrack(trackId)) return@withContext StreamResult.Unavailable
             // Повтор после ошибки формата: сразу MP3 через download-info, как на десктопе.
             if (mp3Only) return@withContext fallbackMp3Url(token, trackId)
             val primary = fileInfoUrl(token, trackId, quality)
@@ -646,6 +648,8 @@ class YandexApi(private val http: OkHttpClient) {
         trackId: String? = null,
         playedSeconds: Double? = null,
     ) = withContext(Dispatchers.IO) {
+        // О треке из списка FckCensor волна не знает.
+        if (trackId != null && ownTrack(trackId.substringBefore(':'))) return@withContext
         try {
             val stamp = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US)
                 .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
@@ -1049,7 +1053,7 @@ class YandexApi(private val http: OkHttpClient) {
         startedAtMs: Long,
     ) {
         withContext(Dispatchers.IO) {
-            if (!isNumericId(trackId)) return@withContext
+            if (!isNumericId(trackId) || ownTrack(trackId)) return@withContext
             val form = FormBody.Builder()
                 .add("track-id", trackId)
                 .add("from-cache", "false")
@@ -1268,7 +1272,10 @@ class YandexApi(private val http: OkHttpClient) {
     }
 
     /** Токен не принят (401/403): нужен повторный вход. */
-    class UnauthorizedException : Exception("вход больше не действует")
+    open class UnauthorizedException : Exception("вход больше не действует")
+
+    /** 403: для потока и входа то же, что 401, но в каталоге значит «не показывают» ([isGone]). */
+    class ForbiddenException : UnauthorizedException()
 
     /**
      * GET потоковых методов (`get-file-info`, `download-info`). Токен не принят только при 401;
@@ -1292,18 +1299,22 @@ class YandexApi(private val http: OkHttpClient) {
         }
     }
 
+    /** Запрос каталога. Гостевой ([GUEST]) уходит вовсе без входа: ни токена, ни uid. */
+    internal fun catalogRequest(token: String, url: String): Request {
+        val request = Request.Builder()
+            .url(url)
+            .header("X-Yandex-Music-Client", MUSIC_CLIENT)
+        if (token != GUEST) request.header("Authorization", "OAuth $token")
+        return request.get().build()
+    }
+
     private fun get(token: String, url: String): JsonObject {
-        val response = http.newCall(
-            Request.Builder()
-                .url(url)
-                .header("Authorization", "OAuth $token")
-                .header("X-Yandex-Music-Client", MUSIC_CLIENT)
-                .get().build()
-        ).execute()
+        val response = http.newCall(catalogRequest(token, url)).execute()
         return response.use { resp ->
             val text = resp.body?.string().orEmpty()
             when {
-                resp.code == 401 || resp.code == 403 -> throw UnauthorizedException()
+                resp.code == 403 -> throw ForbiddenException()
+                resp.code == 401 -> throw UnauthorizedException()
                 !resp.isSuccessful -> throw HttpStatusException(resp.code)
                 else -> json.parseToJsonElement(text).jsonObject
             }

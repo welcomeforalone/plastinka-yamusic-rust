@@ -17,7 +17,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.plastinka.Diagnostics
 import ru.plastinka.PlastinkaApp
+import ru.plastinka.data.FckCensor
 import ru.plastinka.data.FckSound
+import ru.plastinka.data.listedTrack
+import ru.plastinka.data.ownTrack
 import ru.plastinka.data.Loudness
 import ru.plastinka.data.Prefs
 import ru.plastinka.data.Track
@@ -33,6 +36,7 @@ import ru.plastinka.download.platform.OkHttpDownloadNet
 import ru.plastinka.download.platform.planJob
 import ru.plastinka.playback.AccountHolder
 import ru.plastinka.playback.AuthEvents
+import ru.plastinka.playback.LocalLikesHolder
 import ru.plastinka.playback.QueueHolder
 import ru.plastinka.playback.currentTrack
 import java.io.File
@@ -59,7 +63,9 @@ object OfflineHolder {
     private val _status = MutableStateFlow(OfflineStatus())
     val status: StateFlow<OfflineStatus> = _status
 
-    /** «Мне нравится», новые первыми; `null` — неизвестно. */
+    private var accountUid: Long? = null
+
+    /** «Мне нравится» сервиса, новые первыми (без местных лайков, см. [mergedLikes]); `null` — неизвестно. */
     private var likes: List<Track>? = null
 
     /** Список получен от сервиса в этом сеансе: изменения сердец правят его. */
@@ -84,6 +90,33 @@ object OfflineHolder {
             }
         }
         scope.launch { QueueHolder.likedIds.collect(::onLikesChanged) }
+        // Пришёл список FckCensor или прочитались сердца: местные лайки стали известны.
+        scope.launch { FckCensor.revision.collect { onLikeSourcesChanged() } }
+        scope.launch { LocalLikesHolder.likes.collect { onLikeSourcesChanged() } }
+    }
+
+    /** Свои сердца или список FckCensor изменились: пересчитать очередь и снимок «Мне нравится». */
+    fun onLikeSourcesChanged() {
+        val current = store ?: return
+        if (likes == null || !likesConfirmed) return
+        queue.roomChanged()
+        val merged = mergedLikes() ?: return
+        scope.launch {
+            withContext(disk) { if (store === current) current.writeLikes(merged) }
+            reconcileNow()
+        }
+    }
+
+    /**
+     * «Мне нравится» сервиса с местными лайками на их местах. Трек из списка, который собрать не из
+     * чего (плагин выключен, списка нет), пропускаем: качать и показывать нечего.
+     */
+    private fun mergedLikes(): List<Track>? {
+        val service = likes ?: return null
+        val uid = accountUid ?: return service
+        val local = LocalLikesHolder.likes.value ?: return service
+        val list = app?.fckCensor?.currentList() ?: return service
+        return local.insert(uid, service, { it.id }, list::listedTrack)
     }
 
     private fun settings() = OfflineSettings(
@@ -110,6 +143,7 @@ object OfflineHolder {
         stopWorkers()
         likes = null
         likesConfirmed = false
+        accountUid = uid
         val opened = OfflineStore(dir)
         store = opened
         scope.launch {
@@ -128,6 +162,7 @@ object OfflineHolder {
     /** Выход или потеря Плюса: копии закрыты, загрузка остановлена. */
     fun onAccountCleared() {
         store = null
+        accountUid = null
         OfflineState.passMode = false
         likes = null
         likesConfirmed = false
@@ -155,8 +190,9 @@ object OfflineHolder {
         likes = tracks
         likesConfirmed = true
         queue.roomChanged()
+        val merged = mergedLikes() ?: tracks
         scope.launch {
-            withContext(disk) { if (store === current) current.writeLikes(tracks) }
+            withContext(disk) { if (store === current) current.writeLikes(merged) }
             reconcileNow()
         }
     }
@@ -167,15 +203,17 @@ object OfflineHolder {
         val current = store ?: return
         if (!likesConfirmed) return
         val known = old.mapTo(HashSet()) { it.id }
-        val added = ids.filter { it !in known }.map { id ->
+        // Местные лайки в список сервиса не входят.
+        val added = ids.filter { it !in known && !ownTrack(it) }.map { id ->
             QueueHolder.state.value.tracks.firstOrNull { it.id == id } ?: placeholder(id)
         }
-        val next = added + old.filter { it.id in ids }
+        val next = added + old.filter { it.id in ids || ownTrack(it.id) }
         if (next.size == old.size && added.isEmpty()) return
         likes = next
         queue.roomChanged()
+        val merged = mergedLikes() ?: next
         scope.launch {
-            withContext(disk) { if (store === current) current.writeLikes(next.filter { it.sourceTitle.isNotEmpty() }) }
+            withContext(disk) { if (store === current) current.writeLikes(merged.filter { it.sourceTitle.isNotEmpty() }) }
             reconcileNow()
         }
     }
@@ -208,8 +246,11 @@ object OfflineHolder {
         scope.launch {
             val found = try {
                 withContext(Dispatchers.IO) {
-                    val token = app.tokenStore.load() ?: return@withContext emptyList()
-                    app.api.tracks(token, missing, placeholders = false)
+                    // Названия треков только из списка берутся из него: Яндекс их не знает.
+                    val list = app.fckCensor.currentList()
+                    val own = missing.filter(::ownTrack).mapNotNull { list?.listedTrack(it) }
+                    val token = app.tokenStore.load() ?: return@withContext own
+                    own + app.api.tracks(token, missing.filterNot(::ownTrack), placeholders = false)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -425,11 +466,14 @@ object OfflineHolder {
     private suspend fun reconcileNow() {
         val current = store ?: return
         // Снимок мог отстать: причины «лайк» правим только по списку от сервиса.
-        val ids = likes?.takeIf { likesConfirmed }?.map { it.id }
+        val service = likes?.takeIf { likesConfirmed }?.map { it.id }
+        val uid = accountUid
+        val local = LocalLikesHolder.likes.value
         val settings = settings()
         val playing = playingId()
         withContext(disk) {
             current.update { index ->
+                val ids = service?.let { if (uid == null) it else likeIdsWithLocal(it, uid, local, index) }
                 val next = reconcile(index, ids, settings, playing).index
                 val over = planEviction(next.entries.values, settings.capBytes, 0, null, playing).remove
                 next.copy(entries = next.entries - over.toSet())
@@ -464,7 +508,7 @@ object OfflineHolder {
         }
         val input = QueueInput(
             index = current.snapshot(),
-            likes = likes,
+            likes = mergedLikes(),
             settings = settings(),
             quality = quality(),
             signedIn = AccountHolder.uid != null,
@@ -505,9 +549,14 @@ object OfflineHolder {
         val app = app ?: return DownloadResult.Dropped
         if (AccountHolder.uid == null) return DownloadResult.Dropped
         val token = app.tokenStore.load() ?: return DownloadResult.Unauthorized
+        // Трек только из списка: без плагина звука у него нет.
+        if (ownTrack(next.id) && !FckCensor.enabled) return DownloadResult.Skipped
         val track = next.track?.takeIf { it.sourceTitle.isNotBlank() }
-            ?: app.api.tracks(token, listOf(next.id), placeholders = false).firstOrNull()
-            ?: return DownloadResult.Skipped
+            ?: if (ownTrack(next.id)) {
+                app.fckCensor.listOrNull()?.listedTrack(next.id) ?: return DownloadResult.Failed("список FckCensor не загружен")
+            } else {
+                app.api.tracks(token, listOf(next.id), placeholders = false).firstOrNull() ?: return DownloadResult.Skipped
+            }
         if (current.dir.usableSpace < MIN_FREE_BYTES) return DownloadResult.DiskLow
         val job = when (val plan = planJob(track, token, app.api, app.fckCensor, app.relink)) {
             JobPlan.Skipped -> return DownloadResult.Skipped

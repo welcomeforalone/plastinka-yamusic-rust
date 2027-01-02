@@ -8,6 +8,7 @@ import kotlinx.coroutines.launch
 import ru.plastinka.PlastinkaApp
 import ru.plastinka.data.Track
 import ru.plastinka.data.YandexApi
+import ru.plastinka.data.ownTrack
 import ru.plastinka.sync.SyncPlayback
 
 /**
@@ -20,6 +21,7 @@ import ru.plastinka.sync.SyncPlayback
 object TrackActions {
 
     private const val TAG = "TrackActions"
+    private const val NOT_IN_CATALOG = "Этого трека нет в Яндекс Музыке"
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
@@ -36,6 +38,11 @@ object TrackActions {
      * как было и показывает причину. Токен не принят — событие повторного входа.
      */
     fun toggleLike(app: PlastinkaApp, scope: CoroutineScope, trackId: String) {
+        // Трека из списка FckCensor в Яндексе нет: сердце храним у себя.
+        if (ownTrack(trackId)) {
+            LocalLikesHolder.toggle(trackId)
+            return
+        }
         val token = app.tokenStore.load() ?: return
         val uid = AccountHolder.uid ?: run {
             if (AccountHolder.offlineUid != null) toast(app, "Без сети это недоступно")
@@ -90,6 +97,10 @@ object TrackActions {
         }
         val state = QueueHolder.state.value
         val track = state.currentTrack() ?: return
+        if (ownTrack(track.id)) {
+            toast(app, NOT_IN_CATALOG)
+            return
+        }
         val uid = AccountHolder.uid ?: return
         val token = app.tokenStore.load() ?: return
         QueueHolder.removeLike(track.id)
@@ -109,6 +120,10 @@ object TrackActions {
     fun dislikeTrack(app: PlastinkaApp, scope: CoroutineScope, track: Track, player: Player?) {
         if (QueueHolder.state.value.currentTrack()?.id == track.id) {
             dislikeCurrent(app, scope, player, announce = true)
+            return
+        }
+        if (ownTrack(track.id)) {
+            toast(app, NOT_IN_CATALOG)
             return
         }
         val uid = AccountHolder.uid ?: return
