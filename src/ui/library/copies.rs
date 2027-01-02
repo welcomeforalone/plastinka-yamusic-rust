@@ -121,6 +121,7 @@ impl Library {
         if let Some(http) = self.http.clone()
             && !self.token.access_token.is_empty()
             && self.relinks.ready
+            && !self.net_off
         {
             let wanted = self.relink_wanted();
             let batch = self

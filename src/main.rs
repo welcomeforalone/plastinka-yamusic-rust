@@ -527,11 +527,26 @@ async fn account() -> Result<(), CliError> {
     // Ошибка запроса — это «проверить не удалось», а не «подписки нет».
     let status = match api::fetch_status(&http, &token.access_token).await {
         Ok(status) => status,
-        Err(ApiError::Unauthorized) => return Err(CliError::TokenExpired),
+        Err(ApiError::Unauthorized) => {
+            forget_pass().await;
+            return Err(CliError::TokenExpired);
+        }
         Err(err) => return Err(CliError::StatusUnknown(err)),
     };
+    if status.playback_permit().is_none() {
+        forget_pass().await;
+    }
     say(format_args!("Вход выполнен: {}", status.account().name()))?;
     say(subscription_text(status.subscription()))
+}
+
+/// «Плюса нет» или токен не принят: без сети больше ничего не играет.
+async fn forget_pass() {
+    let _ = storage::blocking(|| {
+        TokenStore::open()?.forget_pass();
+        Ok(())
+    })
+    .await;
 }
 
 /// Отладка (только отладочная сборка): отвечает ли DataSync на токен Музыки.
@@ -745,11 +760,14 @@ fn subscription_text(subscription: &Subscription) -> String {
                  Воспроизведение невозможно, даже если подписка Плюс есть."
             )
         }
-        Subscription::Unconfirmed => "Подписку Плюс подтвердить не удалось: сервис не прислал \
+        // CLI всегда спрашивает сервис: пропуск «только копии» сюда не придёт.
+        Subscription::Offline | Subscription::Unconfirmed => {
+            "Подписку Плюс подтвердить не удалось: сервис не прислал \
                                       сведений о ней. Пока подписка не подтверждена, \
                                       воспроизведение недоступно. Повторите позже: \
                                       Plastinka account"
-            .to_owned(),
+                .to_owned()
+        }
     }
 }
 

@@ -172,9 +172,40 @@ pub struct Index {
     /// Недоступные и не декодирующиеся: по кругу не качаются.
     pub bad: BTreeSet<String>,
     pub stop: Option<Stop>,
+    /// Просьбы «Скачать», ещё не выполненные, по номеру трека из списка:
+    /// очередь переживает перезапуск.
+    pub wanted: BTreeMap<String, Wanted>,
+}
+
+/// Одна просьба «Скачать».
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Wanted {
+    meta: StoredTrack,
+    /// Когда попросили, секунды Unix.
+    pub at: u64,
+}
+
+impl Wanted {
+    pub(super) fn new(track: &Track, at: u64) -> Self {
+        Self {
+            meta: StoredTrack::from(track),
+            at,
+        }
+    }
+
+    pub fn track(&self) -> Option<Track> {
+        self.meta.clone().into_track()
+    }
 }
 
 impl Index {
+    /// Треки невыполненных просьб, раньше попрошенные впереди.
+    pub fn wanted_tracks(&self) -> Vec<Track> {
+        let mut wanted: Vec<&Wanted> = self.wanted.values().collect();
+        wanted.sort_by_key(|wanted| wanted.at);
+        wanted.into_iter().filter_map(Wanted::track).collect()
+    }
+
     /// Сколько байт занимают копии.
     pub fn used(&self) -> u64 {
         self.tracks
@@ -193,6 +224,8 @@ struct Stored {
     bad: BTreeSet<String>,
     #[serde(default)]
     stop: Option<Stop>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    wanted: BTreeMap<String, Wanted>,
 }
 
 /// Читает индекс и приводит папку в согласие с ним: остатки `.part`, файлы без
@@ -214,6 +247,7 @@ pub(super) fn open(dir: &Path) -> Result<Index, OfflineError> {
                 refused: stored.refused,
                 bad: stored.bad,
                 stop: stored.stop,
+                wanted: stored.wanted,
             }),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
@@ -276,6 +310,7 @@ pub(super) fn save(dir: &Path, index: &Index) -> Result<(), OfflineError> {
         refused: index.refused.clone(),
         bad: index.bad.clone(),
         stop: index.stop,
+        wanted: index.wanted.clone(),
     };
     let bytes = serde_json::to_vec(&stored).map_err(|err| OfflineError::Disk(err.to_string()))?;
     write_atomic(dir, FILE, &bytes)

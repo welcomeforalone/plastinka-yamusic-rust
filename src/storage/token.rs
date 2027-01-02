@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use keyring_core::{CredentialStore, Entry};
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,15 @@ use super::StorageError;
 pub(crate) const DEFAULT_SERVICE: &str = "plastinka";
 /// Имя записи внутри сервиса.
 const ACCOUNT: &str = "oauth-token";
+/// Запись о последней проверке Плюса: для работы без сети.
+const PASS: &str = "offline-pass";
+
+/// Растёт при стирании записи о проверке: запись, начатая раньше, не пишется.
+static PASS_EPOCH: Mutex<u64> = Mutex::new(0);
+
+fn pass_epoch_lock() -> MutexGuard<'static, u64> {
+    PASS_EPOCH.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Подсказка, что делать, если хранилище недоступно.
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -132,6 +141,40 @@ impl TokenStore {
         }
     }
 
+    /// Запись о проверке Плюса. Нет или не читается — `None`.
+    pub fn load_pass(&self) -> Option<String> {
+        self.entry_named(PASS).ok()?.get_password().ok()
+    }
+
+    /// Номер для [`TokenStore::save_pass`].
+    pub fn pass_epoch() -> u64 {
+        *pass_epoch_lock()
+    }
+
+    /// Пишет запись о проверке, если с номера `epoch` её не стирали.
+    pub fn save_pass(&self, text: &str, epoch: u64) -> Result<(), StorageError> {
+        #[cfg(debug_assertions)]
+        if matches!(self.backend, Backend::Fake(_)) {
+            return Ok(());
+        }
+        let current = pass_epoch_lock();
+        if *current != epoch {
+            return Ok(());
+        }
+        self.entry_named(PASS)?
+            .set_password(text)
+            .map_err(keyring_error)
+    }
+
+    /// Стирает запись о проверке. Не вышло — оставляем как есть.
+    pub fn forget_pass(&self) {
+        let mut current = pass_epoch_lock();
+        *current = current.wrapping_add(1);
+        if let Ok(entry) = self.entry_named(PASS) {
+            let _ = entry.delete_credential();
+        }
+    }
+
     /// Сохраняет токен, заменяя прежний.
     pub fn save(&self, token: &StoredToken) -> Result<(), StorageError> {
         let entry = match &self.backend {
@@ -139,6 +182,8 @@ impl TokenStore {
             #[cfg(debug_assertions)]
             Backend::Fake(_) => return Ok(()),
         };
+        // Новый вход: прежняя проверка Плюса к нему не относится.
+        self.forget_pass();
         let json = serde_json::to_string(token).map_err(|_| StorageError::BadStoredToken)?;
         entry.set_password(&json).map_err(keyring_error)
     }
@@ -151,6 +196,7 @@ impl TokenStore {
             #[cfg(debug_assertions)]
             Backend::Fake(_) => return Ok(false),
         };
+        self.forget_pass();
         match entry.delete_credential() {
             Ok(()) => Ok(true),
             Err(keyring_core::Error::NoEntry) => Ok(false),
@@ -168,6 +214,10 @@ impl TokenStore {
     }
 
     fn entry(&self) -> Result<Entry, StorageError> {
+        self.entry_named(ACCOUNT)
+    }
+
+    fn entry_named(&self, name: &str) -> Result<Entry, StorageError> {
         match &self.backend {
             Backend::Keyring {
                 store,
@@ -175,9 +225,7 @@ impl TokenStore {
                 modifiers,
             } => {
                 let modifiers = (!modifiers.is_empty()).then_some(modifiers);
-                store
-                    .build(service, ACCOUNT, modifiers)
-                    .map_err(keyring_error)
+                store.build(service, name, modifiers).map_err(keyring_error)
             }
             #[cfg(debug_assertions)]
             Backend::Fake(_) => Err(StorageError::SecretStore(
@@ -295,6 +343,22 @@ mod tests {
 
         assert!(store.delete().unwrap());
         assert_eq!(store.load().unwrap(), None);
+    }
+
+    #[test]
+    fn pass_record_goes_away_with_the_token() {
+        let store = mock_store();
+        assert_eq!(store.load_pass(), None);
+        let epoch = TokenStore::pass_epoch();
+        store.save_pass("запись", epoch).unwrap();
+        // Другие тесты тоже стирают записи: номер мог уйти вперёд.
+        if TokenStore::pass_epoch() == epoch {
+            assert_eq!(store.load_pass().as_deref(), Some("запись"));
+        }
+        store.save(&sample_token()).unwrap();
+        assert_eq!(store.load_pass(), None);
+        store.save_pass("старая", epoch).unwrap();
+        assert_eq!(store.load_pass(), None, "начатая до стирания не пишется");
     }
 
     #[test]

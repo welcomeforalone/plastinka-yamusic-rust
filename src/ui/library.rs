@@ -17,6 +17,7 @@ mod history_sync;
 mod listen;
 mod lyrics;
 mod mini;
+mod nonet;
 mod offline;
 mod pages;
 mod plugins;
@@ -72,8 +73,8 @@ use super::wheel;
 use super::widgets::{self, CoverArt, Kind, Size};
 use super::{Failure, FailureKind, Moment, Prefs};
 use crate::api::{
-    self, AccountStatus, ArtistCard, AudioQuality, Codec, PlaybackPermit, SearchKind, StreamInfo,
-    Track,
+    self, AccountStatus, ArtistCard, AudioQuality, Codec, OfflinePermit, Permit, PlaybackPermit,
+    SearchKind, StreamInfo, Track,
 };
 use crate::media_controls;
 use crate::player::eq::{EqSettings, EqState};
@@ -791,6 +792,16 @@ pub struct Library {
     dl: downloads::Downloads,
     /// Офлайн: копии, настройки, загрузки.
     off: offline::OfflineUi,
+    /// Сети нет: играют только копии.
+    net_off: bool,
+    /// Окно запущено без сети: пропуска к потоку у него нет.
+    offline_permit: Option<OfflinePermit>,
+    /// Была сетевая ошибка: приложению пора проверить сеть.
+    net_check: bool,
+    /// Трек не открылся из-за сети: без неё включить его копию или следующий.
+    retry_offline: bool,
+    /// «Мне нравится» перечитывается поверх показанного списка.
+    keep_likes: bool,
     /// Где последний раз нажали мышь: там открывается меню трека.
     pointer: Point,
     /// Значок качества, над которым открыта панель «Настройки звука».
@@ -1052,15 +1063,21 @@ impl Library {
     pub fn new(
         token: Arc<StoredToken>,
         status: AccountStatus,
-        permit: PlaybackPermit,
+        permit: impl Into<Permit>,
         window_height: f32,
         http: Option<&reqwest::Client>,
         plugins: &PluginSettings,
     ) -> (Self, Task<Message>) {
         // Плеер создаётся только здесь и только с пропуском подписки.
+        let permit = permit.into();
         let engine = match http {
-            Some(http) => audio::Player::new(&permit, http.clone(), token.clone())
-                .map_err(|err| err.to_string()),
+            Some(http) => match &permit {
+                Permit::Online(permit) => audio::Player::new(permit, http.clone(), token.clone()),
+                Permit::Offline(permit) => {
+                    audio::Player::new_offline(permit, http.clone(), token.clone())
+                }
+            }
+            .map_err(|err| err.to_string()),
             None => Err("не удалось подготовить сетевое соединение".to_owned()),
         };
         let mut copies = None;
@@ -1135,6 +1152,14 @@ impl Library {
             tasks: Vec::new(),
             dl: downloads::Downloads::default(),
             off: offline::OfflineUi::new(copies),
+            net_off: matches!(permit, Permit::Offline(_)),
+            offline_permit: match permit {
+                Permit::Offline(permit) => Some(permit),
+                Permit::Online(_) => None,
+            },
+            net_check: false,
+            retry_offline: false,
+            keep_likes: false,
             pointer: Point::ORIGIN,
             sound_anchor: Rectangle::default(),
             menu: None,
@@ -1162,7 +1187,14 @@ impl Library {
             dsync: device_sync::DeviceSync::default(),
             hsync: history_sync::HistorySyncState::default(),
         };
-        let task = library.load_likes(http);
+        // Без сети: «Мне нравится» из снимка, ничего из сервиса не грузим.
+        let offline = library.net_off;
+        let http = http.filter(|_| !offline);
+        let task = if offline {
+            library.offline_load_snapshot()
+        } else {
+            library.load_likes(http)
+        };
         let plugins = library.plugins_changed(plugins);
         // Серверная история нужна панели «Очередь» («Недавно играли»): один
         // раз в фоне, ошибка тихая.
@@ -1184,7 +1216,11 @@ impl Library {
         );
         // Занятия для меню «Моей волны» — заранее: иначе первое открытие
         // меню показывает его без раздела «Занятие», и оно вырастает.
-        let stations = library.wave_load_stations();
+        let stations = if offline {
+            Task::none()
+        } else {
+            library.wave_load_stations()
+        };
         // Аватар из Яндекс ID грузится отдельно и экран не задерживает.
         let avatar = library.avatar_load(http);
         // Вход под этим аккаунтом подтверждён: копии прежних не храним.
@@ -1273,7 +1309,10 @@ impl Library {
     }
 
     fn load_likes(&mut self, http: Option<&reqwest::Client>) -> Task<Message> {
-        self.likes = Likes::Loading { skeleton: false };
+        // Показанный список (в том числе из снимка) при перезагрузке не гаснет.
+        if !self.keep_likes {
+            self.likes = Likes::Loading { skeleton: false };
+        }
         let Some(http) = http.cloned() else {
             return Task::done(Message::LikesLoaded(Err(Failure {
                 kind: FailureKind::Other,
@@ -1535,6 +1574,9 @@ impl Library {
                         | PluginMsg::RelinkDisk(_)
                 )
         );
+        if !self.net_off && nonet::lost_network(&message) {
+            self.net_check = true;
+        }
         let (task, effect) = self.handle(message, http);
         if lists {
             self.note_all();
@@ -1625,16 +1667,29 @@ impl Library {
             Message::RetrySearch => return (self.retry_search(http), None),
             Message::LikesLoaded(result) => match result {
                 Ok(tracks) => {
+                    // Перечитанный после сети список мог и не измениться.
+                    let changed = std::mem::take(&mut self.keep_likes)
+                        && !self
+                            .tracks()
+                            .iter()
+                            .map(|track| &track.id)
+                            .eq(tracks.iter().map(|track| &track.id));
+                    self.off.liked_from_service();
                     self.haystacks = tracks.iter().map(filter::haystack).collect();
                     self.liked = tracks.iter().map(|track| track.id.clone()).collect();
                     self.likes = Likes::Ready(tracks);
                     self.shown = filter::matching(&self.haystacks, &self.query);
+                    if changed {
+                        self.likes_changed();
+                    }
                     self.insert_local_likes();
                     #[cfg(debug_assertions)]
                     self.tasks.extend(test_start());
                     None
                 }
                 Err(failure) if failure.kind == FailureKind::Unauthorized => Some(Effect::Relogin),
+                // Перечитать не вышло: прежний список остаётся.
+                Err(_) if std::mem::take(&mut self.keep_likes) => None,
                 Err(failure) => {
                     self.likes = Likes::Failed(failure);
                     None
@@ -2023,6 +2078,7 @@ impl Library {
     /// Состав «Мне нравится» изменился: сердца, фильтр, очередь, выделение.
     fn likes_changed(&mut self) {
         self.offline_changed();
+        self.off.liked_changed();
         let ids: Vec<String> = self.tracks().iter().map(|track| track.id.clone()).collect();
         self.liked.extend(ids);
         self.haystacks = self.tracks().iter().map(filter::haystack).collect();
@@ -2049,9 +2105,19 @@ impl Library {
     /// Запускает трек `index`. ИИ-треки (Slopless с автопропуском)
     /// пропускаются в сторону `forward`.
     fn start_toward(&mut self, index: usize, from: f32, forward: bool) -> Option<Effect> {
-        let mut index = index;
+        let (mut index, mut from) = (index, from);
         for _ in 0..plugins::MAX_AI_SKIPS {
             let track = self.queue.as_ref()?.get(index)?.clone();
+            if self.net_off && !self.track_playable(&track) {
+                let next = self.neighbour(index, forward).filter(|next| *next != index);
+                let Some(next) = next else {
+                    self.halt();
+                    return Some(Effect::Toast(nonet::NOTHING_LEFT.to_owned()));
+                };
+                // Другой трек — с начала.
+                (index, from) = (next, 0.0);
+                continue;
+            }
             if !self.skip_as_ai(&track) {
                 return self.launch(index, track, from);
             }
@@ -2119,6 +2185,10 @@ impl Library {
 
     /// Отправка в фоне; ошибки молча (строка в stderr), игре не мешают.
     fn send_play_report(&mut self, report: api::PlayReport) {
+        // Без сети отчётов не шлём.
+        if self.net_off {
+            return;
+        }
         // Ответ Яндексу о прослушивании шлёт только ведущий.
         // Про трек из списка FckCensor ему сообщать нечего: он его не знает.
         if self.together_follower() || own_track(&report.track_id) {
@@ -2173,6 +2243,7 @@ impl Library {
         if self.player.seeking.is_some() {
             self.motion.seek_grab.go_mut(false, now);
         }
+        self.retry_offline = false;
         let player = &mut self.player;
         player.playing = true;
         player.loaded = true;
@@ -2532,7 +2603,7 @@ impl Library {
             None => {
                 // Очередь кончилась: трек остаётся выбранным, с начала.
                 self.player.set_position(0.0);
-                None
+                self.nothing_downloaded_ahead(index)
             }
         }
     }
@@ -2544,6 +2615,7 @@ impl Library {
         if *error == PlayError::Unauthorized {
             return Some(Effect::Relogin);
         }
+        self.note_play_error(error);
         let index = self.queue.as_ref()?.current;
         let title = self
             .current_shown()
@@ -2578,7 +2650,12 @@ impl Library {
     fn step(&mut self, from: usize, forward: bool) -> Option<Effect> {
         let Some(next) = self.neighbour(from, forward) else {
             // В волне за концом очереди будет догрузка.
-            return if forward { self.wave_exhausted() } else { None };
+            if !forward {
+                return None;
+            }
+            return self
+                .wave_exhausted()
+                .or_else(|| self.nothing_downloaded_ahead(from));
         };
         self.start_toward(next, 0.0, forward)
     }
@@ -2593,10 +2670,21 @@ impl Library {
         };
         let censor = self.plugins.fckcensor.then_some(&self.censor);
         let relinks = &self.relinks;
+        // Без сети годятся только треки с копией.
+        let (net_off, off) = (self.net_off, &self.off);
+        let explicit = self.plugins.explicit_search;
         self.queue
             .as_mut()?
             .neighbour(from, forward, shuffle, wrap, &mut self.rng, &|track| {
-                plugins::playable(censor, relinks, track)
+                if !net_off {
+                    return plugins::playable(censor, relinks, track);
+                }
+                let wanted = queue::sound(track, censor, explicit, relinks.copy_of(&track.id));
+                let wanted = match wanted {
+                    Decision::Play(Sound::Track(id)) => Some(id),
+                    _ => None,
+                };
+                off.copy_for(&track.id, wanted.as_deref()).is_some()
             })
     }
 
@@ -2645,6 +2733,12 @@ impl Library {
             }
         };
         let wave = self.stack.is_empty() && self.section == Section::Wave;
+        let content: Element<'a, App> = if self.net_off {
+            let banner = theme::line(nonet::BANNER, Style::Secondary, theme::text_secondary());
+            column![container(banner).padding([8, 24]), content].into()
+        } else {
+            content
+        };
         let panel = container(super::appear(content, moment.page))
             .width(Length::Fill)
             .height(Length::Fill)

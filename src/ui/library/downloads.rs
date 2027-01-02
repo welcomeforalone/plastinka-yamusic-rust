@@ -124,7 +124,9 @@ impl Library {
 
     /// Можно ли скачивать: Плюс подтверждён (правило 2) и есть сеть.
     pub(super) fn can_download(&self) -> bool {
-        matches!(self.status.subscription(), api::Subscription::Active(_)) && self.http.is_some()
+        matches!(self.status.subscription(), api::Subscription::Active(_))
+            && self.http.is_some()
+            && !self.net_off
     }
 
     /// Задание на трек или `None`, если звука нет: недоступен без замены или

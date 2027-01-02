@@ -772,6 +772,9 @@ impl Library {
 
     /// После каждого сообщения: догрузка и отправка событий.
     pub(super) fn wave_pump(&mut self) {
+        if self.net_off {
+            return;
+        }
         self.wave_top_up();
         self.feedback_pump();
     }
@@ -951,7 +954,7 @@ impl Library {
 
     /// Очередь кончилась, а пользователю нужен следующий трек: ждём порцию.
     pub(super) fn wave_exhausted(&mut self) -> Option<Effect> {
-        if !self.in_wave() {
+        if self.net_off || !self.in_wave() {
             return None;
         }
         self.wave_leave(Leave::Skip);
@@ -1124,6 +1127,10 @@ impl Library {
 
     /// Новая сессия «Моей волны».
     fn wave_start(&mut self) -> (Task<Message>, Option<Effect>) {
+        if self.net_off {
+            let toast = Effect::Toast("Нет сети: волна недоступна".to_owned());
+            return (Task::none(), Some(toast));
+        }
         if matches!(self.wave.phase, Phase::Starting) {
             return (Task::none(), None);
         }

@@ -10,7 +10,7 @@ use std::time::Instant;
 use souvlaki::{MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
 
 use super::{Action, Command, Events, Playback, State, Status, Syncer};
-use crate::api::PlaybackPermit;
+use crate::api::Listening;
 
 /// Имя в системном плеере.
 const DISPLAY_NAME: &str = "Plastinka";
@@ -28,7 +28,7 @@ impl Controls {
     /// Создаёт системный плеер. Нужен пропуск подписки (правило 2). `hwnd` —
     /// окно в Windows (без него SMTC не работает); в macOS не используется.
     /// Любая ошибка возвращается текстом: приложение работает и без него.
-    pub fn start(_permit: &PlaybackPermit, hwnd: Option<isize>) -> Result<Self, String> {
+    pub fn start(_permit: &impl Listening, hwnd: Option<isize>) -> Result<Self, String> {
         let hwnd = platform_hwnd(hwnd)?;
         let mut inner = MediaControls::new(PlatformConfig {
             display_name: DISPLAY_NAME,

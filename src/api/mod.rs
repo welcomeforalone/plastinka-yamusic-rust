@@ -8,6 +8,7 @@ mod avatar;
 mod catalog;
 mod history;
 mod lyrics;
+mod pass;
 mod play_audio;
 mod playlist_edit;
 mod rotor;
@@ -23,7 +24,8 @@ use reqwest::header::HeaderValue;
 use crate::net::NetError;
 
 pub use account::{
-    Account, AccountStatus, Date, PlaybackPermit, PlusDetails, Subscription, fetch_status,
+    Account, AccountStatus, Date, Listening, Permit, PlaybackPermit, PlusDetails, Subscription,
+    fetch_status,
 };
 #[cfg(test)]
 pub(crate) use account::{sample_no_plus_status, sample_plus_status};
@@ -42,6 +44,7 @@ pub use history::{
 };
 pub(crate) use history::{civil_from_days, days_from_civil, parse_date};
 pub use lyrics::{LyricsFormat, fetch_lyrics_text};
+pub use pass::{OfflinePermit, PassRecord, test_record, unix_now};
 pub use play_audio::{PlayReport, Tracker as PlayTracker, new_play_id, send_quietly};
 pub use playlist_edit::{Added, add_to_playlist, create_playlist};
 pub use rotor::{

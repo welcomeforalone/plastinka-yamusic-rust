@@ -565,7 +565,7 @@ pub(super) fn paywall_texts(status: &AccountStatus) -> (&'static str, String, &'
                 "Если вы сменили регион аккаунта, проверьте снова.",
             )
         }
-        Subscription::Unconfirmed | Subscription::Active(_) => (
+        Subscription::Unconfirmed | Subscription::Offline | Subscription::Active(_) => (
             "Подписку не удалось подтвердить",
             format!(
                 "Сервис не прислал понятных сведений о подписке Плюс для аккаунта {name}. \
@@ -971,8 +971,8 @@ fn confirm_offline_clear<'a>() -> Element<'a, Message> {
             theme::text_primary()
         ),
         theme::label(
-            "Офлайн-копии удалятся с этого компьютера, а скачивание «Мне нравится» \
-             выключится. Файлы, сохранённые в вашу папку, останутся.",
+            "Офлайн-копии удалятся с этого компьютера, а скачивание «Мне нравится» и \
+             сохранение прослушанного выключатся. Файлы, сохранённые в вашу папку, останутся.",
             Style::Body,
             theme::text_secondary()
         ),

@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 
-use crate::api::{self, AudioQuality, Codec, PlaybackPermit, StreamInfo};
+use crate::api::{self, AudioQuality, Codec, OfflinePermit, PlaybackPermit, StreamInfo};
 use crate::net;
 use crate::offline::{Offline, OfflineError, Reason};
 use crate::storage::token::StoredToken;
@@ -146,6 +146,8 @@ pub enum Event {
 pub enum PlayError {
     #[error("трек недоступен для прослушивания")]
     Unavailable,
+    #[error("нет сети, а трек не скачан")]
+    NotDownloaded,
     #[error("сервис музыки не принял токен")]
     Unauthorized,
     #[error("{0}")]
@@ -169,7 +171,11 @@ impl PlayError {
     pub fn track_specific(&self) -> bool {
         matches!(
             self,
-            Self::Unavailable | Self::Storage(_) | Self::Format(_) | Self::TooLarge
+            Self::Unavailable
+                | Self::NotDownloaded
+                | Self::Storage(_)
+                | Self::Format(_)
+                | Self::TooLarge
         )
     }
 }
@@ -178,6 +184,7 @@ impl From<Failure> for PlayError {
     fn from(failure: Failure) -> Self {
         match failure {
             Failure::Network(reason) => Self::Network(reason),
+            Failure::NoCopy => Self::NotDownloaded,
             Failure::Link(reason) => Self::Link(reason),
             Failure::Storage(reason) => Self::Storage(reason),
             Failure::TooLarge => Self::TooLarge,
@@ -211,6 +218,8 @@ enum Message {
     /// Офлайн-копии аккаунта: из них играют треки.
     Offline(Offline),
     KeepPlayed(bool),
+    /// Можно ли запрашивать поток.
+    Streaming(bool),
     Keep {
         track: String,
         reason: Reason,
@@ -257,6 +266,34 @@ impl Player {
         http: reqwest::Client,
         token: Arc<StoredToken>,
     ) -> Result<Self, PlayError> {
+        Self::start(true, http, token)
+    }
+
+    /// Плеер без сети: играет только офлайн-копии и ничего не запрашивает, пока
+    /// не получит [`Player::allow_stream`].
+    pub fn new_offline(
+        _permit: &OfflinePermit,
+        http: reqwest::Client,
+        token: Arc<StoredToken>,
+    ) -> Result<Self, PlayError> {
+        Self::start(false, http, token)
+    }
+
+    /// Сеть пропала: со следующего трека играют только копии.
+    pub fn copies_only(&self) {
+        let _ = self.commands.send(Message::Streaming(false));
+    }
+
+    /// Плюс подтверждён по сети: поток снова доступен.
+    pub fn allow_stream(&self, _permit: &PlaybackPermit) {
+        let _ = self.commands.send(Message::Streaming(true));
+    }
+
+    fn start(
+        streaming: bool,
+        http: reqwest::Client,
+        token: Arc<StoredToken>,
+    ) -> Result<Self, PlayError> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let audio_http = net::audio_client().map_err(|err| PlayError::Internal(err.to_string()))?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -289,6 +326,7 @@ impl Player {
             quality: AudioQuality::default(),
             offline: None,
             keep_played: false,
+            streaming,
             session: None,
             last_progress: None,
         };
@@ -411,6 +449,8 @@ struct Control {
     quality: AudioQuality,
     offline: Option<Offline>,
     keep_played: bool,
+    /// `false` — играют только копии (нет сети).
+    streaming: bool,
     session: Option<Session>,
     last_progress: Option<Event>,
 }
@@ -423,6 +463,7 @@ impl Control {
                 Ok(Message::DeviceReady(ready)) => self.device_ready(ready),
                 Ok(Message::Offline(offline)) => self.offline = Some(offline),
                 Ok(Message::KeepPlayed(keep)) => self.keep_played = keep,
+                Ok(Message::Streaming(on)) => self.streaming = on,
                 Ok(Message::Keep {
                     track,
                     reason,
@@ -572,6 +613,14 @@ impl Control {
 
         self.mark_playing(Some(&sound));
         let from_copy = Arc::new(AtomicBool::new(false));
+        // Без сети играют только копии: прямая ссылка и свой файл — нет.
+        if !self.streaming && !matches!(sound, Sound::Track(_)) {
+            self.mark_playing(None);
+            return self.emit(Event::Failed {
+                id,
+                error: PlayError::NotDownloaded,
+            });
+        }
         let (download, extension) = match &sound {
             Sound::Track(track_id) => {
                 let offline = self.offline.clone().filter(|_| !skip_copy);
@@ -640,14 +689,18 @@ impl Control {
         // обрыв) просят тот же формат, иначе размер файла изменился бы.
         let quality = self.quality;
         let copy_id = track_id.clone();
-        let relink: download::Relink = Box::new(move || {
-            let (http, token, track_id) = (http.clone(), token.clone(), track_id.clone());
-            Box::pin(async move {
-                if mp3_only {
-                    api::fetch_mp3_source(&http, &token.access_token, &track_id).await
-                } else {
-                    api::fetch_stream_source(&http, &token.access_token, &track_id, quality).await
-                }
+        // Без пропуска к потоку запроса нет вовсе.
+        let relink: Option<download::Relink> = self.streaming.then(|| -> download::Relink {
+            Box::new(move || {
+                let (http, token, track_id) = (http.clone(), token.clone(), track_id.clone());
+                Box::pin(async move {
+                    if mp3_only {
+                        api::fetch_mp3_source(&http, &token.access_token, &track_id).await
+                    } else {
+                        api::fetch_stream_source(&http, &token.access_token, &track_id, quality)
+                            .await
+                    }
+                })
             })
         });
         self.runtime.spawn(copy::track(
@@ -1146,6 +1199,11 @@ pub(crate) mod test_support {
 
     /// Играет трек `id` до конца; поток поддельный (10 с тишины).
     pub(crate) fn play_track(offline: Option<Offline>, id: &str) -> Played {
+        play_with(offline, id, true)
+    }
+
+    /// То же; без `streaming` — как плеер без сети: только копии.
+    pub(crate) fn play_with(offline: Option<Offline>, id: &str, streaming: bool) -> Played {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let volume = Arc::new(Volume::default());
         volume.set(1.0);
@@ -1169,7 +1227,7 @@ pub(crate) mod test_support {
             shared.clone(),
             from_copy.clone(),
             reqwest::Client::new(),
-            relink,
+            streaming.then_some(relink),
         ));
         let (mixer, mut source) =
             rodio::mixer::mixer(NonZero::new(2).unwrap(), NonZero::new(44_100).unwrap());
@@ -1187,6 +1245,7 @@ pub(crate) mod test_support {
         }
         shared.stop();
         assert_eq!(shared.decode_error(), None);
+        assert!(streaming || from_copy.load(Ordering::SeqCst) || shared.buffer.failure().is_some());
         Played {
             links: links.load(Ordering::SeqCst),
             from_copy: from_copy.load(Ordering::SeqCst),

@@ -192,6 +192,15 @@ impl Queue {
         }
     }
 
+    /// Сети не было: трек в конец очереди, попытки не тратятся.
+    pub fn requeue(&mut self, job: Download, manual: bool) {
+        if manual {
+            self.manual.push_back(job);
+        } else {
+            self.auto.push_back(job);
+        }
+    }
+
     /// Временная неудача: трек в конец очереди, пока не кончились попытки.
     /// `false` — больше не пробуем.
     pub fn retry(&mut self, job: Download, manual: bool) -> bool {
@@ -476,6 +485,18 @@ mod tests {
         assert_eq!(tries, ATTEMPTS);
         queue.set_auto(vec![job("a", Reason::Liked(1))]);
         assert!(queue.start().is_none());
+    }
+
+    #[test]
+    fn network_errors_do_not_spend_attempts() {
+        let mut queue = Queue::default();
+        queue.set_auto(vec![job("a", Reason::Liked(1))]);
+        for _ in 0..ATTEMPTS * 2 {
+            let started = queue.start().unwrap();
+            let (done, manual) = queue.finish(&started.track.id).unwrap();
+            queue.requeue(done, manual);
+        }
+        assert!(queue.has_waiting());
     }
 
     #[test]

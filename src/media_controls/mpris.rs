@@ -24,7 +24,7 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, Value};
 
 use super::timeline::{Timeline, track_path};
 use super::{Action, Command, Events, Meta, State, Status, Syncer};
-use crate::api::PlaybackPermit;
+use crate::api::Listening;
 
 /// Имя в апплетах (`Identity`).
 const DISPLAY_NAME: &str = "Plastinka";
@@ -341,7 +341,7 @@ impl Controls {
     /// Создаёт службу MPRIS. Нужен пропуск подписки (правило 2). Окно (HWND)
     /// в Linux не нужно. Любая ошибка возвращается текстом: приложение
     /// работает и без системного плеера.
-    pub fn start(_permit: &PlaybackPermit, _hwnd: Option<isize>) -> Result<Self, String> {
+    pub fn start(_permit: &impl Listening, _hwnd: Option<isize>) -> Result<Self, String> {
         let (commands, events) = Events::channel();
         let now = Arc::new(Mutex::new(Now {
             meta: None,

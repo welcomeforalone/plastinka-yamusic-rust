@@ -27,6 +27,8 @@ mod library;
 mod lyrics_view;
 mod marquee;
 mod mini;
+mod netmode;
+mod nonet;
 mod palette;
 mod pause;
 mod pointer;
@@ -58,7 +60,7 @@ use iced::window;
 use iced::{Element, Length, Size, Subscription, Task, keyboard};
 
 use crate::APP_NAME;
-use crate::api::{self, AccountStatus, ApiError, AudioQuality, PlaybackPermit};
+use crate::api::{self, AccountStatus, ApiError, AudioQuality, PassRecord, Permit};
 use crate::auth::{self, AuthError, DeviceCode, OAuthApp};
 use crate::autostart;
 use crate::discord;
@@ -596,6 +598,14 @@ pub enum Message {
     TokenSaved(Arc<StoredToken>, Option<AccountStatus>, Result<(), Failure>),
 
     StatusChecked(Arc<StoredToken>, Result<AccountStatus, Failure>),
+    /// Сети нет: что есть на диске для запуска без неё (после сетевой ошибки).
+    OfflineStart(Arc<StoredToken>, Failure, nonet::StartData),
+    /// Сервер долго молчит, а запись о проверке годна.
+    CheckSlow(Arc<StoredToken>, nonet::StartData),
+    /// Ответ проверки сети из главного окна.
+    Probed(Arc<StoredToken>, Result<AccountStatus, Failure>),
+    /// Пора снова проверить, вернулась ли сеть.
+    NetTick,
     Recheck,
     Logout,
     LoggedOut(Arc<StoredToken>, Result<(), Failure>),
@@ -713,6 +723,12 @@ pub struct App {
     /// Токен получен, но ещё не сохранён. При закрытии окна его отзываем,
     /// иначе он останется действующим, а пользователь его нигде не увидит.
     unsaved: Option<Arc<StoredToken>>,
+    /// Последняя успешная проверка Плюса: по ней работаем без сети.
+    pass: Option<PassRecord>,
+    /// Проверка сети идёт.
+    probing: bool,
+    /// Следующая проверка в режиме «без сети»; вне режима таймера нет.
+    net_timer: Option<iced::task::Handle>,
     dialog: Option<Dialog>,
     /// Окно «Что нового» ждёт главного экрана (программу обновили).
     whats_new_pending: bool,
@@ -830,6 +846,9 @@ impl App {
             screen: Screen::Starting,
             login_setup: None,
             unsaved: None,
+            pass: None,
+            probing: false,
+            net_timer: None,
             dialog: None,
             whats_new_pending: false,
             dialog_shown: None,
@@ -1073,6 +1092,7 @@ impl App {
         let mut problem = None;
         if self.sync.is_none()
             && !self.sync_failed
+            && !library.is_net_off()
             && let Some(permit) = library.media_permit()
         {
             let (id, created) = self.sync_cfg.ensure_device_id();
@@ -1140,10 +1160,14 @@ impl App {
             if self.window.is_none() || (cfg!(windows) && self.hwnd.is_none()) {
                 return;
             }
-            let Some(permit) = library.media_permit() else {
+            let started = if let Some(permit) = library.media_permit() {
+                media_controls::Controls::start(&permit, self.hwnd)
+            } else if let Some(permit) = library.offline_permit() {
+                media_controls::Controls::start(permit, self.hwnd)
+            } else {
                 return;
             };
-            match media_controls::Controls::start(&permit, self.hwnd) {
+            match started {
                 Ok(controls) => self.media = Some(controls),
                 Err(err) => {
                     self.media_failed = true;
@@ -1550,6 +1574,12 @@ impl App {
             }
 
             Message::StatusChecked(token, result) => return self.status_checked(token, result),
+            Message::OfflineStart(token, failure, data) => {
+                return self.offline_start(token, &failure, data);
+            }
+            Message::CheckSlow(token, data) => return self.check_slow(token, data),
+            Message::Probed(token, result) => return self.probed(&token, result),
+            Message::NetTick => return self.net_tick(),
             Message::Recheck => {
                 if let Screen::Paywall(paywall) = &mut self.screen
                     && !paywall.checking
@@ -1833,6 +1863,7 @@ impl App {
                 let save = self.change_prefs(Prefs {
                     offline: crate::offline::Prefs {
                         liked: false,
+                        played: false,
                         ..self.prefs.offline
                     },
                     ..self.prefs
@@ -1934,58 +1965,70 @@ impl App {
                 } else {
                     Task::none()
                 };
-                if let Screen::Main(library) = &mut self.screen {
-                    let http = self.http.as_ref().ok();
-                    let (task, effect) = library.update(message, http);
-                    let task = task.map(Message::Library);
-                    library.sync_wave_tint(&self.covers, self.now);
-                    let covers = Task::batch([
-                        self.covers.show(library.visible_covers(), http),
-                        self.covers.want_big(library.fullscreen_cover(), http),
-                        self.covers.want_big(library.wave_cover(), http),
-                        self.covers
-                            .want_big(self.mini.and(library.mini_cover()), http),
-                    ]);
-                    let effect = match effect {
-                        Some(library::Effect::Relogin) => self.start_login(Some(
-                            "Вход больше не действует. Войдите заново.".to_owned(),
-                        )),
-                        Some(library::Effect::Toast(text)) => {
-                            self.show_toast(text);
-                            Task::none()
-                        }
-                        Some(library::Effect::OpenDialog(dialog)) => {
-                            self.open_dialog(dialog);
-                            Task::none()
-                        }
-                        Some(library::Effect::DialogDone(toast)) => {
-                            self.close_dialog();
-                            if let Some(text) = toast {
-                                self.show_toast(text);
-                            }
-                            Task::none()
-                        }
-                        Some(library::Effect::OpenMini) => self.open_mini(),
-                        Some(library::Effect::WaveSettings(settings)) => {
-                            self.wave_settings = settings;
-                            self.save_prefs()
-                        }
-                        Some(library::Effect::DownloadDir(dir)) => {
-                            self.show_toast(format!("Папка для скачивания: {}", dir.display()));
-                            self.download_dir = Some(dir);
-                            self.save_prefs()
-                        }
-                        Some(library::Effect::TogetherPaired(device)) => {
-                            self.sync_cfg.remember(device);
-                            self.save_prefs()
-                        }
-                        None => Task::none(),
-                    };
-                    return Task::batch([task, covers, effect, forget]);
+                if matches!(self.screen, Screen::Main(_)) {
+                    let update = self.update_library(message);
+                    return Task::batch([update, forget]);
                 }
             }
         }
         Task::none()
+    }
+
+    /// Сообщение библиотеке и всё, что из него следует для приложения.
+    fn update_library(&mut self, message: library::Message) -> Task<Message> {
+        let Screen::Main(library) = &mut self.screen else {
+            return Task::none();
+        };
+        let http = self.http.as_ref().ok();
+        let (task, effect) = library.update(message, http);
+        let task = task.map(Message::Library);
+        library.sync_wave_tint(&self.covers, self.now);
+        let covers = Task::batch([
+            self.covers.show(library.visible_covers(), http),
+            self.covers.want_big(library.fullscreen_cover(), http),
+            self.covers.want_big(library.wave_cover(), http),
+            self.covers
+                .want_big(self.mini.and(library.mini_cover()), http),
+        ]);
+        let effect = match effect {
+            Some(library::Effect::Relogin) => self.relogin(),
+            Some(library::Effect::Toast(text)) => {
+                self.show_toast(text);
+                Task::none()
+            }
+            Some(library::Effect::OpenDialog(dialog)) => {
+                self.open_dialog(dialog);
+                Task::none()
+            }
+            Some(library::Effect::DialogDone(toast)) => {
+                self.close_dialog();
+                if let Some(text) = toast {
+                    self.show_toast(text);
+                }
+                Task::none()
+            }
+            Some(library::Effect::OpenMini) => self.open_mini(),
+            Some(library::Effect::WaveSettings(settings)) => {
+                self.wave_settings = settings;
+                self.save_prefs()
+            }
+            Some(library::Effect::DownloadDir(dir)) => {
+                self.show_toast(format!("Папка для файлов: {}", dir.display()));
+                self.download_dir = Some(dir);
+                self.save_prefs()
+            }
+            Some(library::Effect::TogetherPaired(device)) => {
+                self.sync_cfg.remember(device);
+                self.save_prefs()
+            }
+            None => Task::none(),
+        };
+        let check = match &mut self.screen {
+            Screen::Main(library) => library.take_net_check(),
+            _ => false,
+        };
+        let probe = if check { self.probe() } else { Task::none() };
+        Task::batch([task, covers, effect, probe])
     }
 
     /// Новые настройки плагинов: окну — тоже.
@@ -2822,7 +2865,12 @@ impl App {
     }
 
     fn check_status(&self, token: Arc<StoredToken>) -> Task<Message> {
-        match self.http() {
+        let slow = if matches!(self.screen, Screen::Checking) {
+            self.watch_slow_check(token.clone())
+        } else {
+            Task::none()
+        };
+        let check = match self.http() {
             Ok(http) => {
                 let check = token.clone();
                 Task::perform(
@@ -2835,7 +2883,8 @@ impl App {
                 )
             }
             Err(failure) => Task::done(Message::StatusChecked(token, Err(failure))),
-        }
+        };
+        Task::batch([check, slow])
     }
 
     fn status_checked(
@@ -2843,6 +2892,11 @@ impl App {
         token: Arc<StoredToken>,
         result: Result<AccountStatus, Failure>,
     ) -> Task<Message> {
+        // Долгий ответ пришёл, когда окно уже открыто без сети: второй раз
+        // его не открываем.
+        if matches!(self.screen, Screen::Main(_)) {
+            return self.probed(&token, result);
+        }
         let on_paywall = match &self.screen {
             Screen::Checking => false,
             Screen::Paywall(paywall) if paywall.checking => true,
@@ -2850,9 +2904,7 @@ impl App {
         };
         match result {
             Ok(status) => self.route(token, status),
-            Err(failure) if failure.kind == FailureKind::Unauthorized => {
-                self.start_login(Some("Вход больше не действует. Войдите заново.".to_owned()))
-            }
+            Err(failure) if failure.kind == FailureKind::Unauthorized => self.relogin(),
             Err(failure) if on_paywall => {
                 if let Screen::Paywall(paywall) = &mut self.screen {
                     paywall.checking = false;
@@ -2862,6 +2914,10 @@ impl App {
                 Task::none()
             }
             Err(failure) => {
+                // Нет сети: может быть, есть что играть без неё.
+                if failure.kind == FailureKind::Offline {
+                    return self.look_for_offline(token, failure);
+                }
                 // Ошибка запроса — «проверить не удалось», а не «подписка есть».
                 let title = if failure.kind == FailureKind::Offline {
                     "Нет подключения к интернету"
@@ -2877,14 +2933,20 @@ impl App {
     /// Куда идти после проверки подписки. Главное окно — только с пропуском.
     fn route(&mut self, token: Arc<StoredToken>, status: AccountStatus) -> Task<Message> {
         match status.playback_permit() {
-            Some(permit) => self.open_main(token, status, permit),
+            Some(permit) => {
+                let remember = self.remember_plus(&status);
+                let open = self.open_main(token, status, permit);
+                Task::batch([open, remember])
+            }
             None => {
                 self.screen = Screen::Paywall(gate::Paywall::new(token, status));
+                let forget = self.forget_plus();
                 // Нет Плюса — сохранённой очереди тоже нет.
-                Task::perform(
+                let queue = Task::perform(
                     queue_store::remove_in_background(queue_store::system_path()),
                     |()| Message::Noop,
-                )
+                );
+                Task::batch([forget, queue])
             }
         }
     }
@@ -2893,7 +2955,7 @@ impl App {
         &mut self,
         token: Arc<StoredToken>,
         status: AccountStatus,
-        permit: PlaybackPermit,
+        permit: impl Into<Permit>,
     ) -> Task<Message> {
         let (library, task) = library::Library::new(
             token,
@@ -2917,7 +2979,13 @@ impl App {
         library.set_equalizer(self.eq.settings);
         library.set_wave_settings(self.wave_settings.clone());
         library.set_download_dir(self.download_dir.clone());
-        let offline = library.set_offline_prefs(self.prefs.offline);
+        // Пока config.toml не прочитан, лимиты по умолчанию не применяем: они
+        // могли бы удалить скачанное. Их принесёт `ConfigLoaded`.
+        let offline = if self.sync_cfg_ready {
+            library.set_offline_prefs(self.prefs.offline)
+        } else {
+            Task::none()
+        };
         // Окно могло остаться в трее: серия дней его не засчитывает.
         library.listen_minimized(self.paused());
         self.screen = Screen::Main(Box::new(library));
@@ -2936,9 +3004,10 @@ impl App {
     /// же, что у статистики). От плагина не зависит, нужен лишь включённый
     /// переключатель и прочитанные настройки.
     fn bind_history_sync(&mut self) -> Task<Message> {
+        // Без сети общую базу не открываем.
         if !self.sync_cfg_ready
             || !self.prefs.history_sync
-            || !matches!(self.screen, Screen::Main(_))
+            || !matches!(&self.screen, Screen::Main(library) if !library.is_net_off())
         {
             return Task::none();
         }
@@ -2986,7 +3055,7 @@ impl App {
         if !self.sync_cfg_ready
             || !self.plugins.listen_time
             || !self.plugins.listen_sync
-            || !matches!(self.screen, Screen::Main(_))
+            || !matches!(&self.screen, Screen::Main(library) if !library.is_net_off())
         {
             return Task::none();
         }

@@ -390,6 +390,53 @@ fn changed_replacement_takes_reasons_from_the_old_copy() {
 }
 
 #[test]
+fn requests_survive_restart_until_removed() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    store.want(&titled("2")).unwrap();
+    store.want(&titled("1")).unwrap();
+    drop(store);
+    let store = temp.store(1);
+    let mut wanted = store.snapshot().unwrap().wanted_tracks();
+    wanted.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(wanted, [titled("1"), titled("2")]);
+    store.unwant("1").unwrap();
+    store.refuse("2").unwrap();
+    assert!(store.snapshot().unwrap().wanted.is_empty());
+    store.want(&titled("3")).unwrap();
+    store.clear().unwrap();
+    assert!(store.snapshot().unwrap().wanted.is_empty());
+}
+
+#[test]
+fn old_index_without_requests_is_read() {
+    let temp = Temp::new();
+    std::fs::create_dir_all(temp.0.join("1")).unwrap();
+    std::fs::write(temp.file(1, "index.json"), r#"{"version":1,"tracks":{}}"#).unwrap();
+    assert!(temp.store(1).snapshot().unwrap().wanted.is_empty());
+}
+
+#[test]
+fn liked_snapshot_survives_opening_the_index() {
+    let temp = Temp::new();
+    let store = temp.store(1);
+    assert_eq!(store.load_liked().unwrap(), None);
+    let liked = vec![titled("5"), titled("6")];
+    store.save_liked(&liked).unwrap();
+    put(&store, "1", 10, Reason::Single).unwrap();
+    drop(store);
+    // Открытие индекса убирает незнакомые файлы, но не снимок.
+    let store = temp.store(1);
+    assert_eq!(ids(&store), ["1"]);
+    assert_eq!(store.load_liked().unwrap(), Some(liked));
+    std::fs::write(temp.file(1, "liked.json"), "не json").unwrap();
+    assert_eq!(store.load_liked().unwrap(), None);
+    // Выход из аккаунта и вход в другой уносят и снимок.
+    temp.store(2).remove_other_accounts().unwrap();
+    assert!(!temp.file(1, "liked.json").exists());
+}
+
+#[test]
 fn clear_cancels_downloads_started_before_it() {
     let temp = Temp::new();
     let store = temp.store(1);
@@ -599,5 +646,21 @@ mod player {
             assert!(played.position > Duration::from_secs(9), "{id}");
         }
         assert!(store.entry("1").unwrap().is_none());
+    }
+
+    /// Плеер без сети: копия играет, а без копии ссылку не просят.
+    #[test]
+    fn without_network_only_copies_play() {
+        let temp = Temp::new();
+        let store = temp.store(1);
+        let audio = crate::player::fake_audio(false, 10);
+        store.put("1", &audio, MP3, Reason::Single).unwrap();
+        let played = test_support::play_with(Some(store.clone()), "1", false);
+        assert!(played.from_copy && played.links == 0);
+        for offline in [Some(store), None] {
+            let missing = test_support::play_with(offline, "2", false);
+            assert!(!missing.from_copy && missing.links == 0);
+            assert_eq!(missing.position, Duration::ZERO);
+        }
     }
 }

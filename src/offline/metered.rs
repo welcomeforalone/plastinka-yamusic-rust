@@ -21,7 +21,9 @@ fn network_manager_metered(value: u32) -> bool {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub fn is_metered() -> bool {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
 
     #[repr(C)]
     #[derive(Default)]
@@ -37,8 +39,17 @@ pub fn is_metered() -> bool {
     let library: Vec<u16> = "iphlpapi.dll\0".encode_utf16().collect();
     // Функции нет в Windows 10 старше 2004: статический импорт не дал бы
     // программе там запуститься.
-    // SAFETY: имя библиотеки заканчивается нулём и живёт до конца вызова.
-    let module = unsafe { LoadLibraryW(library.as_ptr()) };
+    // Только из системной папки: чужая iphlpapi.dll рядом с программой не
+    // подхватится.
+    // SAFETY: имя библиотеки заканчивается нулём и живёт до конца вызова,
+    // второй аргумент по документации нулевой.
+    let module = unsafe {
+        LoadLibraryExW(
+            library.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
     if module.is_null() {
         return false;
     }

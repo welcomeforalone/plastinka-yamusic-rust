@@ -27,6 +27,8 @@ const WAIT_STEP: Duration = Duration::from_millis(100);
 pub enum Failure {
     /// Сеть не вернулась после повторов.
     Network(String),
+    /// Играют только копии, а копии этого трека нет.
+    NoCopy,
     /// Получить ссылку заново не удалось.
     Link(String),
     /// Хранилище ответило не так, как ожидали.

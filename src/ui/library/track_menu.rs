@@ -282,6 +282,8 @@ pub(super) struct Facts {
     pub can_offline: bool,
     /// Уже скачан.
     pub downloaded: bool,
+    /// Копия только из «прослушанного».
+    pub played_only: bool,
     pub album: bool,
     pub artist: bool,
     /// Номер трека настоящий (не загруженный файл): плейлисты, «Не нравится».
@@ -302,7 +304,10 @@ pub(super) fn main_entries(f: &Facts) -> Vec<Entry> {
     };
     add(f.available && f.numeric, Slot::Wave);
     add(f.downloaded, Slot::Undownload);
-    add(!f.downloaded && f.can_offline && f.playable, Slot::Download);
+    add(
+        (!f.downloaded || f.played_only) && f.can_offline && f.playable,
+        Slot::Download,
+    );
     add(f.can_download, Slot::SaveFile);
     add(f.playable, Slot::PlayNext);
     add(f.playable, Slot::Enqueue);
@@ -474,6 +479,7 @@ impl Library {
             can_download: self.can_download(),
             can_offline: self.can_offline(),
             downloaded: self.is_offline(track),
+            played_only: self.is_played_only(track),
             album: shown.album_id.is_some(),
             artist: shown.artists.iter().any(|artist| artist.id.is_some()),
             numeric,
@@ -2042,6 +2048,13 @@ mod tests {
         let all = slots(&main_entries(&f));
         assert!(all.contains(&Slot::Undownload));
         assert!(!all.contains(&Slot::Download));
+        // Копию из «прослушанного» можно и закрепить, и удалить.
+        let all = slots(&main_entries(&Facts {
+            played_only: true,
+            playable: true,
+            ..f
+        }));
+        assert!(all.contains(&Slot::Undownload) && all.contains(&Slot::Download));
     }
 
     #[test]

@@ -211,6 +211,9 @@ impl Library {
     }
 
     pub(super) fn track_playable(&self, track: &Track) -> bool {
+        if self.net_off {
+            return matches!(self.decide(track), Decision::Play(_));
+        }
         playable(self.censor_on(), &self.relinks, track)
     }
 
@@ -399,6 +402,14 @@ impl Library {
 
     /// Откуда брать звук трека.
     pub(super) fn decide(&self, track: &Track) -> Decision {
+        if self.net_off {
+            return self.offline_sound(track);
+        }
+        self.decide_online(track)
+    }
+
+    /// То же, как будто сеть есть.
+    pub(super) fn decide_online(&self, track: &Track) -> Decision {
         super::queue::sound(
             track,
             self.censor_on(),

@@ -27,6 +27,13 @@ use crate::ui::settings::Entry;
 use crate::ui::settings::controls::{segments, setting_row, switch};
 use crate::ui::widgets::{self, Kind};
 
+/// Как часто проверять, перестало ли подключение быть лимитным.
+const METERED_RECHECK: Duration = Duration::from_secs(5 * 60);
+
+fn needs_recheck(metered: bool, waiting: bool, paused: bool) -> bool {
+    metered && waiting && !paused
+}
+
 const METERED_TOAST: &str = "Скачается, когда подключение станет обычным";
 
 /// Состояние офлайна в окне.
@@ -58,6 +65,21 @@ pub(super) struct OfflineUi {
     backoff: Option<u64>,
     backoffs: u64,
     error: Option<String>,
+    /// Номер копии по номеру трека из списка: замены и другие релизы.
+    by_origin: HashMap<String, String>,
+    /// Копии только из «прослушанного»: их ещё можно закрепить.
+    played_only: HashSet<String>,
+    /// Невыполненные просьбы прошлого запуска, ждут данных о заменах.
+    wanted: Vec<Track>,
+    wanted_seen: bool,
+    /// «Мне нравится» взято из снимка, а не от сервиса.
+    from_snapshot: bool,
+    snapshot_dirty: bool,
+    snapshot_saving: bool,
+    /// Отложенная проверка, перестало ли подключение быть лимитным.
+    metered_timer: Option<Handle>,
+    /// О лимитном подключении уже сказали.
+    metered_told: bool,
     /// Клиент для звука, создаётся при первой загрузке.
     audio_http: Option<reqwest::Client>,
     /// Данные восстановленных копий уже запрашивали в этом запуске.
@@ -65,6 +87,48 @@ pub(super) struct OfflineUi {
 }
 
 impl OfflineUi {
+    /// «Мне нравится» изменилось: пора переписать снимок.
+    pub(super) fn liked_changed(&mut self) {
+        self.snapshot_dirty = true;
+    }
+
+    /// Список пришёл от сервиса.
+    pub(super) fn liked_from_service(&mut self) {
+        self.from_snapshot = false;
+        self.snapshot_dirty = true;
+    }
+
+    pub(super) fn liked_from_snapshot(&mut self) {
+        self.from_snapshot = true;
+    }
+
+    /// Сколько копий на устройстве.
+    pub(super) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Копия, из которой без сети играет трек `origin`: под тем номером, что
+    /// играл бы с сетью (`wanted`), а нет такой — любая копия этого трека.
+    pub(super) fn copy_for(&self, origin: &str, wanted: Option<&str>) -> Option<String> {
+        copy_for(&self.have, &self.by_origin, origin, wanted)
+    }
+
+    /// Сеть пропала: загрузки прерываются и ждут.
+    pub(super) fn network_lost(&mut self) {
+        self.interrupt();
+        self.metered_timer = None;
+    }
+
+    /// Сеть вернулась: паузы и потраченные попытки забываются.
+    pub(super) fn network_back(&mut self) {
+        self.backoff = None;
+        self.metered = false;
+        self.error = None;
+        self.queue.forget_attempts();
+        self.queue.succeeded();
+        self.dirty = true;
+    }
+
     fn prefs(&self) -> Prefs {
         self.prefs.unwrap_or_default()
     }
@@ -105,10 +169,27 @@ pub struct Scanned {
     /// `None` — список лайков не сверялся, очередь не трогаем.
     downloads: Option<Vec<Download>>,
     have: HashSet<String>,
+    by_origin: HashMap<String, String>,
+    played_only: HashSet<String>,
+    /// Невыполненные просьбы «Скачать», раньше попрошенные впереди.
+    wanted: Vec<Track>,
     used: u64,
     count: usize,
     /// Копии без данных трека.
     undescribed: Vec<String>,
+}
+
+fn copy_for(
+    have: &HashSet<String>,
+    by_origin: &HashMap<String, String>,
+    origin: &str,
+    wanted: Option<&str>,
+) -> Option<String> {
+    wanted
+        .filter(|id| have.contains(*id))
+        .map(str::to_owned)
+        .or_else(|| by_origin.get(origin).cloned())
+        .or_else(|| have.get(origin).cloned())
 }
 
 /// Чем кончилась загрузка.
@@ -132,6 +213,8 @@ pub enum Done {
         limited: bool,
         text: String,
     },
+    /// Сети нет: попытки трека не тратятся.
+    NoNetwork(String),
     Cancelled,
 }
 
@@ -154,6 +237,7 @@ impl From<OfflineError> for Done {
                     Self::Bad
                 }
                 DownloadError::Cancelled => Self::Cancelled,
+                DownloadError::Net(text) => Self::NoNetwork(text),
                 err => Self::Failed {
                     limited: matches!(err, DownloadError::Limited),
                     text: err.to_string(),
@@ -181,6 +265,11 @@ pub enum Msg {
     Described(Vec<(String, Track)>),
     /// «Удалить всё» или «Удалить из скачанного» выполнено.
     Removed(Result<(), String>),
+    /// Пора снова спросить, лимитное ли подключение.
+    MeteredRetry,
+    /// Снимок «Мне нравится» с диска: им показываем список без сети.
+    Snapshot(Option<Arc<Vec<Track>>>),
+    SnapshotSaved,
 }
 
 fn msg(msg: Msg) -> Message {
@@ -233,14 +322,19 @@ async fn run_inner(
         block_metered,
     } = run;
     if manual {
-        let (copies, origin) = (store.clone(), job.track.id.clone());
-        blocking(move || copies.allow(&origin)).await?;
+        let (copies, track) = (store.clone(), job.track.clone());
+        blocking(move || {
+            copies.allow(&track.id)?;
+            copies.want(&track)
+        })
+        .await?;
     }
     // Трек целиком в памяти плеера: трафик не нужен.
     if let Some(answer) = keep
         && let Ok(kept) = answer.await
         && kept? == Kept::Saved
     {
+        finished(&store, manual, &job).await;
         return Ok(Done::Saved(job.id));
     }
     let (copies, id) = (store.clone(), job.id.clone());
@@ -278,7 +372,17 @@ async fn run_inner(
         quality,
     };
     offline::save(&store, &access, &id, job.reason).await?;
+    finished(&store, manual, &job).await;
     Ok(Done::Saved(id))
+}
+
+/// Просьба выполнена. Не записалось — выполним ещё раз в следующий запуск,
+/// без трафика.
+async fn finished(store: &Offline, manual: bool, job: &Download) {
+    if manual {
+        let (copies, origin) = (store.clone(), job.track.id.clone());
+        let _ = blocking(move || copies.unwant(&origin)).await;
+    }
 }
 
 /// Сверка копий с лайками. Блокирует поток.
@@ -308,10 +412,17 @@ fn scan(
     };
     let index = store.snapshot()?;
     let mut have = HashSet::new();
+    let mut by_origin = HashMap::new();
+    let mut played_only = HashSet::new();
     let mut undescribed = Vec::new();
     for (key, entry) in &index.tracks {
         have.insert(key.clone());
         have.insert(entry.origin(key).to_owned());
+        by_origin.insert(entry.origin(key).to_owned(), key.clone());
+        if entry.reasons.liked.is_none() && !entry.reasons.single {
+            played_only.insert(key.clone());
+            played_only.insert(entry.origin(key).to_owned());
+        }
         if !entry.has_meta() {
             undescribed.push(key.clone());
         }
@@ -321,6 +432,9 @@ fn scan(
         used: index.used(),
         count: index.tracks.len(),
         have,
+        by_origin,
+        played_only,
+        wanted: index.wanted_tracks(),
         undescribed,
     })
 }
@@ -375,9 +489,18 @@ impl Library {
         )
     }
 
-    /// Есть ли куда скачивать (плеер создан — Плюс подтверждён).
+    /// Есть ли куда скачивать (плеер создан — Плюс подтверждён, сеть есть).
     pub(super) fn can_offline(&self) -> bool {
-        self.off.store.is_some() && self.engine.is_ok() && self.http.is_some()
+        self.off.store.is_some() && self.engine.is_ok() && self.http.is_some() && !self.net_off
+    }
+
+    /// Копия только из «прослушанного»: «Скачать» её закрепит.
+    pub(super) fn is_played_only(&self, track: &Track) -> bool {
+        self.off.played_only.contains(&track.id)
+            || matches!(
+                self.decide(track),
+                Decision::Play(Sound::Track(id)) if self.off.played_only.contains(&id)
+            )
     }
 
     /// Скачан ли трек.
@@ -415,15 +538,14 @@ impl Library {
     /// Списки для сверки: `None` — ещё не всё загружено (без данных FckCensor
     /// и копий недоступных треков скачали бы не то).
     fn offline_likes(&self) -> Option<Vec<Like>> {
+        // Причину «лайк» снимаем только по списку сервиса этого сеанса.
+        if self.net_off || self.off.from_snapshot {
+            return None;
+        }
         let Likes::Ready(tracks) = &self.likes else {
             return None;
         };
-        let censor_ready = !self.plugins.fckcensor
-            || matches!(
-                self.censor.state,
-                ListState::Ready(_) | ListState::Failed(_)
-            );
-        if !censor_ready || !self.relinks.ready {
+        if !self.replacements_ready() {
             return None;
         }
         let targets: Vec<Target> = tracks
@@ -452,6 +574,117 @@ impl Library {
         )
     }
 
+    /// Известно ли, чем играются треки: без данных FckCensor и копий
+    /// недоступных треков скачали бы не то.
+    fn replacements_ready(&self) -> bool {
+        let censor_ready = !self.plugins.fckcensor
+            || matches!(
+                self.censor.state,
+                ListState::Ready(_) | ListState::Failed(_)
+            );
+        censor_ready && self.relinks.ready
+    }
+
+    /// Просьбы прошлого запуска возвращаются в очередь.
+    fn offline_restore_wanted(&mut self) {
+        if self.off.wanted.is_empty() || self.net_off || !self.replacements_ready() {
+            return;
+        }
+        let mut dropped = Vec::new();
+        for track in std::mem::take(&mut self.off.wanted) {
+            let (id, search) = match self.offline_target(&track) {
+                Target::Copy(id) => (id, false),
+                Target::Search => (track.id.clone(), true),
+                Target::Skip => {
+                    dropped.push(track.id);
+                    continue;
+                }
+            };
+            self.off.queue.push_manual(Download {
+                track,
+                id,
+                search,
+                reason: Reason::Single,
+            });
+        }
+        self.offline_unwant(dropped);
+    }
+
+    /// Окончательный отказ: просьбы забываются.
+    fn offline_unwant(&mut self, origins: Vec<String>) {
+        let Some(store) = self.off.store.clone() else {
+            return;
+        };
+        if origins.is_empty() {
+            return;
+        }
+        self.tasks.push(Task::perform(
+            async move {
+                let _ =
+                    blocking(move || origins.iter().try_for_each(|origin| store.unwant(origin)))
+                        .await;
+            },
+            |()| Message::Noop,
+        ));
+    }
+
+    /// Снимок «Мне нравится» с диска.
+    pub(super) fn offline_load_snapshot(&self) -> Task<Message> {
+        let store = self.off.store.clone();
+        Task::perform(
+            async move {
+                let store = store?;
+                blocking(move || store.load_liked())
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Arc::new)
+            },
+            |tracks| msg(Msg::Snapshot(tracks)),
+        )
+    }
+
+    /// Пишет снимок «Мне нравится», если список от сервиса изменился.
+    fn offline_save_snapshot(&mut self, store: &Offline) -> Option<Task<Message>> {
+        let off = &self.off;
+        if !off.snapshot_dirty || off.snapshot_saving || off.from_snapshot || self.net_off {
+            return None;
+        }
+        let tracks = self.liked_tracks()?;
+        self.off.snapshot_dirty = false;
+        self.off.snapshot_saving = true;
+        let store = store.clone();
+        Some(Task::perform(
+            async move {
+                // Не записалось — запишем после следующего изменения.
+                let _ = blocking(move || store.save_liked(&tracks)).await;
+            },
+            |()| msg(Msg::SnapshotSaved),
+        ))
+    }
+
+    /// Пока подключение лимитное и есть что качать — одна отложенная проверка.
+    fn offline_metered_timer(&mut self) -> Option<Task<Message>> {
+        let wanted = needs_recheck(
+            self.off.metered,
+            self.off.queue.has_waiting(),
+            self.off.prefs().paused || self.net_off,
+        );
+        if !wanted {
+            self.off.metered_timer = None;
+            return None;
+        }
+        if self.off.metered_timer.is_some() {
+            return None;
+        }
+        let (task, handle) = Task::perform(tokio::time::sleep(METERED_RECHECK), |()| {
+            msg(Msg::MeteredRetry)
+        })
+        .abortable();
+        self.off.metered_timer = Some(handle.abort_on_drop());
+        Some(task)
+    }
+
     /// Сверяет копии, если пора, и запускает ждущие загрузки.
     pub(super) fn offline_pump(&mut self) -> Task<Message> {
         let (Some(store), Some(prefs)) = (self.off.store.clone(), self.off.prefs) else {
@@ -473,7 +706,10 @@ impl Library {
                 |result| msg(Msg::Scanned(result)),
             ));
         }
+        self.offline_restore_wanted();
+        tasks.extend(self.offline_save_snapshot(&store));
         tasks.extend(self.offline_start(&store));
+        tasks.extend(self.offline_metered_timer());
         Task::batch(tasks)
     }
 
@@ -554,6 +790,10 @@ impl Library {
         self.off.have.clear();
         self.off.used = 0;
         self.off.count = 0;
+        self.off.by_origin.clear();
+        self.off.played_only.clear();
+        self.off.wanted.clear();
+        self.off.metered_timer = None;
         self.off.error = None;
         self.off.backoff = None;
         Task::perform(
@@ -624,8 +864,23 @@ impl Library {
             }
             Msg::Removed(result) => {
                 self.offline_changed();
+                // «Удалить всё» убрало и снимок: он вернётся при следующей сверке.
+                self.off.liked_changed();
                 let effect = result.err().map(|text| Effect::Toast(sentence(&text)));
                 (Task::none(), effect)
+            }
+            Msg::MeteredRetry => {
+                self.off.metered_timer = None;
+                self.off.metered = false;
+                (Task::none(), None)
+            }
+            Msg::Snapshot(tracks) => {
+                self.show_snapshot(tracks);
+                (Task::none(), None)
+            }
+            Msg::SnapshotSaved => {
+                self.off.snapshot_saving = false;
+                (Task::none(), None)
             }
         }
     }
@@ -651,12 +906,23 @@ impl Library {
             search,
             reason: Reason::Single,
         };
+        let wanted = Some(job.track.clone());
         if !self.off.queue.push_manual(job) {
             return None;
         }
         self.off.error = None;
         self.off.metered = false;
+        self.off.metered_told = false;
         self.off.backoff = None;
+        // Просьба переживает перезапуск, даже пока ждёт своей очереди.
+        if let (Some(store), Some(track)) = (self.off.store.clone(), wanted) {
+            self.tasks.push(Task::perform(
+                async move {
+                    let _ = blocking(move || store.want(&track)).await;
+                },
+                |()| Message::Noop,
+            ));
+        }
         Some(Effect::Toast(if self.off.prefs().paused {
             format!("«{title}» в очереди: загрузки приостановлены")
         } else {
@@ -673,6 +939,7 @@ impl Library {
             handle.abort();
         }
         self.off.queue.remove(&origin);
+        self.off.wanted.retain(|wanted| wanted.id != origin);
         self.off.have.remove(&origin);
         if let Target::Copy(id) = self.offline_target(&track) {
             self.off.have.remove(&id);
@@ -692,6 +959,12 @@ impl Library {
 
     fn offline_scanned(&mut self, found: Scanned) -> Task<Message> {
         self.off.have = found.have;
+        self.off.by_origin = found.by_origin;
+        self.off.played_only = found.played_only;
+        if !self.off.wanted_seen {
+            self.off.wanted_seen = true;
+            self.off.wanted = found.wanted;
+        }
         self.off.used = found.used;
         self.off.count = found.count;
         if let Some(downloads) = found.downloads {
@@ -727,12 +1000,21 @@ impl Library {
             return (Task::none(), None);
         };
         let title = self.shown(&job.track).display_title();
+        // Окончательный отказ: просьбу больше не повторяем.
+        if manual && matches!(done, Done::Bad | Done::Full | Done::OverCount) {
+            self.offline_unwant(vec![origin.to_owned()]);
+        }
         let mut task = Task::none();
         let mut effect = None;
         match done {
             Done::Saved(id) => {
                 self.off.queue.succeeded();
                 self.off.error = None;
+                self.off.by_origin.insert(origin.to_owned(), id.clone());
+                if manual {
+                    self.off.played_only.remove(&id);
+                    self.off.played_only.remove(origin);
+                }
                 self.off.have.insert(id);
                 self.off.have.insert(origin.to_owned());
                 // Обновить «Занято N из M».
@@ -744,7 +1026,8 @@ impl Library {
             Done::Metered => {
                 self.off.queue.put_back(job, manual);
                 self.off.metered = true;
-                if manual {
+                if manual && !self.off.metered_told {
+                    self.off.metered_told = true;
                     effect = Some(Effect::Toast(METERED_TOAST.to_owned()));
                 }
             }
@@ -797,6 +1080,13 @@ impl Library {
                 self.off.interrupt();
                 self.off.queue.clear();
                 effect = Some(Effect::Relogin);
+            }
+            Done::NoNetwork(text) => {
+                self.off.queue.requeue(job, manual);
+                self.off.error = Some(text);
+                if let Some(pause) = self.off.queue.failed(false) {
+                    task = self.offline_backoff(pause);
+                }
             }
             Done::Failed { limited, text } => {
                 if !self.off.queue.retry(job, manual) && manual {
@@ -1024,7 +1314,36 @@ mod tests {
     }
 
     #[test]
+    fn metered_connection_is_rechecked_only_while_something_waits() {
+        assert!(needs_recheck(true, true, false));
+        for (metered, waiting, paused) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            assert!(!needs_recheck(metered, waiting, paused));
+        }
+    }
+
+    #[test]
+    fn without_network_any_copy_of_the_track_plays() {
+        let have: HashSet<String> = ["1", "9", "2"].map(str::to_owned).into();
+        let by_origin: HashMap<String, String> = [("1".to_owned(), "9".to_owned())].into();
+        let copy = |origin: &str, wanted| copy_for(&have, &by_origin, origin, wanted);
+        // Тот же номер, что с сетью.
+        assert_eq!(copy("2", Some("2")).as_deref(), Some("2"));
+        // Замена не скачана — играет копия под другим номером.
+        assert_eq!(copy("1", Some("5")).as_deref(), Some("9"));
+        assert_eq!(copy("1", None).as_deref(), Some("9"));
+        assert_eq!(copy("3", Some("3")), None);
+    }
+
+    #[test]
     fn errors_become_outcomes() {
+        assert!(matches!(
+            Done::from(OfflineError::Download(DownloadError::Net("x".to_owned()))),
+            Done::NoNetwork(_)
+        ));
         assert_eq!(Done::from(OfflineError::Limit), Done::Full);
         assert_eq!(
             Done::from(OfflineError::Download(DownloadError::Unavailable)),

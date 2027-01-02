@@ -12,7 +12,7 @@ use reqwest::header::AUTHORIZATION;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{API_BASE, ApiError, MUSIC_CLIENT, auth_header, check_status};
+use super::{API_BASE, ApiError, MUSIC_CLIENT, OfflinePermit, auth_header, check_status};
 use crate::net::NetError;
 
 /// Аккаунт, под которым выполнен вход.
@@ -46,6 +46,9 @@ pub enum Subscription {
     RegionUnavailable { region_code: Option<String> },
     /// Сервис не прислал понятных сведений о Плюсе.
     Unconfirmed,
+    /// Запуск без сети по записи о прошлой проверке: играют только копии,
+    /// пропуска к потоку нет.
+    Offline,
 }
 
 /// Сведения об активной подписке, только для показа пользователю.
@@ -89,6 +92,24 @@ impl AccountStatus {
         &self.subscription
     }
 
+    /// Что известно об аккаунте без сети: имя и номер из записи о проверке.
+    pub fn offline(permit: &OfflinePermit, name: &str) -> Self {
+        Self {
+            account: Account {
+                uid: permit.uid(),
+                login: None,
+                display_name: Some(name.to_owned()),
+            },
+            subscription: Subscription::Offline,
+        }
+    }
+
+    /// Можно ли вести очередь: Плюс подтверждён сейчас или окно открыто без
+    /// сети по недавней проверке.
+    pub fn may_listen(&self) -> bool {
+        self.playback_permit().is_some() || matches!(self.subscription(), Subscription::Offline)
+    }
+
     /// Пропуск к плееру, если Плюс подтверждён.
     pub fn playback_permit(&self) -> Option<PlaybackPermit> {
         match self.subscription {
@@ -114,6 +135,42 @@ impl PlaybackPermit {
         self.uid
     }
 }
+
+/// С каким пропуском открывается окно.
+#[derive(Debug)]
+pub enum Permit {
+    /// Плюс подтверждён по сети.
+    Online(PlaybackPermit),
+    /// Без сети: только копии.
+    Offline(OfflinePermit),
+}
+
+impl Permit {
+    pub fn uid(&self) -> u64 {
+        match self {
+            Self::Online(permit) => permit.uid(),
+            Self::Offline(permit) => permit.uid(),
+        }
+    }
+}
+
+impl From<PlaybackPermit> for Permit {
+    fn from(permit: PlaybackPermit) -> Self {
+        Self::Online(permit)
+    }
+}
+
+impl From<OfflinePermit> for Permit {
+    fn from(permit: OfflinePermit) -> Self {
+        Self::Offline(permit)
+    }
+}
+
+/// Пропуск, с которым можно управлять тем, что играет (системный плеер).
+pub trait Listening {}
+
+impl Listening for PlaybackPermit {}
+impl Listening for OfflinePermit {}
 
 /// Проверяет токен и подписку (`GET /account/status`).
 pub async fn fetch_status(http: &reqwest::Client, token: &str) -> Result<AccountStatus, ApiError> {

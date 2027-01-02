@@ -29,7 +29,8 @@ use crate::api::{Codec, StreamInfo, Track};
 use crate::download::{self, Access, DownloadError};
 use crate::player::MAX_LEN;
 use crate::storage::{self, AppDirs};
-pub use index::{Entry, Index, Reason, Reasons, Stop};
+use crate::ui::queue_store::StoredTrack;
+pub use index::{Entry, Index, Reason, Reasons, Stop, Wanted};
 pub use limits::Limits;
 pub use prefs::Prefs;
 
@@ -39,6 +40,9 @@ const HEAD: usize = 64 * 1024;
 const MAX_ID: usize = 64;
 /// Сколько должно остаться свободным на диске после сохранения копии.
 const RESERVE: u64 = 1 << 30;
+/// Снимок «Мне нравится» рядом с копиями. Точка в имени: это не трек, и
+/// открытие индекса файл не трогает.
+const LIKED_FILE: &str = "liked.json";
 /// Сколько подсказок о треках держим для копий из плеера.
 const MAX_HINTS: usize = 64;
 
@@ -215,9 +219,22 @@ impl Offline {
         &self,
         work: impl FnOnce(&Path, &mut Index) -> Result<T, OfflineError>,
     ) -> Result<T, OfflineError> {
+        self.with_epoch(None, work)
+    }
+
+    /// То же; с номером `epoch` — только если после него не было «Удалить
+    /// всё». Номер сверяется под тем же замком, что и запись.
+    fn with_epoch<T>(
+        &self,
+        epoch: Option<u64>,
+        work: impl FnOnce(&Path, &mut Index) -> Result<T, OfflineError>,
+    ) -> Result<T, OfflineError> {
         let mut state = lock(&self.inner.state);
         if state.closed {
             return Err(OfflineError::Closed);
+        }
+        if epoch.is_some_and(|epoch| epoch != state.epoch) {
+            return Err(OfflineError::Cancelled);
         }
         let mut index = match state.index.take() {
             Some(index) => index,
@@ -383,10 +400,7 @@ impl Offline {
             return Err(OfflineError::NotAudio);
         }
         let hint = lock(&self.inner.settings).hints.get(id).cloned();
-        if self.epoch() != epoch {
-            return Err(OfflineError::Cancelled);
-        }
-        self.with(|dir, index| {
+        self.with_epoch(Some(epoch), |dir, index| {
             if self.mark(dir, index, id, reason)? {
                 return Ok(());
             }
@@ -584,6 +598,60 @@ impl Offline {
         })
     }
 
+    /// Запоминает просьбу «Скачать» до сохранения или окончательного отказа.
+    pub fn want(&self, track: &Track) -> Result<(), OfflineError> {
+        self.with(|dir, index| {
+            index
+                .wanted
+                .insert(track.id.clone(), Wanted::new(track, now()));
+            std::fs::create_dir_all(dir)?;
+            index::save(dir, index)
+        })
+    }
+
+    /// Просьба выполнена или отклонена окончательно.
+    pub fn unwant(&self, origin: &str) -> Result<(), OfflineError> {
+        self.with(|dir, index| {
+            if index.wanted.remove(origin).is_some() {
+                index::save(dir, index)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Пишет снимок «Мне нравится», если он изменился.
+    pub fn save_liked(&self, tracks: &[Track]) -> Result<(), OfflineError> {
+        let stored: Vec<StoredTrack> = tracks.iter().map(StoredTrack::from).collect();
+        let bytes =
+            serde_json::to_vec(&stored).map_err(|err| OfflineError::Disk(err.to_string()))?;
+        self.with(|dir, _| {
+            if std::fs::read(dir.join(LIKED_FILE)).is_ok_and(|old| old == bytes) {
+                return Ok(());
+            }
+            std::fs::create_dir_all(dir)?;
+            index::write_atomic(dir, LIKED_FILE, &bytes)
+        })
+    }
+
+    /// Снимок «Мне нравится»; нет или битый — `None`.
+    pub fn load_liked(&self) -> Result<Option<Vec<Track>>, OfflineError> {
+        self.with(|dir, _| {
+            let bytes = match std::fs::read(dir.join(LIKED_FILE)) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            Ok(serde_json::from_slice::<Vec<StoredTrack>>(&bytes)
+                .ok()
+                .map(|stored| {
+                    stored
+                        .into_iter()
+                        .filter_map(StoredTrack::into_track)
+                        .collect()
+                }))
+        })
+    }
+
     /// «Удалить из скачанного»: копии трека `origin` (под любым номером) и
     /// отказ качать его самому.
     pub fn refuse(&self, origin: &str) -> Result<(), OfflineError> {
@@ -599,6 +667,7 @@ impl Offline {
                 index.tracks.remove(&key);
             }
             index.refused.insert(origin.to_owned());
+            index.wanted.remove(origin);
             std::fs::create_dir_all(dir)?;
             index::save(dir, index)
         })

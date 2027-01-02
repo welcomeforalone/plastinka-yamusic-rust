@@ -44,7 +44,7 @@ impl Library {
     /// Плюс подтверждён.
     fn queue_writable(&self) -> bool {
         !self.together_follower()
-            && self.status.playback_permit().is_some()
+            && self.status.may_listen()
             && self
                 .queue
                 .as_ref()
@@ -167,7 +167,7 @@ impl Library {
         if self.queue.is_some()
             || self.player.playing
             || self.together_follower()
-            || self.status.playback_permit().is_none()
+            || !self.status.may_listen()
             || snapshot.uid != self.status.account().uid
         {
             return;

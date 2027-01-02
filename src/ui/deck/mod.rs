@@ -312,9 +312,15 @@ impl Runner {
                     let _ = tokio::task::spawn_blocking(crate::offline::forget_all).await;
                 });
             }
-            Job::RemoveQueue => {
-                self.farewell(queue_store::remove_in_background(queue_store::system_path()))
-            }
+            // Нет Плюса: ни сохранённой очереди, ни игры без сети.
+            Job::RemoveQueue => self.farewell(async {
+                let _ = with_store(|| {
+                    TokenStore::open()?.forget_pass();
+                    Ok(())
+                })
+                .await;
+                queue_store::remove_in_background(queue_store::system_path()).await;
+            }),
             Job::Library(epoch, task) => self.library(epoch, task),
             Job::Audio(epoch, events) => self.forward(
                 events

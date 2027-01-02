@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::PlayError;
+use super::buffer::Failure;
 use super::download::{self, Relink};
 use super::output::Shared;
 use crate::api::{StreamInfo, StreamSource};
@@ -19,14 +20,14 @@ pub enum Kept {
 }
 
 /// Загрузка трека Яндекса в буфер сеанса: копия, а без неё поток. Любая беда
-/// с копией — поток.
+/// с копией — поток. Без `relink` играют только копии: ни одного запроса.
 pub(super) async fn track(
     offline: Option<Offline>,
     id: String,
     shared: Arc<Shared>,
     from_copy: Arc<AtomicBool>,
     audio_http: reqwest::Client,
-    relink: Relink,
+    relink: Option<Relink>,
 ) {
     let buffer = shared.buffer.clone();
     if let Some(offline) = offline {
@@ -41,6 +42,10 @@ pub(super) async fn track(
             return;
         }
     }
+    let Some(relink) = relink else {
+        buffer.fail(Failure::NoCopy);
+        return;
+    };
     let on_link = move |source: &StreamSource| shared.set_stream(source.info());
     download::run(buffer, audio_http, relink, on_link).await;
 }
