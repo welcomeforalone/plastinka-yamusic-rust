@@ -9,6 +9,7 @@ use super::Message;
 use super::anim;
 use super::icons::{Icon, icon, spinner};
 use super::theme::{self, Style};
+use super::tip;
 
 /// Скругления: обложка в строке; кнопка, поле и пункт меню; всплывающее меню;
 /// остров окна и диалог.
@@ -414,23 +415,10 @@ pub fn more_link<'a>(caption: &'a str, on_press: Message) -> Element<'a, Message
 /// Подсказка при наведении.
 pub fn with_tooltip<'a>(
     content: impl Into<Element<'a, Message>>,
-    tip: impl iced::widget::text::IntoFragment<'a>,
+    label: impl iced::widget::text::IntoFragment<'a>,
     position: tooltip::Position,
 ) -> Element<'a, Message> {
-    tooltip(
-        content,
-        // Цвета наоборот: подсказку не спутать с меню и карточками.
-        container(theme::line(tip, Style::Caption, theme::bg()))
-            .padding([5, 9])
-            .style(|_| container::Style {
-                background: Some(theme::text_primary().into()),
-                border: Border::default().rounded(7),
-                ..container::Style::default()
-            }),
-        position,
-    )
-    .gap(6)
-    .into()
+    tip::tip(content, label.into_fragment().into_owned(), position)
 }
 
 /// `Shadow/Raised`.

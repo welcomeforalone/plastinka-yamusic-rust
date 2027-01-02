@@ -37,6 +37,7 @@ mod scroll;
 mod settings;
 mod theme;
 mod timeline;
+mod tip;
 mod trim;
 mod updates;
 mod visualizer;
