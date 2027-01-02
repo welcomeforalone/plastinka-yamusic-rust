@@ -15,8 +15,8 @@ android {
         applicationId = "ru.plastinka"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.0.3"
+        versionCode = 11
+        versionName = "1.0.5"
     }
 
     // Подпись release: ключ в репозитории не хранится.

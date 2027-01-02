@@ -56,6 +56,11 @@
 | **macOS** (Apple Silicon и Intel) | [plastinka-macos.zip](https://github.com/welcomeforalone/plastinka-yamusic-rust/releases/latest/download/plastinka-macos.zip) | Распакуйте и перенесите `Plastinka.app` в «Программы» |
 | **Android 8.0+** | [plastinka-android.apk](https://github.com/welcomeforalone/plastinka-yamusic-rust/releases/download/v1.0.3/plastinka-android.apk) | Версия 1.0.3. Откройте файл на телефоне и установите |
 
+**Бета 1.0.5** — офлайн, новый облик, новый список треков без цензуры: [файлы
+для всех систем](https://github.com/welcomeforalone/plastinka-yamusic-rust/releases/tag/v1.0.5).
+Часть описанного ниже есть только в ней. Сама бета не предложится: скачайте
+файл со страницы. Ошибки — в [Issues](https://github.com/welcomeforalone/plastinka-yamusic-rust/issues).
+
 **Arch, CachyOS, Manjaro — пакетом pacman.** Программа ставится и удаляется
 как обычный пакет, зависимости pacman подтянет сам:
 
