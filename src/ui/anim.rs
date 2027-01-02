@@ -1184,6 +1184,228 @@ impl<'a, Message: 'a> From<Motion<'a, Message>> for Element<'a, Message> {
     }
 }
 
+// ---------------------------------------------------------------- значки под курсором
+
+/// `top` поверх `base` проявляется под курсором и тает, когда он ушёл. Место
+/// занимает `base`. У `iced::widget::hover` верх появляется за один кадр.
+pub fn hover_reveal<'a, Message: 'a>(
+    base: impl Into<Element<'a, Message>>,
+    top: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(HoverReveal {
+        layers: [base.into(), top.into()],
+    })
+}
+
+struct HoverReveal<'a, Message> {
+    /// Низ и верх.
+    layers: [Element<'a, Message>; 2],
+}
+
+struct HoverRevealState(Animation<bool>);
+
+impl<Message> Widget<Message, Theme, iced::Renderer> for HoverReveal<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<HoverRevealState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(HoverRevealState(settled(false, GRAB)))
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.layers.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.layers);
+    }
+
+    fn size(&self) -> Size<Length> {
+        let [base, _] = &self.layers;
+        base.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        let [base, _] = &self.layers;
+        base.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let [base, top] = &mut self.layers;
+        let mut trees = tree.children.iter_mut();
+        let (Some(base_tree), Some(top_tree)) = (trees.next(), trees.next()) else {
+            return layout::Node::new(Size::ZERO);
+        };
+        let base = base.as_widget_mut().layout(base_tree, renderer, limits);
+        let size = base.size();
+        let room = layout::Limits::new(Size::ZERO, size);
+        let top = top.as_widget_mut().layout(top_tree, renderer, &room);
+        layout::Node::with_children(size, vec![base, top])
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let over = cursor.is_over(layout.bounds());
+        let now = match event {
+            Event::Window(window::Event::RedrawRequested(now)) => *now,
+            _ => Instant::now(),
+        };
+        let HoverRevealState(shown) = tree.state.downcast_mut();
+        if over != shown.value() {
+            shown.go_mut(over, now);
+            shell.request_redraw();
+        }
+        let moving = shown.is_animating(now);
+        if moving && matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+            shell.request_redraw();
+        }
+        // Верх видит события первым. Ушедший курсор и отпущенную кнопку он
+        // должен заметить, даже когда его уже не видно.
+        let leaving = matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::ButtonReleased(_))
+        );
+        let children = self.layers.iter_mut().zip(&mut tree.children);
+        for (index, ((layer, child), child_layout)) in
+            children.zip(layout.children()).enumerate().rev()
+        {
+            if index == 1 && !(over || moving || leaving) {
+                continue;
+            }
+            layer.as_widget_mut().update(
+                child,
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            if shell.is_event_captured() {
+                return;
+            }
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let Some(bounds) = layout.bounds().intersection(viewport) else {
+            return;
+        };
+        let HoverRevealState(shown) = tree.state.downcast_ref();
+        let shown = progress(shown, Instant::now());
+        let children = self.layers.iter().zip(&tree.children);
+        for (index, ((layer, child), child_layout)) in children.zip(layout.children()).enumerate() {
+            let layer = layer.as_widget();
+            if index == 0 {
+                layer.draw(
+                    child,
+                    renderer,
+                    theme,
+                    style,
+                    child_layout,
+                    cursor,
+                    viewport,
+                );
+            } else if shown > 0.0 {
+                renderer.with_layer(bounds, |renderer| {
+                    renderer.with_opacity(shown, |renderer| {
+                        layer.draw(
+                            child,
+                            renderer,
+                            theme,
+                            style,
+                            child_layout,
+                            cursor,
+                            viewport,
+                        );
+                    });
+                });
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let children = self.layers.iter().zip(&tree.children);
+        children
+            .zip(layout.children())
+            .map(|((layer, child), child_layout)| {
+                layer
+                    .as_widget()
+                    .mouse_interaction(child, child_layout, cursor, viewport, renderer)
+            })
+            .filter(|interaction| *interaction != mouse::Interaction::None)
+            .last()
+            .unwrap_or_default()
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        let children = self.layers.iter_mut().zip(&mut tree.children);
+        for ((layer, child), child_layout) in children.zip(layout.children()) {
+            layer
+                .as_widget_mut()
+                .operate(child, child_layout, renderer, operation);
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        let children = self.layers.iter_mut().zip(&mut tree.children);
+        let layers: Vec<_> = children
+            .zip(layout.children())
+            .filter_map(|((layer, child), child_layout)| {
+                layer
+                    .as_widget_mut()
+                    .overlay(child, child_layout, renderer, viewport, translation)
+            })
+            .collect();
+        (!layers.is_empty()).then(|| overlay::Group::with_children(layers).overlay())
+    }
+}
+
 // ---------------------------------------------------------------- подмена
 
 /// Под курсором — `hovered`, иначе `idle`. В отличие от `hover` из iced,

@@ -11,7 +11,7 @@ use std::borrow::Cow;
 
 use iced::widget::text::{Span, Wrapping};
 use iced::widget::{
-    Space, button, center, column, container, hover, mouse_area, rich_text, row, span, tooltip,
+    Space, button, center, column, container, mouse_area, rich_text, row, span, tooltip,
 };
 use iced::{Alignment, Border, Color, Element, Length, Padding, mouse};
 
@@ -2617,7 +2617,7 @@ fn card<'a>(
         .align_x(align)
         .align_y(align);
     let plate = anim::hover_fill(
-        container(hover(base, column![overlay].width(side))).padding(CARD_PAD),
+        container(anim::hover_reveal(base, column![overlay].width(side))).padding(CARD_PAD),
         theme::clear(theme::surface_2()),
         theme::surface_2(),
         HEADER_RADIUS,

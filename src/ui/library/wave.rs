@@ -1532,7 +1532,7 @@ impl Library {
                 ..container::Style::default()
             });
         let cover: Element<'a, App> = iced::widget::mouse_area(widgets::with_tooltip(
-            iced::widget::hover(cover, badge),
+            super::anim::hover_reveal(cover, badge),
             "Полноэкранный плеер",
             iced::widget::tooltip::Position::Top,
         ))

@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iced::widget::{
-    Space, button, center, column, container, hover, mouse_area, row, scrollable, slider, tooltip,
+    Space, button, center, column, container, mouse_area, row, scrollable, slider, tooltip,
     vertical_slider,
 };
 use iced::{
@@ -2845,7 +2845,7 @@ impl Library {
             .height(48)
             .center_y(48);
         let brand: Element<'_, App> = if compact {
-            hover(
+            anim::hover_reveal(
                 container(widgets::logo(34.0))
                     .center_x(Length::Fill)
                     .height(48)
@@ -2853,7 +2853,7 @@ impl Library {
                 toggle,
             )
         } else {
-            hover(
+            anim::hover_reveal(
                 row![
                     widgets::logo(34.0),
                     theme::line(super::APP_NAME, Style::Headline, theme::text_primary()),
@@ -3281,7 +3281,7 @@ impl Library {
                     ..container::Style::default()
                 });
             let cover = widgets::with_tooltip(
-                hover(cover, badge),
+                anim::hover_reveal(cover, badge),
                 "Полноэкранный плеер",
                 tooltip::Position::Top,
             );
